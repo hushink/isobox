@@ -718,3 +718,94 @@ fn reset_data_returns_box_to_working_initial_state() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn auto_exe_dir_mapping_runs_private_exe_and_revokes_stale_acl() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let app_dir = tmp.0.join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let app_exe = app_dir.join("mycmd.exe");
+    std::fs::copy(r"C:\Windows\System32\cmd.exe", &app_exe).unwrap();
+    let data = app_dir.join("data.txt");
+    std::fs::write(&data, "sibling-data").unwrap();
+
+    let rec = api
+        .create_box("os-test-automap", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let read_spec = StartSpec::new(&app_exe).args(format!(
+        r#"/C type "{}" > "%USERPROFILE%\read.txt""#,
+        data.display()
+    ));
+    api.start_session(&rec.id, &read_spec).unwrap().wait();
+    let copied = std::fs::read_to_string(profile.join("read.txt")).unwrap_or_default();
+    assert!(
+        copied.contains("sibling-data"),
+        "auto-mapped exe dir must be readable by the sandbox: {copied:?}"
+    );
+
+    let write_spec =
+        StartSpec::new(&app_exe).args(format!(r#"/C echo nope> "{}""#, data.display()));
+    api.start_session(&rec.id, &write_spec).unwrap().wait();
+    assert_eq!(
+        std::fs::read_to_string(&data).unwrap(),
+        "sibling-data",
+        "auto mapping must be read-only"
+    );
+    assert!(!app_dir.join("new.txt").exists());
+
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    assert!(
+        sid_has_ace(&app_dir, &sid).unwrap(),
+        "auto mapping must grant the sandbox account access to the exe dir"
+    );
+
+    // Next session with a different exe no longer needs the auto mapping.
+    let sys_spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args("/C exit 0");
+    api.start_session(&rec.id, &sys_spec).unwrap().wait();
+    assert!(
+        !sid_has_ace(&app_dir, &sid).unwrap(),
+        "stale auto-mapping ACL must be revoked on the next session"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn network_policy_is_scoped_per_box() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let deny = Policy {
+        network: NetworkPolicy {
+            mode: NetworkMode::DenyAll,
+            cidrs: Vec::new(),
+        },
+        ..Policy::default()
+    };
+    let a = api.create_box("os-test-net-a", &deny).unwrap();
+    let mut guard_a = BoxGuard::new(&api, a.id.clone());
+    let b = api.create_box("os-test-net-b", &Policy::default()).unwrap();
+    let mut guard_b = BoxGuard::new(&api, b.id.clone());
+
+    assert!(!probe_loopback(&api, &a.id), "deny-all box must be blocked");
+    assert!(
+        probe_loopback(&api, &b.id),
+        "allow-all box must not be affected by another box's deny-all"
+    );
+
+    api.delete_box(&a.id).unwrap();
+    guard_a.disarm();
+    assert!(
+        probe_loopback(&api, &b.id),
+        "deleting one box's filters must not affect another box"
+    );
+
+    api.delete_box(&b.id).unwrap();
+    guard_b.disarm();
+}
