@@ -5,6 +5,7 @@ pub mod helper;
 pub mod id;
 pub mod layout;
 pub mod mapping;
+pub mod platform;
 pub mod policy;
 pub mod store;
 

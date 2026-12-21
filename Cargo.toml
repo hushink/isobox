@@ -9,6 +9,16 @@ serde_yaml_ng = "0.10"
 ron = "0.12"
 toml = { version = "1.2", features = ["preserve_order"] }
 proc-macro2 = "1"
+windows = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+] }
 
 
 
