@@ -117,6 +117,16 @@ fn terminate_kills_assigned_process() {
     assert_eq!(job.active_processes().unwrap(), 0);
 }
 
+fn spawn_ping() -> Child {
+    Command::new("ping.exe")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
 #[test]
 fn max_processes_is_enforced() {
     let limits = JobLimits {
@@ -125,10 +135,15 @@ fn max_processes_is_enforced() {
     };
     let job = Job::new().unwrap();
     job.apply_limits(&limits).unwrap();
-    let mut child1 = spawn_sleeper();
+    let mut child1 = spawn_ping();
     job.assign_process(child1.as_raw_handle()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while job.active_processes().unwrap() != 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(job.active_processes().unwrap(), 1);
 
-    let mut child2 = spawn_sleeper();
+    let mut child2 = spawn_ping();
     assert!(job.assign_process(child2.as_raw_handle()).is_err());
     let _ = child2.kill();
     let _ = child2.wait();
@@ -154,4 +169,101 @@ fn process_ids_lists_assigned_processes() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(job.process_ids().unwrap().is_empty());
+}
+
+fn spawn_powershell(script: &str) -> Child {
+    Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+fn wait_status(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn ui_restriction_blocks_clipboard_read() {
+    // Seed the clipboard so a successful read is observable.
+    let mut set = spawn_powershell("Set-Clipboard -Value 'isobox-clip-check'; exit 0");
+    let status = wait_status(&mut set, Duration::from_secs(30)).expect("set-clipboard timed out");
+    assert_eq!(status.code(), Some(0), "set-clipboard exit: {status:?}");
+
+    let script =
+        r#"try{if((Get-Clipboard -Raw) -eq 'isobox-clip-check'){exit 0}else{exit 7}}catch{exit 7}"#;
+
+    // Control: without UI restrictions the clipboard read succeeds.
+    let mut control = spawn_powershell(script);
+    let status = wait_status(&mut control, Duration::from_secs(30)).expect("control timed out");
+    assert_eq!(status.code(), Some(0), "control exit: {status:?}");
+
+    let job = Job::new().unwrap();
+    let limits = JobLimits {
+        kill_on_close: true,
+        ui: UiRestrictions {
+            block_clipboard_read: true,
+            block_clipboard_write: true,
+            block_handles: true,
+        },
+        ..JobLimits::from_policy(&Policy::default())
+    };
+    job.apply_limits(&limits).unwrap();
+    let mut restricted = spawn_powershell(script);
+    job.assign_process(restricted.as_raw_handle()).unwrap();
+    let status = wait_status(&mut restricted, Duration::from_secs(30))
+        .expect("restricted process timed out");
+    assert_ne!(
+        status.code(),
+        Some(0),
+        "clipboard read should be blocked by the job: {status:?}"
+    );
+}
+
+#[test]
+fn memory_limit_blocks_large_allocation() {
+    let script = r#"try{$a=[byte[]]::new(256MB); exit 0}catch{exit 7}"#;
+    let run = |limit: u64| -> Option<std::process::ExitStatus> {
+        let job = Job::new().unwrap();
+        let limits = JobLimits {
+            memory_bytes: Some(limit),
+            cpu_rate_percent: None,
+            max_processes: None,
+            kill_on_close: true,
+            ui: UiRestrictions {
+                block_clipboard_read: false,
+                block_clipboard_write: false,
+                block_handles: false,
+            },
+        };
+        job.apply_limits(&limits).unwrap();
+        let mut child = spawn_powershell(script);
+        job.assign_process(child.as_raw_handle()).unwrap();
+        let status = wait_status(&mut child, Duration::from_secs(30));
+        let _ = job.terminate();
+        status
+    };
+
+    let control = run(512 * 1024 * 1024).expect("control timed out");
+    assert_eq!(control.code(), Some(0), "control exit: {control:?}");
+
+    let blocked = run(160 * 1024 * 1024).expect("restricted timed out");
+    assert_ne!(
+        blocked.code(),
+        Some(0),
+        "memory limit should prevent the 256MB allocation: {blocked:?}"
+    );
 }
