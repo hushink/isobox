@@ -24,9 +24,10 @@ pub fn create(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotErr
         // Box has never run: its profile directory is created on first logon.
         return Ok(fs::create_dir_all(&dest)?);
     }
-    let result = copy_dir_all(&source, &dest);
+    let root = canonical_or_self(&source);
+    let result = copy_dir_all(&source, &dest, &root);
     if result.is_err() {
-        let _ = fs::remove_dir_all(&dest);
+        let _ = remove_entry(&dest);
     }
     result
 }
@@ -61,8 +62,7 @@ pub fn delete(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotErr
     if !dir.is_dir() {
         return Err(SnapshotError::NotFound(dir));
     }
-    fs::remove_dir_all(dir)?;
-    Ok(())
+    remove_entry(&dir)
 }
 
 /// Discard current box data and restore the named snapshot.
@@ -75,7 +75,8 @@ pub fn restore(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotEr
     let profile = layout.profile_dir(id);
     clear_dir(&profile)?;
     // shortcut: non-atomic restore; upgrade if crash consistency of restore matters.
-    copy_dir_all(&snap, &profile)
+    let root = canonical_or_self(&snap);
+    copy_dir_all(&snap, &profile, &root)
 }
 
 /// Discard current box data, returning the box to its initial empty state.
@@ -117,18 +118,15 @@ pub fn export(
     }
     let is_dir = meta.is_dir();
     let result = if is_dir {
-        copy_dir_all(&source, host_dest)
+        let root = canonical_or_self(&source);
+        copy_dir_all(&source, host_dest, &root)
     } else {
         fs::copy(&source, host_dest)
             .map(|_| ())
             .map_err(SnapshotError::from)
     };
     if result.is_err() {
-        let _ = if is_dir {
-            fs::remove_dir_all(host_dest)
-        } else {
-            fs::remove_file(host_dest)
-        };
+        let _ = remove_entry(host_dest);
     }
     result
 }
@@ -163,42 +161,97 @@ fn is_reparse(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), SnapshotError> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let meta = entry.metadata()?;
+fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether a reparse point can safely be skipped while copying: links that
+/// resolve inside `root` (Windows legacy profile junctions) or that are
+/// dangling (junctions left pointing at the original C:\Users path after the
+/// profile was moved) hold no data to leak. Links resolving outside the root
+/// are rejected.
+fn reparse_is_safe_to_skip(link: &Path, root: &Path) -> bool {
+    match fs::canonicalize(link) {
+        Ok(target) => target.starts_with(root),
+        Err(_) => true,
+    }
+}
+
+fn io_at(path: &Path, e: std::io::Error) -> SnapshotError {
+    SnapshotError::IoAt(path.to_path_buf(), e)
+}
+
+fn copy_dir_all(src: &Path, dst: &Path, root: &Path) -> Result<(), SnapshotError> {
+    fs::create_dir_all(dst).map_err(|e| io_at(dst, e))?;
+    let entries = fs::read_dir(src).map_err(|e| io_at(src, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io_at(src, e))?;
+        let entry_path = entry.path();
+        let meta = entry.metadata().map_err(|e| io_at(&entry_path, e))?;
         let target = dst.join(entry.file_name());
         if is_reparse(&meta) {
-            return Err(SnapshotError::ReparsePointNotAllowed(entry.path()));
+            if reparse_is_safe_to_skip(&entry_path, root) {
+                continue;
+            }
+            return Err(SnapshotError::ReparsePointNotAllowed(entry_path));
         }
         if meta.is_dir() {
-            copy_dir_all(&entry.path(), &target)?;
+            copy_dir_all(&entry_path, &target, root)?;
         } else if meta.is_file() {
-            fs::copy(entry.path(), &target)?;
+            fs::copy(&entry_path, &target).map_err(|e| io_at(&entry_path, e))?;
         }
     }
     Ok(())
 }
 
 fn clear_dir(dir: &Path) -> Result<(), SnapshotError> {
-    if !dir.exists() {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_at(dir, e)),
+    };
+    if !meta.is_dir() {
         return Ok(());
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let meta = entry.metadata()?;
-        if meta.is_dir() {
-            if is_reparse(&meta) {
-                fs::remove_dir(entry.path())?;
-            } else {
-                fs::remove_dir_all(entry.path())?;
-            }
-        } else {
-            fs::remove_file(entry.path())?;
-        }
+    for entry in fs::read_dir(dir).map_err(|e| io_at(dir, e))? {
+        let entry = entry.map_err(|e| io_at(dir, e))?;
+        remove_entry(&entry.path())?;
     }
     Ok(())
+}
+
+/// Recursively delete an entry, clearing read-only attributes and never
+/// following reparse points (Windows profiles contain dangling legacy
+/// junctions; links are removed best-effort without touching targets).
+fn remove_entry(path: &Path) -> Result<(), SnapshotError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_at(path, e)),
+    };
+    if is_reparse(&meta) {
+        let _ = fs::remove_dir(path).or_else(|_| fs::remove_file(path));
+        return Ok(());
+    }
+    clear_readonly(path, &meta);
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).map_err(|e| io_at(path, e))? {
+            let entry = entry.map_err(|e| io_at(path, e))?;
+            remove_entry(&entry.path())?;
+        }
+        fs::remove_dir(path).map_err(|e| io_at(path, e))
+    } else {
+        fs::remove_file(path).map_err(|e| io_at(path, e))
+    }
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly(path: &Path, meta: &fs::Metadata) {
+    if meta.permissions().readonly() {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
 }
 
 #[derive(Debug)]
@@ -209,6 +262,7 @@ pub enum SnapshotError {
     InvalidExportPath(PathBuf),
     ReparsePointNotAllowed(PathBuf),
     Io(std::io::Error),
+    IoAt(PathBuf, std::io::Error),
 }
 
 impl fmt::Display for SnapshotError {
@@ -224,6 +278,7 @@ impl fmt::Display for SnapshotError {
                 write!(f, "reparse points are not followed: {}", p.display())
             }
             SnapshotError::Io(e) => write!(f, "i/o error: {e}"),
+            SnapshotError::IoAt(p, e) => write!(f, "i/o error at {}: {e}", p.display()),
         }
     }
 }

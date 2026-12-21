@@ -112,6 +112,11 @@ fn pick(alphabet: &[u8]) -> Result<u8, PlatformError> {
     }
 }
 
+/// Fill `buf` with OS cryptographically secure random bytes.
+pub fn random_bytes(buf: &mut [u8]) -> Result<(), PlatformError> {
+    rand_fill(buf)
+}
+
 fn rand_fill(buf: &mut [u8]) -> Result<(), PlatformError> {
     let status = unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     if status.0 < 0 {

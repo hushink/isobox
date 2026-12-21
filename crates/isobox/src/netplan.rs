@@ -1,0 +1,101 @@
+//! Pure translation of a network policy into WFP filter rules.
+
+use std::net::IpAddr;
+
+use crate::policy::{Cidr, NetworkMode, NetworkPolicy};
+
+const BLOCK_WEIGHT: u8 = 1;
+const PERMIT_WEIGHT: u8 = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteAddr {
+    /// Host byte order IPv4 network address and mask.
+    V4 {
+        addr: u32,
+        mask: u32,
+    },
+    V6 {
+        addr: [u8; 16],
+        prefix: u8,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterRule {
+    pub ipv6: bool,
+    pub permit: bool,
+    pub weight: u8,
+    pub remote: Option<RemoteAddr>,
+}
+
+pub fn plan_network_filters(policy: &NetworkPolicy) -> Vec<FilterRule> {
+    match policy.mode {
+        NetworkMode::AllowAll => Vec::new(),
+        NetworkMode::DenyAll => base_block_rules(),
+        NetworkMode::AllowList => {
+            let mut rules = base_block_rules();
+            for cidr in &policy.cidrs {
+                let remote = addr_from_cidr(cidr);
+                let ipv6 = matches!(remote, RemoteAddr::V6 { .. });
+                rules.push(FilterRule {
+                    ipv6,
+                    permit: true,
+                    weight: PERMIT_WEIGHT,
+                    remote: Some(remote),
+                });
+            }
+            rules
+        }
+    }
+}
+
+fn base_block_rules() -> Vec<FilterRule> {
+    vec![
+        FilterRule {
+            ipv6: false,
+            permit: false,
+            weight: BLOCK_WEIGHT,
+            remote: None,
+        },
+        FilterRule {
+            ipv6: true,
+            permit: false,
+            weight: BLOCK_WEIGHT,
+            remote: None,
+        },
+    ]
+}
+
+fn addr_from_cidr(cidr: &Cidr) -> RemoteAddr {
+    let prefix = cidr.prefix();
+    match cidr.addr() {
+        IpAddr::V4(a) => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
+            RemoteAddr::V4 {
+                addr: u32::from(a) & mask,
+                mask,
+            }
+        }
+        IpAddr::V6(a) => {
+            let mut octets = a.octets();
+            let bits = prefix as usize;
+            for (i, byte) in octets.iter_mut().enumerate() {
+                let start = i * 8;
+                if start >= bits {
+                    *byte = 0;
+                } else if start + 8 > bits {
+                    let keep = bits - start;
+                    *byte &= 0xFFu8 << (8 - keep);
+                }
+            }
+            RemoteAddr::V6 {
+                addr: octets,
+                prefix,
+            }
+        }
+    }
+}

@@ -237,6 +237,23 @@ fn export_rejects_unsafe_paths_and_missing_source() {
 }
 
 #[test]
+fn reset_clears_read_only_files() {
+    let tmp = TempRoot::new();
+    let store = tmp.store();
+    let rec = store.create("A", &Policy::default()).unwrap();
+    let layout = store.layout();
+    let profile = layout.profile_dir(&rec.id);
+    let readonly_file = profile.join("Desktop.ini");
+    write(&readonly_file, "x");
+    let mut perms = fs::metadata(&readonly_file).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&readonly_file, perms).unwrap();
+
+    snapshot::reset(layout, &rec.id).unwrap();
+    assert_eq!(fs::read_dir(&profile).unwrap().count(), 0);
+}
+
+#[test]
 fn snapshot_before_first_run_handles_missing_profile_dir() {
     let tmp = TempRoot::new();
     let store = tmp.store();

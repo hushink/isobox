@@ -14,15 +14,27 @@ use windows::Win32::NetworkManagement::NetManagement::{
     NetLocalGroupAddMembers, NetUserAdd, NetUserDel, NetUserSetInfo, UF_DONT_EXPIRE_PASSWD,
     UF_SCRIPT, USER_ACCOUNT_FLAGS, USER_INFO_1, USER_INFO_1003, USER_PRIV_USER,
 };
+use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTRL_MATCH_FILTER, FWP_BYTE_BLOB,
+    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE,
+    FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+    FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_USER_ID,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
+    FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
+    FwpmProviderAdd0,
+};
 use windows::Win32::Security::Authorization::{
-    ACCESS_MODE, ConvertStringSidToSidW, DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-    GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW,
-    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ACCESS_MODE, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+    DENY_ACCESS, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE,
+    REVOKE_ACCESS, SDDL_REVISION_1, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows::Win32::Security::{
-    ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, LookupAccountNameW,
-    LookupAccountSidW, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SID_NAME_USE,
-    SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY,
+    ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorLength,
+    LookupAccountNameW, LookupAccountSidW, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
+    SID_NAME_USE, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -35,13 +47,14 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE, TerminateProcess,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
 use crate::helper::HelperCommand;
 use crate::id::BoxId;
+use crate::netplan::{FilterRule, RemoteAddr, plan_network_filters};
 use crate::platform::pipe::token_user_sid_string;
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
-use crate::policy::{MappingAccess, NetworkMode};
+use crate::policy::{MappingAccess, NetworkPolicy};
 
 const PROFILE_LIST_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 const USERS_GROUP_SID: &str = "S-1-5-32-545";
@@ -84,12 +97,9 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             let sid = lookup_account_sid(box_id.as_str())?;
             acl_revoke_sid(host_path, &sid)
         }
-        HelperCommand::ApplyNetworkPolicy { policy, .. } => match policy.mode {
-            NetworkMode::AllowAll => Ok(()),
-            NetworkMode::DenyAll | NetworkMode::AllowList => {
-                Err("network filtering (WFP) is not implemented yet".to_string())
-            }
-        },
+        HelperCommand::ApplyNetworkPolicy { box_id, policy } => {
+            apply_network_policy(box_id, policy)
+        }
         HelperCommand::DeleteBox { box_id, box_dir } => delete_box(box_id, box_dir),
     }
 }
@@ -101,22 +111,32 @@ pub fn provision_box(box_id: &BoxId, password: &str, profile_dir: &Path) -> Resu
     bootstrap_profile_into_box(account, password, profile_dir)?;
     set_profile_image_path(&sid, profile_dir)?;
     // Both the sandbox account and the invoking host user (for snapshots and
-    // export from a non-elevated host process) need full access to the profile.
-    apply_explicit_access(
-        profile_dir,
-        &sid,
-        GRANT_ACCESS,
-        PROFILE_FULL_ACCESS,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    )?;
+    // export from a non-elevated host process) need full access to every
+    // profile entry; some profile subdirectories carry protected DACLs.
     let host_sid = current_user_sid_string()?;
-    apply_explicit_access(
-        profile_dir,
-        &host_sid,
-        GRANT_ACCESS,
-        PROFILE_FULL_ACCESS,
-        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    )?;
+    for grant_sid in [&sid, &host_sid] {
+        grant_tree_access(profile_dir, grant_sid)?;
+    }
+    Ok(())
+}
+
+fn grant_tree_access(path: &Path, sid: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if is_reparse(&meta) {
+        return Ok(());
+    }
+    let inheritance = if meta.is_dir() {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    } else {
+        NO_INHERITANCE
+    };
+    apply_explicit_access(path, sid, GRANT_ACCESS, PROFILE_FULL_ACCESS, inheritance)?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).map_err(|e| format!("read_dir {}: {e}", path.display()))? {
+            let entry = entry.map_err(|e| format!("read_dir entry: {e}"))?;
+            grant_tree_access(&entry.path(), sid)?;
+        }
+    }
     Ok(())
 }
 
@@ -229,9 +249,13 @@ fn current_user_sid_string() -> Result<String, String> {
 
 pub fn delete_box(box_id: &BoxId, box_dir: &Path) -> Result<(), String> {
     let account = box_id.as_str();
+    let mut errors: Vec<String> = Vec::new();
+    let _ = delete_wfp_filters_for_box(box_id);
     if let Ok(sid) = lookup_account_sid(account) {
         kill_processes_of_sid(&sid);
-        remove_profile_list_entry(&sid)?;
+        if let Err(e) = remove_profile_list_entry(&sid) {
+            errors.push(e);
+        }
     }
     // Clean leftovers at the default profile location (real dirs, links or a
     // temporary profile the profile service may have created).
@@ -241,22 +265,23 @@ pub fn delete_box(box_id: &BoxId, box_dir: &Path) -> Result<(), String> {
         leftovers.push(PathBuf::from(r"C:\Users").join(format!("{account}.{computer}")));
     }
     for path in leftovers {
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if is_reparse(&meta) {
-                let _ = fs::remove_dir(&path);
-            } else if meta.is_dir() {
-                let _ = force_remove_dir_all(&path);
-            }
+        if let Err(e) = force_remove_path(&path) {
+            errors.push(format!("remove {}: {e}", path.display()));
         }
     }
-    force_remove_dir_all(box_dir)
-        .map_err(|e| format!("remove box dir {}: {e}", box_dir.display()))?;
+    if let Err(e) = force_remove_path(box_dir) {
+        errors.push(format!("remove box dir {}: {e}", box_dir.display()));
+    }
     let name_w = to_wide(account);
     let status = unsafe { NetUserDel(PCWSTR::null(), PCWSTR(name_w.as_ptr())) };
     if status != NERR_Success && status != NERR_UserNotFound {
-        return Err(format!("NetUserDel({account}) failed: {status}"));
+        errors.push(format!("NetUserDel({account}) failed: {status}"));
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Verify the pipe server (the invoking host process) runs as the same user
@@ -547,30 +572,35 @@ fn kill_processes_of_sid(sid: &str) -> u32 {
     killed
 }
 
-fn force_remove_dir_all(dir: &Path) -> std::io::Result<()> {
-    if !dir.exists() {
-        return Ok(());
+/// Remove a file, directory tree, or reparse point (link) without following
+/// links: Windows profiles contain legacy self-referential junctions.
+fn force_remove_path(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if is_reparse(&meta) {
+        // Remove only the link itself, never its target.
+        return fs::remove_dir(path).or_else(|_| fs::remove_file(path));
     }
-    make_writable_recursive(dir);
-    fs::remove_dir_all(dir)
+    clear_readonly(path, &meta);
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            force_remove_path(&entry?.path())?;
+        }
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
 }
 
-fn make_writable_recursive(dir: &Path) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_dir() {
-                    make_writable_recursive(&path);
-                }
-                if meta.permissions().readonly() {
-                    let mut perms = meta.permissions();
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(&path, perms);
-                }
-            }
-        }
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly(path: &Path, meta: &fs::Metadata) {
+    if meta.permissions().readonly() {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
     }
 }
 
@@ -860,6 +890,302 @@ pub fn sid_has_ace(path: &Path, sid: &str) -> Result<bool, String> {
         LocalFree(Some(HLOCAL(sd.0)));
     }
     found
+}
+
+// ---- WFP network filtering ----
+
+const WFP_PROVIDER_KEY: GUID = GUID::from_u128(0x7a5c9e21_4b6d_4f83_9c1e_2d8f6a3b5c7e);
+const RPC_C_AUTHN_WINNT: u32 = 10;
+const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
+const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
+
+struct WfpEngine(HANDLE);
+
+impl WfpEngine {
+    fn open() -> Result<Self, String> {
+        let mut handle = HANDLE::default();
+        let status =
+            unsafe { FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut handle) };
+        if status != 0 {
+            return Err(wfp_error("FwpmEngineOpen0", status));
+        }
+        Ok(WfpEngine(handle))
+    }
+}
+
+impl Drop for WfpEngine {
+    fn drop(&mut self) {
+        unsafe {
+            FwpmEngineClose0(self.0);
+        }
+    }
+}
+
+fn wfp_error(what: &str, code: u32) -> String {
+    format!("{what} failed: WFP error 0x{code:08x}")
+}
+
+/// Replaces all isobox WFP filters tagged with `box_id` according to `policy`.
+pub fn apply_network_policy(box_id: &BoxId, policy: &NetworkPolicy) -> Result<(), String> {
+    let rules = plan_network_filters(policy);
+    if rules.is_empty() {
+        // Allow-all: best-effort cleanup of previously installed filters.
+        // Only elevated callers can touch WFP; non-elevated callers have none.
+        if crate::elevated_helper::is_process_elevated().unwrap_or(false) {
+            let engine = WfpEngine::open()?;
+            ensure_wfp_provider(&engine)?;
+            delete_wfp_filters_in_engine(&engine, box_id)?;
+        }
+        return Ok(());
+    }
+    let engine = WfpEngine::open()?;
+    ensure_wfp_provider(&engine)?;
+    delete_wfp_filters_in_engine(&engine, box_id)?;
+    let sid_str = lookup_account_sid(box_id.as_str())?;
+    let sid_sd = OwnedSd::for_sid(&sid_str)?;
+    let sd_size = unsafe { GetSecurityDescriptorLength(sid_sd.0) };
+    let mut sd_blob = FWP_BYTE_BLOB {
+        size: sd_size,
+        data: sid_sd.0.0 as *mut u8,
+    };
+    let mut name_w = to_wide(box_id.as_str());
+    let result = (|| -> Result<(), String> {
+        for rule in &rules {
+            add_wfp_filter(&engine, &mut name_w, rule, &mut sd_blob)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = delete_wfp_filters_in_engine(&engine, box_id);
+    }
+    result
+}
+
+/// Self-relative security descriptor granting one SID the WFP match-filter
+/// right (required by FWPM_CONDITION_ALE_USER_ID).
+struct OwnedSd(PSECURITY_DESCRIPTOR);
+
+impl OwnedSd {
+    fn for_sid(sid: &str) -> Result<Self, String> {
+        let sddl = format!("D:(A;;{:x};;;{sid})", FWP_ACTRL_MATCH_FILTER);
+        let sddl_w = to_wide(&sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .map_err(|e| format!("invalid condition security descriptor: {e}"))?;
+        }
+        Ok(OwnedSd(sd))
+    }
+}
+
+impl Drop for OwnedSd {
+    fn drop(&mut self) {
+        unsafe {
+            LocalFree(Some(HLOCAL(self.0.0)));
+        }
+    }
+}
+
+fn delete_wfp_filters_for_box(box_id: &BoxId) -> Result<(), String> {
+    let engine = WfpEngine::open()?;
+    delete_wfp_filters_in_engine(&engine, box_id)
+}
+
+fn ensure_wfp_provider(engine: &WfpEngine) -> Result<(), String> {
+    let mut name_w = to_wide("isobox");
+    let provider = FWPM_PROVIDER0 {
+        providerKey: WFP_PROVIDER_KEY,
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: PWSTR(name_w.as_mut_ptr()),
+            description: PWSTR::null(),
+        },
+        flags: 0,
+        providerData: Default::default(),
+        serviceName: PWSTR::null(),
+    };
+    let status = unsafe { FwpmProviderAdd0(engine.0, &provider, None) };
+    if status != 0 && status != FWP_E_ALREADY_EXISTS {
+        return Err(wfp_error("FwpmProviderAdd0", status));
+    }
+    Ok(())
+}
+
+fn delete_wfp_filters_in_engine(engine: &WfpEngine, box_id: &BoxId) -> Result<(), String> {
+    let mut enum_handle = HANDLE::default();
+    let status = unsafe { FwpmFilterCreateEnumHandle0(engine.0, None, &mut enum_handle) };
+    if status != 0 {
+        return Err(wfp_error("FwpmFilterCreateEnumHandle0", status));
+    }
+    let result = (|| -> Result<(), String> {
+        let mut keys = Vec::new();
+        loop {
+            let mut entries: *mut *mut FWPM_FILTER0 = ptr::null_mut();
+            let mut returned = 0u32;
+            let status =
+                unsafe { FwpmFilterEnum0(engine.0, enum_handle, 128, &mut entries, &mut returned) };
+            if status != 0 {
+                return Err(wfp_error("FwpmFilterEnum0", status));
+            }
+            if returned > 0 && !entries.is_null() {
+                let list = unsafe { std::slice::from_raw_parts(entries, returned as usize) };
+                for &filter_ptr in list {
+                    if filter_ptr.is_null() {
+                        continue;
+                    }
+                    let filter = unsafe { &*filter_ptr };
+                    if filter.providerKey.is_null() {
+                        continue;
+                    }
+                    if unsafe { *filter.providerKey } != WFP_PROVIDER_KEY {
+                        continue;
+                    }
+                    if filter.displayData.name.is_null() {
+                        continue;
+                    }
+                    let name = unsafe { filter.displayData.name.to_string() }.unwrap_or_default();
+                    if name == box_id.as_str() {
+                        keys.push(filter.filterKey);
+                    }
+                }
+            }
+            if !entries.is_null() {
+                unsafe {
+                    let mut raw = entries as *mut c_void;
+                    FwpmFreeMemory0(&mut raw);
+                }
+            }
+            if returned == 0 {
+                break;
+            }
+        }
+        for key in keys {
+            let status = unsafe { FwpmFilterDeleteByKey0(engine.0, &key) };
+            if status != 0 && status != FWP_E_FILTER_NOT_FOUND {
+                return Err(wfp_error("FwpmFilterDeleteByKey0", status));
+            }
+        }
+        Ok(())
+    })();
+    unsafe {
+        let _ = FwpmFilterDestroyEnumHandle0(engine.0, enum_handle);
+    }
+    result
+}
+
+// Mask structs live on the stack and are only filled on the matching branch;
+// they are kept alive until FwpmFilterAdd0 returns.
+#[allow(unused_assignments)]
+fn add_wfp_filter(
+    engine: &WfpEngine,
+    name_w: &mut [u16],
+    rule: &FilterRule,
+    sd_blob: &mut FWP_BYTE_BLOB,
+) -> Result<(), String> {
+    let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(2);
+    conditions.push(FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_ALE_USER_ID,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_SECURITY_DESCRIPTOR_TYPE,
+            Anonymous: FWP_CONDITION_VALUE0_0 {
+                sd: sd_blob as *mut FWP_BYTE_BLOB,
+            },
+        },
+    });
+    let mut v4_mask = FWP_V4_ADDR_AND_MASK { addr: 0, mask: 0 };
+    let mut v6_mask = FWP_V6_ADDR_AND_MASK {
+        addr: [0u8; 16],
+        prefixLength: 0,
+    };
+    if let Some(remote) = &rule.remote {
+        match remote {
+            RemoteAddr::V4 { addr, mask } => {
+                // FWP_V4_ADDR_AND_MASK uses host byte order.
+                v4_mask = FWP_V4_ADDR_AND_MASK {
+                    addr: *addr,
+                    mask: *mask,
+                };
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V4_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: &mut v4_mask as *mut _,
+                        },
+                    },
+                });
+            }
+            RemoteAddr::V6 { addr, prefix } => {
+                v6_mask = FWP_V6_ADDR_AND_MASK {
+                    addr: *addr,
+                    prefixLength: *prefix,
+                };
+                conditions.push(FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_V6_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &mut v6_mask as *mut _,
+                        },
+                    },
+                });
+            }
+        }
+    }
+    let provider_key = WFP_PROVIDER_KEY;
+    let filter = FWPM_FILTER0 {
+        filterKey: random_guid()?,
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: PWSTR(name_w.as_mut_ptr()),
+            description: PWSTR::null(),
+        },
+        providerKey: &provider_key as *const GUID as *mut GUID,
+        layerKey: if rule.ipv6 {
+            FWPM_LAYER_ALE_AUTH_CONNECT_V6
+        } else {
+            FWPM_LAYER_ALE_AUTH_CONNECT_V4
+        },
+        weight: FWP_VALUE0 {
+            r#type: FWP_UINT8,
+            Anonymous: FWP_VALUE0_0 { uint8: rule.weight },
+        },
+        numFilterConditions: conditions.len() as u32,
+        filterCondition: conditions.as_mut_ptr(),
+        action: FWPM_ACTION0 {
+            r#type: if rule.permit {
+                FWP_ACTION_PERMIT
+            } else {
+                FWP_ACTION_BLOCK
+            },
+            Anonymous: Default::default(),
+        },
+        ..Default::default()
+    };
+    let status = unsafe { FwpmFilterAdd0(engine.0, &filter, None, None) };
+    if status != 0 {
+        return Err(wfp_error("FwpmFilterAdd0", status));
+    }
+    Ok(())
+}
+
+fn random_guid() -> Result<GUID, String> {
+    let mut bytes = [0u8; 16];
+    crate::platform::crypto::random_bytes(&mut bytes).map_err(|e| format!("random guid: {e}"))?;
+    Ok(GUID {
+        data1: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        data2: u16::from_le_bytes([bytes[4], bytes[5]]),
+        data3: u16::from_le_bytes([bytes[6], bytes[7]]),
+        data4: [
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ],
+    })
 }
 
 fn to_wide(s: &str) -> Vec<u16> {

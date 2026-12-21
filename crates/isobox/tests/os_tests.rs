@@ -5,9 +5,13 @@
 
 use isobox::elevated_helper::{ElevatedHelper, LaunchMode, is_process_elevated};
 use isobox::helper_ops::lookup_account_sid;
-use isobox::{BoxId, EventKind, Isobox, Mapping, MappingAccess, Policy, StartSpec};
+use isobox::{
+    BoxId, EventKind, Isobox, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, StartSpec,
+};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn helper() -> Arc<ElevatedHelper> {
     Arc::new(ElevatedHelper::new(
@@ -246,5 +250,87 @@ fn file_mapping_is_enforced() {
         lookup_account_sid(rec.id.as_str()).is_err(),
         "box account must be removed on delete"
     );
+    guard.disarm();
+}
+
+fn probe_loopback(api: &Isobox, id: &BoxId) -> bool {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let spec = StartSpec::new(ps).args(format!(
+        "-NoProfile -Command \"$c=New-Object Net.Sockets.TcpClient;try{{$c.Connect('127.0.0.1',{port});exit 0}}catch{{exit 1}}\""
+    ));
+    api.start_session(id, &spec).unwrap().wait();
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    loop {
+        match listener.accept() {
+            Ok(_) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+#[test]
+fn network_policy_blocks_and_allows_loopback() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api.create_box("os-test-net", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+
+    assert!(
+        probe_loopback(&api, &rec.id),
+        "allow-all should permit a loopback connect"
+    );
+
+    let policy_with = |mode: NetworkMode, cidr: Option<&str>| Policy {
+        network: NetworkPolicy {
+            mode,
+            cidrs: cidr.map(|c| vec![c.parse().unwrap()]).unwrap_or_default(),
+        },
+        ..Policy::default()
+    };
+
+    api.save_policy(&rec.id, &policy_with(NetworkMode::DenyAll, None))
+        .unwrap();
+    assert!(
+        !probe_loopback(&api, &rec.id),
+        "deny-all must block a loopback connect"
+    );
+
+    api.save_policy(
+        &rec.id,
+        &policy_with(NetworkMode::AllowList, Some("127.0.0.0/8")),
+    )
+    .unwrap();
+    assert!(
+        probe_loopback(&api, &rec.id),
+        "allow-list containing loopback must permit it"
+    );
+
+    api.save_policy(
+        &rec.id,
+        &policy_with(NetworkMode::AllowList, Some("10.0.0.0/8")),
+    )
+    .unwrap();
+    assert!(
+        !probe_loopback(&api, &rec.id),
+        "allow-list without loopback must block it"
+    );
+
+    api.save_policy(&rec.id, &Policy::default()).unwrap();
+    assert!(
+        probe_loopback(&api, &rec.id),
+        "switching back to allow-all must remove the block filters"
+    );
+
+    api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }

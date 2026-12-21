@@ -9,6 +9,7 @@ pub mod helper_ops;
 pub mod id;
 pub mod layout;
 pub mod mapping;
+pub mod netplan;
 pub mod platform;
 pub mod policy;
 pub mod snapshot;
