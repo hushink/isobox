@@ -303,3 +303,39 @@ fn export_and_snapshot_refuse_reparse_points() {
     ));
     assert!(!layout.snapshot_dir(&rec.id, "s1").unwrap().exists());
 }
+
+#[test]
+fn export_rejects_paths_through_intermediate_reparse_point() {
+    let tmp = TempRoot::new();
+    let store = tmp.store();
+    let rec = store.create("A", &Policy::default()).unwrap();
+    let layout = store.layout();
+    let profile = layout.profile_dir(&rec.id);
+    fs::create_dir_all(&profile).unwrap();
+    let secret_dir = tmp.0.join("outside-secret");
+    write(&secret_dir.join("secret.txt"), "secret");
+
+    let link = profile.join("link");
+    let status = Command::new("cmd.exe")
+        .raw_arg(format!(
+            "/C mklink /J \"{}\" \"{}\"",
+            link.display(),
+            secret_dir.display()
+        ))
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to create junction");
+
+    let out = tmp.0.join("out");
+    let dest = out.join("leak.txt");
+    assert!(matches!(
+        snapshot::export(
+            layout,
+            &rec.id,
+            &Path::new("link").join("secret.txt"),
+            &dest
+        ),
+        Err(SnapshotError::ReparsePointNotAllowed(_))
+    ));
+    assert!(!dest.exists());
+}

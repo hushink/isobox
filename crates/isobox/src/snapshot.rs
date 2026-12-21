@@ -116,7 +116,9 @@ pub fn export(
     validate_rel_path(rel_path)?;
     validate_host_path(host_dest)
         .map_err(|_| SnapshotError::InvalidExportPath(host_dest.to_path_buf()))?;
-    let source = layout.profile_dir(id).join(rel_path);
+    let profile = layout.profile_dir(id);
+    ensure_no_reparse_components(&profile, rel_path)?;
+    let source = profile.join(rel_path);
     let meta = match fs::symlink_metadata(&source) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -124,9 +126,6 @@ pub fn export(
         }
         Err(e) => return Err(e.into()),
     };
-    if is_reparse(&meta) {
-        return Err(SnapshotError::ReparsePointNotAllowed(source));
-    }
     if host_dest.exists() {
         return Err(SnapshotError::AlreadyExists(host_dest.to_path_buf()));
     }
@@ -178,6 +177,28 @@ fn validate_rel_path(rel: &Path) -> Result<(), SnapshotError> {
 
 fn is_reparse(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Export must not follow a reparse point in any component of the relative
+/// path, not just the final entry: a junction inside the profile could
+/// otherwise expose files outside the box.
+fn ensure_no_reparse_components(root: &Path, rel: &Path) -> Result<(), SnapshotError> {
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        current.push(part);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_at(&current, e)),
+        };
+        if is_reparse(&meta) {
+            return Err(SnapshotError::ReparsePointNotAllowed(current));
+        }
+    }
+    Ok(())
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
