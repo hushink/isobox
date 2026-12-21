@@ -31,6 +31,7 @@ fn direct_client_surfaces_helper_rejection() {
             policy: NetworkPolicy {
                 mode: NetworkMode::DenyAll,
                 cidrs: vec![],
+                domains: Vec::new(),
             },
         })
         .unwrap_err();

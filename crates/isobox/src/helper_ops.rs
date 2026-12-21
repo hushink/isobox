@@ -53,7 +53,7 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 
 use crate::helper::HelperCommand;
 use crate::id::BoxId;
-use crate::netplan::{FilterRule, RemoteAddr, plan_network_filters};
+use crate::netplan::{FilterRule, RemoteAddr, plan_network_filters_resolved};
 use crate::platform::pipe::token_user_sid_string;
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::policy::{MappingAccess, NetworkPolicy};
@@ -1122,7 +1122,12 @@ fn wfp_error(what: &str, code: u32) -> String {
 
 /// Replaces all isobox WFP filters tagged with `box_id` according to `policy`.
 pub fn apply_network_policy(box_id: &BoxId, policy: &NetworkPolicy) -> Result<(), String> {
-    let rules = plan_network_filters(policy);
+    let resolved_ips = if matches!(policy.mode, crate::policy::NetworkMode::AllowList) {
+        crate::platform::net::resolve_domains(&policy.domains)?
+    } else {
+        Vec::new()
+    };
+    let rules = plan_network_filters_resolved(policy, &resolved_ips);
     if rules.is_empty() {
         // Allow-all: best-effort cleanup of previously installed filters.
         // Only elevated callers can touch WFP; non-elevated callers have none.

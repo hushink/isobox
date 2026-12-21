@@ -297,6 +297,7 @@ fn network_policy_blocks_and_allows_loopback() {
         network: NetworkPolicy {
             mode,
             cidrs: cidr.map(|c| vec![c.parse().unwrap()]).unwrap_or_default(),
+            domains: Vec::new(),
         },
         ..Policy::default()
     };
@@ -586,6 +587,7 @@ fn network_policy_blocks_and_allows_ipv6_loopback() {
             network: NetworkPolicy {
                 mode: NetworkMode::DenyAll,
                 cidrs: vec![],
+                domains: Vec::new(),
             },
             ..Policy::default()
         },
@@ -602,6 +604,7 @@ fn network_policy_blocks_and_allows_ipv6_loopback() {
             network: NetworkPolicy {
                 mode: NetworkMode::AllowList,
                 cidrs: vec!["::1/128".parse().unwrap()],
+                domains: Vec::new(),
             },
             ..Policy::default()
         },
@@ -786,6 +789,7 @@ fn network_policy_is_scoped_per_box() {
         network: NetworkPolicy {
             mode: NetworkMode::DenyAll,
             cidrs: Vec::new(),
+            domains: Vec::new(),
         },
         ..Policy::default()
     };
@@ -985,6 +989,7 @@ fn active_session_policy_is_frozen_and_applied_next_session() {
         network: NetworkPolicy {
             mode: NetworkMode::DenyAll,
             cidrs: Vec::new(),
+            domains: Vec::new(),
         },
         ..Policy::default()
     };
@@ -1405,6 +1410,7 @@ fn network_policy_blocks_and_allows_udp_loopback() {
             network: NetworkPolicy {
                 mode: NetworkMode::DenyAll,
                 cidrs: Vec::new(),
+                domains: Vec::new(),
             },
             ..Policy::default()
         },
@@ -1598,6 +1604,65 @@ fn host_process_crash_kills_sandbox_tree() {
     assert!(
         isobox::platform::process::exe_path(root_pid).is_none(),
         "job kill-on-close must terminate sandbox processes when the host dies"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn network_domain_allowlist_permits_resolved_host_and_blocks_other_ips() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api
+        .create_box("os-test-domain-net", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+
+    let probe = |target: &str| -> bool {
+        let listener = TcpListener::bind((target, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        let spec = StartSpec::new(ps).args(format!(
+            "-NoProfile -Command \"$c=New-Object Net.Sockets.TcpClient;try{{$c.Connect('{target}',{port});exit 0}}catch{{exit 1}}\""
+        ));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        loop {
+            match listener.accept() {
+                Ok(_) => return true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return false,
+            }
+        }
+    };
+
+    assert!(probe("127.0.0.1"), "allow-all must permit 127.0.0.1");
+    assert!(probe("127.0.0.2"), "allow-all must permit 127.0.0.2");
+
+    let policy = Policy {
+        network: NetworkPolicy {
+            mode: NetworkMode::AllowList,
+            cidrs: vec![],
+            domains: vec!["localhost".to_string()],
+        },
+        ..Policy::default()
+    };
+    api.save_policy(&rec.id, &policy).unwrap();
+    assert!(
+        probe("127.0.0.1"),
+        "domain localhost must permit its resolved address 127.0.0.1"
+    );
+    assert!(
+        !probe("127.0.0.2"),
+        "domain allowlist must block another address in 127.0.0.0/8"
     );
 
     api.delete_box(&rec.id).unwrap();

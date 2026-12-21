@@ -112,6 +112,7 @@ fn full_policy_toml_roundtrip() {
         network: isobox::NetworkPolicy {
             mode: NetworkMode::AllowList,
             cidrs: vec!["192.168.0.0/16".parse::<Cidr>().unwrap()],
+            domains: Vec::new(),
         },
         limits: ResourceLimits {
             memory_bytes: Some(1024),
@@ -148,6 +149,7 @@ fn allow_list_requires_at_least_one_cidr() {
         network: isobox::NetworkPolicy {
             mode: NetworkMode::AllowList,
             cidrs: vec![],
+            domains: Vec::new(),
         },
         ..Policy::default()
     };
@@ -161,6 +163,7 @@ fn allow_all_and_deny_all_reject_cidrs() {
             network: isobox::NetworkPolicy {
                 mode,
                 cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+                domains: Vec::new(),
             },
             ..Policy::default()
         };
@@ -174,6 +177,7 @@ fn deny_all_without_cidrs_is_valid() {
         network: isobox::NetworkPolicy {
             mode: NetworkMode::DenyAll,
             cidrs: vec![],
+            domains: Vec::new(),
         },
         ..Policy::default()
     };
@@ -255,4 +259,83 @@ fn cidr_rejects_malformed_input() {
     ] {
         assert!(bad.parse::<Cidr>().is_err(), "should reject {bad:?}");
     }
+}
+
+#[test]
+fn allow_list_accepts_valid_domains_and_rejects_invalid_ones() {
+    let p = Policy {
+        network: isobox::NetworkPolicy {
+            mode: NetworkMode::AllowList,
+            cidrs: vec![],
+            domains: vec!["localhost".to_string(), "api.example.com".to_string()],
+        },
+        ..Policy::default()
+    };
+    assert!(p.validate().is_ok(), "{:?}", p.validate());
+
+    for mode in [NetworkMode::AllowAll, NetworkMode::DenyAll] {
+        let p = Policy {
+            network: isobox::NetworkPolicy {
+                mode,
+                cidrs: vec![],
+                domains: vec!["example.com".to_string()],
+            },
+            ..Policy::default()
+        };
+        assert!(matches!(p.validate(), Err(PolicyError::Network(_))));
+    }
+
+    let long_label = "a".repeat(64);
+    let long_total = [
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(62),
+    ]
+    .join(".");
+    let bad = [
+        "",
+        " bad.com",
+        "bad..com",
+        ".example.com",
+        "example.com.",
+        "-bad.com",
+        "bad-.com",
+        "*.example.com",
+        "http://x",
+        "127.0.0.1",
+        "exa mple.com",
+        long_label.as_str(),
+        long_total.as_str(),
+    ];
+    for domain in bad {
+        let p = Policy {
+            network: isobox::NetworkPolicy {
+                mode: NetworkMode::AllowList,
+                cidrs: vec![],
+                domains: vec![domain.to_string()],
+            },
+            ..Policy::default()
+        };
+        assert!(
+            matches!(p.validate(), Err(PolicyError::Network(_))),
+            "should reject domain {domain:?}"
+        );
+    }
+}
+
+#[test]
+fn domains_roundtrip_through_toml() {
+    let p = Policy {
+        network: isobox::NetworkPolicy {
+            mode: NetworkMode::AllowList,
+            cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+            domains: vec!["localhost".to_string(), "api.example.com".to_string()],
+        },
+        ..Policy::default()
+    };
+    let text = toml::to_string(&p).unwrap();
+    assert!(text.contains("domains"));
+    let back: Policy = toml::from_str(&text).unwrap();
+    assert_eq!(back, p);
 }

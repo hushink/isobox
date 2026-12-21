@@ -38,19 +38,22 @@ impl Policy {
         validate_mappings(&self.mappings).map_err(PolicyError::Mapping)?;
         match self.network.mode {
             NetworkMode::AllowList => {
-                if self.network.cidrs.is_empty() {
+                if self.network.cidrs.is_empty() && self.network.domains.is_empty() {
                     return Err(PolicyError::Network(
-                        "mode = \"allow-list\" requires at least one cidr".to_owned(),
+                        "mode = \"allow-list\" requires at least one cidr or domain".to_owned(),
                     ));
                 }
             }
             NetworkMode::AllowAll | NetworkMode::DenyAll => {
-                if !self.network.cidrs.is_empty() {
+                if !self.network.cidrs.is_empty() || !self.network.domains.is_empty() {
                     return Err(PolicyError::Network(
-                        "cidrs are only allowed with mode = \"allow-list\"".to_owned(),
+                        "cidrs/domains are only allowed with mode = \"allow-list\"".to_owned(),
                     ));
                 }
             }
+        }
+        for domain in &self.network.domains {
+            validate_domain(domain)?;
         }
         if self.limits.memory_bytes == Some(0) {
             return Err(PolicyError::Limits("memory_bytes must be > 0".to_owned()));
@@ -106,6 +109,9 @@ pub struct NetworkPolicy {
     pub mode: NetworkMode,
     #[serde(default)]
     pub cidrs: Vec<Cidr>,
+    /// Exact hostnames resolved to IP addresses when the policy is applied.
+    #[serde(default)]
+    pub domains: Vec<String>,
 }
 
 impl Default for NetworkPolicy {
@@ -113,8 +119,33 @@ impl Default for NetworkPolicy {
         Self {
             mode: NetworkMode::AllowAll,
             cidrs: Vec::new(),
+            domains: Vec::new(),
         }
     }
+}
+
+fn validate_domain(domain: &str) -> Result<(), PolicyError> {
+    let invalid = || PolicyError::Network(format!("invalid domain name: {domain:?}"));
+    if domain.is_empty()
+        || domain.len() > 253
+        || !domain.is_ascii()
+        || domain.parse::<IpAddr>().is_ok()
+    {
+        return Err(invalid());
+    }
+    for label in domain.split('.') {
+        let valid_label = !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-');
+        if !valid_label {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

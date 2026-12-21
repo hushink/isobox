@@ -3,6 +3,7 @@
 pub mod crypto;
 pub mod env;
 pub mod job;
+pub mod net;
 pub mod pipe;
 pub mod process;
 pub mod session;

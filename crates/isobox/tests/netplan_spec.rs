@@ -1,10 +1,11 @@
-use isobox::netplan::{RemoteAddr, plan_network_filters};
+use isobox::netplan::{RemoteAddr, plan_network_filters, plan_network_filters_resolved};
 use isobox::{NetworkMode, NetworkPolicy};
 
 fn policy(mode: NetworkMode, cidrs: &[&str]) -> NetworkPolicy {
     NetworkPolicy {
         mode,
         cidrs: cidrs.iter().map(|s| s.parse().unwrap()).collect(),
+        domains: Vec::new(),
     }
 }
 
@@ -103,6 +104,40 @@ fn cidr_host_bits_are_masked() {
         Some(RemoteAddr::V6 {
             addr: [0u8; 16],
             prefix: 0
+        })
+    );
+}
+
+#[test]
+fn resolved_domain_ips_become_permit_rules() {
+    let mut p = policy(NetworkMode::AllowList, &["10.0.0.0/8"]);
+    p.domains = vec!["example.com".to_string()];
+    let ips = [
+        "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        "::1".parse::<std::net::IpAddr>().unwrap(),
+    ];
+    let rules = plan_network_filters_resolved(&p, &ips);
+    assert_eq!(rules.len(), 5);
+    assert!(!rules[0].permit && !rules[1].permit);
+    assert!(!rules[2].ipv6 && rules[2].permit);
+    assert!(!rules[3].ipv6 && rules[3].permit);
+    assert_eq!(
+        rules[3].remote,
+        Some(RemoteAddr::V4 {
+            addr: u32::from(std::net::Ipv4Addr::new(127, 0, 0, 1)),
+            mask: u32::MAX,
+        })
+    );
+    assert!(rules[4].ipv6 && rules[4].permit);
+    assert_eq!(
+        rules[4].remote,
+        Some(RemoteAddr::V6 {
+            addr: {
+                let mut a = [0u8; 16];
+                a[15] = 1;
+                a
+            },
+            prefix: 128,
         })
     );
 }

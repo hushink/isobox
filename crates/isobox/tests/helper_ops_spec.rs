@@ -113,6 +113,7 @@ fn network_policy_allow_all_is_noop_and_non_admin_apply_is_rejected() {
         policy: NetworkPolicy {
             mode: NetworkMode::AllowAll,
             cidrs: vec![],
+            domains: Vec::new(),
         },
     };
     assert!(execute(&ok).is_ok());
@@ -122,6 +123,7 @@ fn network_policy_allow_all_is_noop_and_non_admin_apply_is_rejected() {
             policy: NetworkPolicy {
                 mode,
                 cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+                domains: Vec::new(),
             },
         };
         assert!(execute(&deny).is_err(), "{mode:?}");

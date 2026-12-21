@@ -4,9 +4,18 @@ use isobox::platform::PlatformError;
 use isobox::platform::crypto::{
     generate_nonce, generate_password, hex_decode, hex_encode, protect_secret, unprotect_secret,
 };
+use isobox::platform::net::resolve_domains;
 use isobox::platform::pipe::{connect, listen_once};
 use std::path::PathBuf;
 use std::time::Duration;
+
+#[test]
+fn resolve_domains_handles_localhost_and_errors() {
+    assert!(resolve_domains(&[]).unwrap().is_empty());
+    let ips = resolve_domains(&["localhost".to_string()]).unwrap();
+    assert!(ips.iter().any(|ip| ip.is_loopback()), "{ips:?}");
+    assert!(resolve_domains(&["".to_string()]).is_err());
+}
 
 #[test]
 fn password_is_random_alphanumeric_with_all_categories() {

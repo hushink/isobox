@@ -98,6 +98,7 @@ fn all_commands_roundtrip() {
             policy: NetworkPolicy {
                 mode: NetworkMode::DenyAll,
                 cidrs: vec![],
+                domains: Vec::new(),
             },
         },
         HelperCommand::DeleteBox {

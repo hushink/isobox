@@ -237,6 +237,7 @@ fn save_policy_applies_network_and_emits_event() {
     let new_policy = with_network(NetworkPolicy {
         mode: NetworkMode::DenyAll,
         cidrs: vec![],
+        domains: Vec::new(),
     });
     api.save_policy(&rec.id, &new_policy).unwrap();
 
@@ -264,6 +265,7 @@ fn save_policy_rolls_back_on_helper_failure() {
     let new_policy = with_network(NetworkPolicy {
         mode: NetworkMode::DenyAll,
         cidrs: vec![],
+        domains: Vec::new(),
     });
     let err = api.save_policy(&rec.id, &new_policy).unwrap_err();
     assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
@@ -284,6 +286,7 @@ fn save_policy_while_session_locked_persists_without_helper_call() {
     let new_policy = with_network(NetworkPolicy {
         mode: NetworkMode::DenyAll,
         cidrs: vec![],
+        domains: Vec::new(),
     });
     api.save_policy(&rec.id, &new_policy).unwrap();
     assert!(fake.commands().is_empty());

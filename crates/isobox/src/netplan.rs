@@ -29,23 +29,51 @@ pub struct FilterRule {
 }
 
 pub fn plan_network_filters(policy: &NetworkPolicy) -> Vec<FilterRule> {
+    plan_network_filters_resolved(policy, &[])
+}
+
+/// Like [`plan_network_filters`], adding one permit rule per resolved domain
+/// address (already expanded to host addresses by the caller).
+pub fn plan_network_filters_resolved(
+    policy: &NetworkPolicy,
+    resolved_domains: &[IpAddr],
+) -> Vec<FilterRule> {
     match policy.mode {
         NetworkMode::AllowAll => Vec::new(),
         NetworkMode::DenyAll => base_block_rules(),
         NetworkMode::AllowList => {
             let mut rules = base_block_rules();
             for cidr in &policy.cidrs {
-                let remote = addr_from_cidr(cidr);
-                let ipv6 = matches!(remote, RemoteAddr::V6 { .. });
-                rules.push(FilterRule {
-                    ipv6,
-                    permit: true,
-                    weight: PERMIT_WEIGHT,
-                    remote: Some(remote),
-                });
+                rules.push(permit_rule(addr_from_cidr(cidr)));
+            }
+            for ip in resolved_domains {
+                rules.push(permit_rule(addr_from_ip(*ip)));
             }
             rules
         }
+    }
+}
+
+fn permit_rule(remote: RemoteAddr) -> FilterRule {
+    let ipv6 = matches!(remote, RemoteAddr::V6 { .. });
+    FilterRule {
+        ipv6,
+        permit: true,
+        weight: PERMIT_WEIGHT,
+        remote: Some(remote),
+    }
+}
+
+fn addr_from_ip(ip: IpAddr) -> RemoteAddr {
+    match ip {
+        IpAddr::V4(a) => RemoteAddr::V4 {
+            addr: u32::from(a),
+            mask: u32::MAX,
+        },
+        IpAddr::V6(a) => RemoteAddr::V6 {
+            addr: a.octets(),
+            prefix: 128,
+        },
     }
 }
 
