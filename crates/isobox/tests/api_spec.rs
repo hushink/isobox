@@ -559,12 +559,12 @@ fn start_session_records_grants_and_revokes_stale_ones() {
     assert!(
         grants
             .iter()
-            .any(|m| m.host_path == PathBuf::from(r"C:\Windows\System32"))
+            .any(|m| m.host_path.as_path() == Path::new(r"C:\Windows\System32"))
     );
     assert!(
         grants
             .iter()
-            .any(|m| m.host_path == PathBuf::from(r"D:\Other"))
+            .any(|m| m.host_path.as_path() == Path::new(r"D:\Other"))
     );
 }
 

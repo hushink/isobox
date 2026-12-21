@@ -182,7 +182,8 @@ fn deny_all_without_cidrs_is_valid() {
 
 #[test]
 fn limits_are_validated() {
-    let cases: &[(Option<u64>, Option<u8>, Option<u32>, bool)] = &[
+    type LimitCase = (Option<u64>, Option<u8>, Option<u32>, bool);
+    let cases: &[LimitCase] = &[
         (Some(0), None, None, false),
         (Some(1), None, None, true),
         (None, Some(0), None, false),

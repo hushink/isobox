@@ -125,11 +125,9 @@ fn request_rejects_unsupported_version() {
 
 #[test]
 fn request_rejects_invalid_nonce_and_unknown_command() {
-    let bad_nonce = format!(
-        r#"{{"v":1,"nonce":"xyz","command":{{"cmd":"revoke-mapping","box_id":"ibx_0123456789ab","host_path":"C:\\Data"}}}}"#
-    );
+    let bad_nonce = r#"{"v":1,"nonce":"xyz","command":{"cmd":"revoke-mapping","box_id":"ibx_0123456789ab","host_path":"C:\\Data"}}"#;
     assert!(matches!(
-        HelperRequest::from_line(&bad_nonce),
+        HelperRequest::from_line(bad_nonce),
         Err(HelperProtocolError::InvalidNonce)
     ));
 
