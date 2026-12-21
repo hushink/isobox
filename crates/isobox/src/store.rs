@@ -1,0 +1,218 @@
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::id::BoxId;
+use crate::layout::Layout;
+use crate::policy::{Policy, PolicyError};
+
+/// A box definition as stored on disk (metadata + policy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxRecord {
+    pub id: BoxId,
+    pub display_name: String,
+    pub created_at_ms: u64,
+    pub policy: Policy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetaFile {
+    id: BoxId,
+    display_name: String,
+    created_at_ms: u64,
+}
+
+/// File-level box definition store. OS provisioning (account, ACLs) and box
+/// removal side effects are orchestrated by higher layers.
+pub struct Store {
+    layout: Layout,
+}
+
+impl Store {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Store {
+            layout: Layout::new(root),
+        }
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn create(&self, display_name: &str, policy: &Policy) -> Result<BoxRecord, StoreError> {
+        validate_display_name(display_name)?;
+        policy.validate().map_err(StoreError::InvalidPolicy)?;
+        let id = self.fresh_id();
+        let record = BoxRecord {
+            id,
+            display_name: display_name.to_owned(),
+            created_at_ms: now_ms(),
+            policy: policy.clone(),
+        };
+        let written = self.write_new(&record);
+        if written.is_err() {
+            let _ = fs::remove_dir_all(self.layout.box_dir(&record.id));
+        }
+        written.map(|()| record)
+    }
+
+    pub fn get(&self, id: &BoxId) -> Result<BoxRecord, StoreError> {
+        let meta_path = self.layout.meta_path(id);
+        if !meta_path.is_file() {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        let meta: MetaFile = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+        let policy: Policy = toml::from_str(&fs::read_to_string(self.layout.policy_path(id))?)?;
+        Ok(BoxRecord {
+            id: meta.id,
+            display_name: meta.display_name,
+            created_at_ms: meta.created_at_ms,
+            policy,
+        })
+    }
+
+    pub fn list(&self) -> Result<Vec<BoxRecord>, StoreError> {
+        let dir = self.layout.boxes_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if let Ok(id) = BoxId::parse(name) {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        ids.iter().map(|id| self.get(id)).collect()
+    }
+
+    pub fn save_policy(&self, id: &BoxId, policy: &Policy) -> Result<(), StoreError> {
+        policy.validate().map_err(StoreError::InvalidPolicy)?;
+        if !self.layout.meta_path(id).is_file() {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        self.write_policy(id, policy)
+    }
+
+    pub fn remove(&self, id: &BoxId) -> Result<(), StoreError> {
+        let dir = self.layout.box_dir(id);
+        if !dir.is_dir() {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn fresh_id(&self) -> BoxId {
+        loop {
+            let id = BoxId::generate();
+            if !self.layout.box_dir(&id).exists() {
+                return id;
+            }
+        }
+    }
+
+    fn write_new(&self, record: &BoxRecord) -> Result<(), StoreError> {
+        fs::create_dir_all(self.layout.profile_dir(&record.id))?;
+        fs::create_dir_all(self.layout.snapshots_dir(&record.id))?;
+        self.write_policy(&record.id, &record.policy)?;
+        let meta = MetaFile {
+            id: record.id.clone(),
+            display_name: record.display_name.clone(),
+            created_at_ms: record.created_at_ms,
+        };
+        fs::write(
+            self.layout.meta_path(&record.id),
+            serde_json::to_string_pretty(&meta)?,
+        )?;
+        Ok(())
+    }
+
+    fn write_policy(&self, id: &BoxId, policy: &Policy) -> Result<(), StoreError> {
+        fs::write(self.layout.policy_path(id), toml::to_string(policy)?)?;
+        Ok(())
+    }
+}
+
+fn validate_display_name(name: &str) -> Result<(), StoreError> {
+    let valid = !name.trim().is_empty()
+        && name.chars().count() <= 64
+        && !name.chars().any(|c| c.is_control());
+    if valid {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidName(
+            "display name must be 1..=64 chars, non-blank, without control characters".to_owned(),
+        ))
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    InvalidName(String),
+    InvalidPolicy(PolicyError),
+    NotFound(BoxId),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    TomlDe(toml::de::Error),
+    TomlSer(toml::ser::Error),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::InvalidName(msg) => write!(f, "invalid box name: {msg}"),
+            StoreError::InvalidPolicy(e) => write!(f, "invalid policy: {e}"),
+            StoreError::NotFound(id) => write!(f, "box not found: {id}"),
+            StoreError::Io(e) => write!(f, "i/o error: {e}"),
+            StoreError::Json(e) => write!(f, "metadata json error: {e}"),
+            StoreError::TomlDe(e) => write!(f, "policy toml parse error: {e}"),
+            StoreError::TomlSer(e) => write!(f, "policy toml serialize error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(e: serde_json::Error) -> Self {
+        StoreError::Json(e)
+    }
+}
+
+impl From<toml::de::Error> for StoreError {
+    fn from(e: toml::de::Error) -> Self {
+        StoreError::TomlDe(e)
+    }
+}
+
+impl From<toml::ser::Error> for StoreError {
+    fn from(e: toml::ser::Error) -> Self {
+        StoreError::TomlSer(e)
+    }
+}

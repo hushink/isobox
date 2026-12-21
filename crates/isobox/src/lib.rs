@@ -4,6 +4,7 @@ pub mod id;
 pub mod layout;
 pub mod mapping;
 pub mod policy;
+pub mod store;
 
 pub use id::{BoxId, IdError};
 pub use layout::{Layout, SnapshotNameError};
@@ -12,3 +13,4 @@ pub use policy::{
     Cidr, CidrParseError, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy,
     PolicyError, ResourceLimits, UiRestrictions,
 };
+pub use store::{BoxRecord, Store, StoreError};

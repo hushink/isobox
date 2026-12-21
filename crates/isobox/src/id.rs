@@ -1,10 +1,25 @@
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 /// Internal ASCII identifier of a sandbox box, also used as the sandbox
 /// account name and the on-disk directory name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BoxId(String);
+
+impl Serialize for BoxId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for BoxId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        BoxId::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
 
 impl BoxId {
     /// Generate a random id: `ibx_` followed by 12 lowercase hex digits.
