@@ -16,9 +16,9 @@ use windows::Win32::System::IO::DeviceIoControl;
 use windows::core::PCWSTR;
 
 use crate::id::BoxId;
-use crate::policy::{Mapping, MappingAccess, VirtualizationPolicy, WriteStrategy};
+use crate::policy::{Mapping, MappingAccess, RegistryMapping, VirtualizationPolicy, WriteStrategy};
 
-pub const DRIVER_PROTOCOL_VERSION: u32 = 1;
+pub const DRIVER_PROTOCOL_VERSION: u32 = 2;
 pub const DRIVER_DEVICE_PATH: &str = r"\\.\IsoboxControl";
 
 const FILE_DEVICE_UNKNOWN: u32 = 0x22;
@@ -70,6 +70,7 @@ pub struct DriverBoxPolicy {
     pub files_enabled: bool,
     pub write_strategy: WriteStrategy,
     pub mappings: Vec<Mapping>,
+    pub registry_mappings: Vec<RegistryMapping>,
 }
 
 pub trait DriverClient {
@@ -149,6 +150,11 @@ pub fn encode_box_policy(policy: &DriverBoxPolicy) -> Vec<u8> {
         write_u32(&mut buf, matching_access_code(mapping.access));
         write_utf16_string(&mut buf, &mapping.host_path.to_string_lossy());
     }
+    write_u32(&mut buf, policy.registry_mappings.len() as u32);
+    for mapping in &policy.registry_mappings {
+        write_u32(&mut buf, matching_access_code(mapping.access));
+        write_utf16_string(&mut buf, &mapping.key);
+    }
     buf
 }
 
@@ -187,6 +193,20 @@ pub fn decode_box_policy(buf: &[u8]) -> Result<DriverBoxPolicy, DriverError> {
         let host_path = PathBuf::from(read_utf16_string(buf, &mut pos)?);
         mappings.push(Mapping { host_path, access });
     }
+    let registry_mapping_count = read_u32(buf, &mut pos)?;
+    if registry_mapping_count > 1_000_000 {
+        return Err(DriverError::Protocol(format!(
+            "unreasonable registry mapping count {registry_mapping_count}"
+        )));
+    }
+    let mut registry_mappings = Vec::with_capacity(registry_mapping_count as usize);
+    for _ in 0..registry_mapping_count {
+        let access = decode_matching_access(read_u32(buf, &mut pos)?)?;
+        let key = read_utf16_string(buf, &mut pos)?;
+        crate::registry::validate_registry_key(&key)
+            .map_err(|e| DriverError::Protocol(format!("invalid registry key: {e}")))?;
+        registry_mappings.push(RegistryMapping { key, access });
+    }
     if pos != buf.len() {
         return Err(DriverError::Protocol("trailing bytes".to_string()));
     }
@@ -202,6 +222,7 @@ pub fn decode_box_policy(buf: &[u8]) -> Result<DriverBoxPolicy, DriverError> {
             WriteStrategy::Virtualize
         },
         mappings,
+        registry_mappings,
     })
 }
 
@@ -249,6 +270,7 @@ pub fn decode_remove_box(buf: &[u8]) -> Result<BoxId, DriverError> {
 /// Apply the mandatory driver policy for a session. Disabling is a no-op when
 /// the driver is not loaded; enabling fails closed so a policy requesting
 /// virtualization can never silently run with weaker v1 semantics.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_virtualization_policy(
     client: &dyn DriverClient,
     box_id: &BoxId,
@@ -257,6 +279,7 @@ pub fn apply_virtualization_policy(
     profile_dir: &Path,
     policy: &VirtualizationPolicy,
     mappings: &[Mapping],
+    registry_mappings: &[RegistryMapping],
 ) -> Result<(), String> {
     if policy.files {
         let request = DriverBoxPolicy {
@@ -267,6 +290,7 @@ pub fn apply_virtualization_policy(
             files_enabled: true,
             write_strategy: policy.strategy,
             mappings: mappings.to_vec(),
+            registry_mappings: registry_mappings.to_vec(),
         };
         client.set_box_policy(&request).map_err(|e| e.to_string())
     } else {

@@ -40,7 +40,8 @@ static void put_u16(Buf *b, ibx_u16 v) {
     b->data[b->len++] = (ibx_u8)((v >> 8) & 0xFF);
 }
 
-static void make_policy(Buf *b, ibx_u32 flags, ibx_u32 mapping_count) {
+static void make_policy_full(Buf *b, ibx_u32 flags, ibx_u32 mapping_count,
+                             ibx_u32 registry_count) {
     ibx_u32 i;
     memset(b, 0, sizeof(*b));
     put_u32(b, IBX_WIRE_VERSION);
@@ -54,6 +55,16 @@ static void make_policy(Buf *b, ibx_u32 flags, ibx_u32 mapping_count) {
         put_u32(b, i % 2);
         put_str(b, i == 0 ? "C:\\Data\\Input" : "D:\\Out");
     }
+    put_u32(b, registry_count);
+    for (i = 0; i < registry_count; ++i) {
+        put_u32(b, i % 2);
+        put_str(b, i == 0 ? "HKLM\\SOFTWARE\\IsBoxTest\\One"
+                          : "HKLM\\SOFTWARE\\IsBoxTest\\Two");
+    }
+}
+
+static void make_policy(Buf *b, ibx_u32 flags, ibx_u32 mapping_count) {
+    make_policy_full(b, flags, mapping_count, 0);
 }
 
 static void make_remove(Buf *b, const char *box_id) {
@@ -91,6 +102,29 @@ int main(void) {
     make_policy(&b, 0, 0);
     CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 1);
     CHECK(view.mapping_count == 0 && view.mappings_bytes == 0);
+    CHECK(view.registry_mapping_count == 0);
+    CHECK(view.registry_mappings_bytes == 0);
+
+    make_policy_full(&b, IBX_WIRE_FLAG_FILES, 1, 2);
+    CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 1);
+    CHECK(view.registry_mapping_count == 2);
+    {
+        const ibx_u8 *cursor = view.registry_mappings;
+        const ibx_u8 *end = view.registry_mappings + view.registry_mappings_bytes;
+        for (i = 0; i < view.registry_mapping_count; ++i) {
+            ibx_u32 access;
+            const ibx_u8 *path;
+            ibx_u32 path_bytes;
+            CHECK(ibx_wire_next_mapping(&cursor, end, &access, &path,
+                                        &path_bytes) == 1);
+            CHECK(access == i % 2);
+            CHECK(path_bytes ==
+                  (ibx_u32)strlen(i == 0 ? "HKLM\\SOFTWARE\\IsBoxTest\\One"
+                                         : "HKLM\\SOFTWARE\\IsBoxTest\\Two") *
+                      2);
+        }
+        CHECK(cursor == end);
+    }
 
     make_policy(&b, IBX_WIRE_FLAG_FILES | IBX_WIRE_FLAG_DENY_WRITES, 0);
     CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 1);
@@ -102,7 +136,7 @@ int main(void) {
     CHECK(ibx_parse_box_policy(0, 0, &view) == 0);
     CHECK(ibx_parse_box_policy(b.data, 7, &view) == 0);
     make_policy(&b, 0, 0);
-    b.data[0] = 2; /* bad version */
+    b.data[0] = 3; /* bad version */
     CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 0);
     make_policy(&b, 4, 0); /* unknown flags */
     CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 0);

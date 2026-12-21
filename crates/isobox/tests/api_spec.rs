@@ -971,6 +971,10 @@ fn start_session_applies_and_clears_virtualization_policy() {
             host_path: PathBuf::from(r"C:\Data\Input"),
             access: MappingAccess::ReadOnly,
         }],
+        registry_mappings: vec![RegistryMapping {
+            key: r"HKLM\SOFTWARE\IsBoxTest\One".to_string(),
+            access: MappingAccess::ReadWrite,
+        }],
         virtualization: VirtualizationPolicy {
             files: true,
             ..VirtualizationPolicy::default()
@@ -992,8 +996,9 @@ fn start_session_applies_and_clears_virtualization_policy() {
                 profile_dir,
                 policy,
                 mappings,
+                registry_mappings,
                 ..
-            } => Some((box_dir, profile_dir, policy, mappings)),
+            } => Some((box_dir, profile_dir, policy, mappings, registry_mappings)),
             _ => None,
         })
         .unwrap_or_else(|| panic!("virtualization command missing: {flat:?}"));
@@ -1015,6 +1020,13 @@ fn start_session_applies_and_clears_virtualization_policy() {
             .any(|m| m.host_path == Path::new(r"C:\Windows\System32")),
         "{:?}",
         applied.3
+    );
+    assert!(
+        applied.4.iter().any(|m| {
+            m.key == r"HKLM\SOFTWARE\IsBoxTest\One" && m.access == MappingAccess::ReadWrite
+        }),
+        "{:?}",
+        applied.4
     );
     assert!(api.store().virtualization_active(&rec.id).unwrap());
 

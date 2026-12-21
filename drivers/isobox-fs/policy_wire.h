@@ -15,7 +15,7 @@ typedef char ibx_check_u8[(sizeof(ibx_u8) == 1) ? 1 : -1];
 typedef char ibx_check_u16[(sizeof(ibx_u16) == 2) ? 1 : -1];
 typedef char ibx_check_u32[(sizeof(ibx_u32) == 4) ? 1 : -1];
 
-#define IBX_WIRE_VERSION 1u
+#define IBX_WIRE_VERSION 2u
 #define IBX_WIRE_FLAG_FILES 1u
 #define IBX_WIRE_FLAG_DENY_WRITES 2u
 #define IBX_WIRE_MAX_MAPPINGS 4096u
@@ -35,6 +35,9 @@ typedef struct {
     ibx_u32 mapping_count;
     const ibx_u8 *mappings;
     ibx_u32 mappings_bytes;
+    ibx_u32 registry_mapping_count;
+    const ibx_u8 *registry_mappings;
+    ibx_u32 registry_mappings_bytes;
 } IbxBoxPolicyWire;
 
 /* Returns 1 on success, 0 on malformed input. */

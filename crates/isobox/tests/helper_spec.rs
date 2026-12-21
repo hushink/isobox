@@ -236,6 +236,10 @@ fn virtualization_policy_command_roundtrip() {
             host_path: PathBuf::from(r"C:\Data\Input"),
             access: MappingAccess::ReadOnly,
         }],
+        registry_mappings: vec![isobox::RegistryMapping {
+            key: r"HKLM\SOFTWARE\IsBoxTest\One".to_string(),
+            access: MappingAccess::ReadOnly,
+        }],
     };
     let req = HelperRequest::new(NONCE.to_string(), command);
     let line = req.to_line().unwrap();

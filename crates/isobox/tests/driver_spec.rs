@@ -3,7 +3,7 @@ use isobox::driver::{
     IOCTL_ISOBOX_SET_BOX_POLICY, apply_virtualization_policy, decode_box_policy, decode_remove_box,
     encode_box_policy, encode_remove_box, remove_box,
 };
-use isobox::{BoxId, Mapping, MappingAccess, VirtualizationPolicy, WriteStrategy};
+use isobox::{BoxId, Mapping, MappingAccess, RegistryMapping, VirtualizationPolicy, WriteStrategy};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -29,12 +29,22 @@ fn sample_policy(files_enabled: bool) -> DriverBoxPolicy {
                 access: MappingAccess::ReadWrite,
             },
         ],
+        registry_mappings: vec![
+            RegistryMapping {
+                key: r"HKLM\SOFTWARE\IsBoxTest\One".to_string(),
+                access: MappingAccess::ReadOnly,
+            },
+            RegistryMapping {
+                key: r"HKLM\SOFTWARE\IsBoxTest\Two".to_string(),
+                access: MappingAccess::ReadWrite,
+            },
+        ],
     }
 }
 
 #[test]
 fn driver_protocol_constants_match_kernel_contract() {
-    assert_eq!(DRIVER_PROTOCOL_VERSION, 1);
+    assert_eq!(DRIVER_PROTOCOL_VERSION, 2);
     assert_eq!(IOCTL_ISOBOX_SET_BOX_POLICY, 0x0022_A004);
     assert_eq!(IOCTL_ISOBOX_REMOVE_BOX, 0x0022_A008);
 }
@@ -56,6 +66,7 @@ fn box_policy_wire_roundtrips() {
 
     let empty = DriverBoxPolicy {
         mappings: Vec::new(),
+        registry_mappings: Vec::new(),
         ..sample_policy(true)
     };
     assert_eq!(
@@ -80,7 +91,7 @@ fn box_policy_wire_rejects_malformed_payloads() {
     ));
     let valid = encode_box_policy(&sample_policy(true));
     let mut bad_version = valid.clone();
-    bad_version[..4].copy_from_slice(&2u32.to_le_bytes());
+    bad_version[..4].copy_from_slice(&3u32.to_le_bytes());
     assert!(matches!(
         decode_box_policy(&bad_version),
         Err(DriverError::Protocol(_))
@@ -196,6 +207,7 @@ fn apply_virtualization_fails_closed_when_driver_missing() {
             ..VirtualizationPolicy::default()
         },
         &[],
+        &[],
     );
     assert!(
         enabled.unwrap_err().contains("unavailable"),
@@ -213,6 +225,7 @@ fn apply_virtualization_fails_closed_when_driver_missing() {
         std::path::Path::new(r"C:\box"),
         std::path::Path::new(r"C:\box\profile"),
         &VirtualizationPolicy::default(),
+        &[],
         &[],
     );
     assert!(disabled.is_ok(), "disabling without a driver is a no-op");
@@ -236,6 +249,7 @@ fn apply_virtualization_propagates_driver_rejection() {
             ..VirtualizationPolicy::default()
         },
         &[],
+        &[],
     )
     .unwrap_err();
     assert!(err.contains("bad request"), "{err}");
@@ -246,6 +260,7 @@ fn apply_virtualization_propagates_driver_rejection() {
         std::path::Path::new(r"C:\box"),
         std::path::Path::new(r"C:\box\profile"),
         &VirtualizationPolicy::default(),
+        &[],
         &[],
     )
     .unwrap_err();
@@ -272,6 +287,10 @@ fn apply_virtualization_sends_enabled_policy() {
             ..VirtualizationPolicy::default()
         },
         &mappings,
+        &[RegistryMapping {
+            key: r"HKLM\SOFTWARE\IsBoxTest\One".to_string(),
+            access: MappingAccess::ReadOnly,
+        }],
     )
     .unwrap();
     assert_eq!(

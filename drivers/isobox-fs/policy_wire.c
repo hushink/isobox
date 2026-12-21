@@ -122,8 +122,10 @@ int ibx_parse_box_policy(const ibx_u8 *buf, ibx_u32 len, IbxBoxPolicyWire *out) 
     ibx_u32 flags;
     IbxBoxPolicyWire parsed;
     ibx_u32 mapping_count;
+    ibx_u32 registry_count;
     ibx_u32 i;
     const ibx_u8 *mappings_start;
+    const ibx_u8 *registry_start;
     const ibx_u8 *cursor;
     const ibx_u8 *end;
 
@@ -161,13 +163,34 @@ int ibx_parse_box_policy(const ibx_u8 *buf, ibx_u32 len, IbxBoxPolicyWire *out) 
             return 0;
         }
     }
+    if (cursor == end) {
+        return 0; /* v2 requires the registry mapping count section */
+    }
+    pos = (ibx_u32)(cursor - buf);
+    if (!read_u32(buf, len, &pos, &registry_count) ||
+        registry_count > IBX_WIRE_MAX_MAPPINGS) {
+        return 0;
+    }
+    registry_start = buf + pos;
+    cursor = registry_start;
+    for (i = 0; i < registry_count; ++i) {
+        ibx_u32 access;
+        const ibx_u8 *path;
+        ibx_u32 path_bytes;
+        if (!ibx_wire_next_mapping(&cursor, end, &access, &path, &path_bytes)) {
+            return 0;
+        }
+    }
     if (cursor != end) {
         return 0;
     }
     parsed.flags = flags;
     parsed.mapping_count = mapping_count;
     parsed.mappings = mappings_start;
-    parsed.mappings_bytes = (ibx_u32)(end - mappings_start);
+    parsed.mappings_bytes = (ibx_u32)((registry_start - 4) - mappings_start);
+    parsed.registry_mapping_count = registry_count;
+    parsed.registry_mappings = registry_start;
+    parsed.registry_mappings_bytes = (ibx_u32)(end - registry_start);
     *out = parsed;
     return 1;
 }

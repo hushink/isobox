@@ -389,6 +389,7 @@ impl Isobox {
                 profile_dir: layout.profile_dir(id),
                 policy: policy.virtualization.clone(),
                 mappings: mappings.clone(),
+                registry_mappings: registry_mappings.clone(),
             });
         }
         if let Err(e) = self.execute_batch(commands) {

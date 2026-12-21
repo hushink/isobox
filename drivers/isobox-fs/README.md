@@ -7,7 +7,7 @@
 - 处理 IOCTL：
   - `0x0022A004` `IOCTL_ISOBOX_SET_BOX_POLICY`（function `0x801`）
   - `0x0022A008` `IOCTL_ISOBOX_REMOVE_BOX`（function `0x802`）
-  - 载荷格式与 `crates/isobox/src/driver.rs` 一致（版本 1，UTF-16LE 字符串，每盒策略按 box_id 替换/移除）。
+  - 载荷格式与 `crates/isobox/src/driver.rs` 一致（版本 2，UTF-16LE 字符串，含文件映射列表与显式注册表映射列表；每盒策略按 box_id 替换/移除）。
 - 策略表通过自旋锁保护；解析失败返回 `STATUS_INVALID_PARAMETER`。P2 回调实现前，携带 `files` 标志的策略返回 `STATUS_NOT_SUPPORTED`（fail-closed），不会在回调尚未实现时放行写穿透。
 - `virt_core.c/.h`：文件虚拟化路由核心（纯 C，可宿主机测试）：显式映射/盒 profile/盒内部路径优先；`strategy` 默认为虚拟化（未映射写/删全部重定向，读/枚举先虚拟层后宿主），可选拒绝策略（拒绝未映射写/删，读/枚举走宿主）；构造 `<box_dir>\virtual\<Drive>\...` 与墓碑路径；畸形路径（相对路径、`.`/`..`、空组件）fail-closed。
 - `reg_virt.c/.h`：P4 注册表透明虚拟化路由核心（纯 C + 宿主机测试）：HKCU 自有 hive 直通；显式注册表映射优先（只读映射写/删拒绝）；未映射 HKLM/HKCR 读/枚举走虚拟优先合并、写/删重定向到虚拟键/墓碑存储 `<virtual_base>\Keys\<HKLM|HKCR>\...`；其他 hive 写拒绝；畸形路径 fail-closed。

@@ -136,6 +136,7 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             profile_dir,
             policy,
             mappings,
+            registry_mappings,
         } => {
             let sid = lookup_account_sid(box_id.as_str())?;
             crate::driver::apply_virtualization_policy(
@@ -146,6 +147,7 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
                 profile_dir,
                 policy,
                 mappings,
+                registry_mappings,
             )
         }
         HelperCommand::DeleteBox {

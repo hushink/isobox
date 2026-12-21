@@ -40,6 +40,11 @@ typedef struct _ISOBOX_MAPPING {
     UNICODE_STRING Path;
 } ISOBOX_MAPPING;
 
+typedef struct _ISOBOX_REGISTRY_MAPPING {
+    ULONG Access;
+    UNICODE_STRING Key;
+} ISOBOX_REGISTRY_MAPPING;
+
 typedef struct _ISOBOX_BOX_POLICY {
     LIST_ENTRY Link;
     ULONG Flags;
@@ -49,6 +54,8 @@ typedef struct _ISOBOX_BOX_POLICY {
     UNICODE_STRING ProfileDir;
     ULONG MappingCount;
     ISOBOX_MAPPING *Mappings;
+    ULONG RegistryMappingCount;
+    ISOBOX_REGISTRY_MAPPING *RegistryMappings;
 } ISOBOX_BOX_POLICY;
 
 static PFLT_FILTER g_Filter;
@@ -79,6 +86,12 @@ static VOID FreeBoxPolicy(ISOBOX_BOX_POLICY *policy) {
             FreeUnicodeString(&policy->Mappings[i].Path);
         }
         ExFreePoolWithTag(policy->Mappings, ISOBOX_POOL_TAG);
+    }
+    if (policy->RegistryMappings != NULL) {
+        for (i = 0; i < policy->RegistryMappingCount; ++i) {
+            FreeUnicodeString(&policy->RegistryMappings[i].Key);
+        }
+        ExFreePoolWithTag(policy->RegistryMappings, ISOBOX_POOL_TAG);
     }
     ExFreePoolWithTag(policy, ISOBOX_POOL_TAG);
 }
@@ -169,6 +182,40 @@ static NTSTATUS BuildBoxPolicy(const ibx_u8 *buf, ibx_u32 len,
             policy->Mappings[i].Access = access;
             status = CopyWireString(path, path_bytes,
                                     &policy->Mappings[i].Path);
+            if (!NT_SUCCESS(status)) {
+                goto fail;
+            }
+        }
+    }
+
+    if (view.registry_mapping_count > 0) {
+        policy->RegistryMappings = ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            (SIZE_T)view.registry_mapping_count * sizeof(ISOBOX_REGISTRY_MAPPING),
+            ISOBOX_POOL_TAG);
+        if (policy->RegistryMappings == NULL) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail;
+        }
+        RtlZeroMemory(
+            policy->RegistryMappings,
+            (SIZE_T)view.registry_mapping_count *
+                sizeof(ISOBOX_REGISTRY_MAPPING));
+        policy->RegistryMappingCount = view.registry_mapping_count;
+        cursor = view.registry_mappings;
+        end = view.registry_mappings + view.registry_mappings_bytes;
+        for (i = 0; i < view.registry_mapping_count; ++i) {
+            ibx_u32 access;
+            const ibx_u8 *path;
+            ibx_u32 path_bytes;
+            if (!ibx_wire_next_mapping(&cursor, end, &access, &path,
+                                       &path_bytes)) {
+                status = STATUS_INVALID_PARAMETER;
+                goto fail;
+            }
+            policy->RegistryMappings[i].Access = access;
+            status = CopyWireString(path, path_bytes,
+                                    &policy->RegistryMappings[i].Key);
             if (!NT_SUCCESS(status)) {
                 goto fail;
             }
