@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
@@ -18,7 +18,8 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
@@ -71,6 +72,18 @@ impl Connection {
             }
         }
         String::from_utf8(buf).map_err(|_| PlatformError::InvalidUtf8)
+    }
+
+    /// PID of the process that created the server end of this pipe.
+    pub fn server_pid(&self) -> Result<u32, PlatformError> {
+        let mut pid = 0u32;
+        unsafe {
+            GetNamedPipeServerProcessId(
+                HANDLE(self.reader.get_ref().as_raw_handle() as _),
+                &mut pid,
+            )?;
+        }
+        Ok(pid)
     }
 }
 
@@ -204,30 +217,34 @@ fn current_user_sid_string() -> Result<String, PlatformError> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
-        let result = (|| -> Result<String, PlatformError> {
-            let mut needed = 0u32;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-            if needed == 0 {
-                return Err(windows::core::Error::from_thread().into());
-            }
-            let words = (needed as usize).div_ceil(size_of::<usize>());
-            let mut buf = vec![0usize; words];
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr() as *mut c_void),
-                needed,
-                &mut needed,
-            )?;
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut sid_str = PWSTR::null();
-            ConvertSidToStringSidW(user.User.Sid, &mut sid_str)?;
-            let text = sid_str.to_string().map_err(|_| PlatformError::InvalidUtf8);
-            LocalFree(Some(HLOCAL(sid_str.0 as *mut c_void)));
-            text
-        })();
+        let result = token_user_sid_string(token);
         let _ = CloseHandle(token);
         result
+    }
+}
+
+pub(crate) fn token_user_sid_string(token: HANDLE) -> Result<String, PlatformError> {
+    unsafe {
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err(windows::core::Error::from_thread().into());
+        }
+        let words = (needed as usize).div_ceil(size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_str = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid_str)?;
+        let text = sid_str.to_string().map_err(|_| PlatformError::InvalidUtf8);
+        LocalFree(Some(HLOCAL(sid_str.0 as *mut c_void)));
+        text
     }
 }
 

@@ -4,6 +4,7 @@ pub mod api;
 pub mod box_lock;
 pub mod event;
 pub mod helper;
+pub mod helper_ops;
 pub mod id;
 pub mod layout;
 pub mod mapping;

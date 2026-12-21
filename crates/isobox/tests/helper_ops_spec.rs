@@ -1,0 +1,75 @@
+use isobox::MappingAccess;
+use isobox::helper::HelperCommand;
+use isobox::helper_ops::{acl_grant_sid, acl_revoke_sid, execute, sid_has_ace};
+use isobox::{BoxId, NetworkMode, NetworkPolicy};
+use std::path::{Path, PathBuf};
+
+const FAKE_SID: &str = "S-1-5-21-1-2-3-1001";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("isobox-test-{}", BoxId::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn acl_grant_and_revoke_on_owned_file() {
+    let tmp = TempDir::new();
+    let file = tmp.0.join("data.txt");
+    std::fs::write(&file, "x").unwrap();
+
+    assert!(!sid_has_ace(&file, FAKE_SID).unwrap());
+    acl_grant_sid(&file, FAKE_SID, MappingAccess::ReadOnly).unwrap();
+    assert!(sid_has_ace(&file, FAKE_SID).unwrap());
+    acl_grant_sid(&file, FAKE_SID, MappingAccess::ReadWrite).unwrap();
+    assert!(sid_has_ace(&file, FAKE_SID).unwrap());
+    acl_revoke_sid(&file, FAKE_SID).unwrap();
+    assert!(!sid_has_ace(&file, FAKE_SID).unwrap());
+    acl_revoke_sid(&file, FAKE_SID).unwrap();
+}
+
+#[test]
+fn acl_grant_rejects_invalid_sid_and_missing_path() {
+    let tmp = TempDir::new();
+    let file = tmp.0.join("data.txt");
+    std::fs::write(&file, "x").unwrap();
+    assert!(acl_grant_sid(&file, "not-a-sid", MappingAccess::ReadOnly).is_err());
+    assert!(acl_revoke_sid(&file, "not-a-sid").is_err());
+    assert!(sid_has_ace(&file, "not-a-sid").is_err());
+
+    let missing = Path::new(r"C:\definitely-missing-isobox-test\file.txt");
+    assert!(acl_grant_sid(missing, FAKE_SID, MappingAccess::ReadOnly).is_err());
+}
+
+#[test]
+fn network_policy_allow_all_is_noop_and_others_report_unimplemented() {
+    let id = BoxId::parse("ibx_0123456789ab").unwrap();
+    let ok = HelperCommand::ApplyNetworkPolicy {
+        box_id: id.clone(),
+        policy: NetworkPolicy {
+            mode: NetworkMode::AllowAll,
+            cidrs: vec![],
+        },
+    };
+    assert!(execute(&ok).is_ok());
+    for mode in [NetworkMode::DenyAll, NetworkMode::AllowList] {
+        let deny = HelperCommand::ApplyNetworkPolicy {
+            box_id: id.clone(),
+            policy: NetworkPolicy {
+                mode,
+                cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+            },
+        };
+        assert!(execute(&deny).is_err(), "{mode:?}");
+    }
+}
