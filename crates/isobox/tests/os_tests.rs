@@ -1418,3 +1418,63 @@ fn network_policy_blocks_and_allows_udp_loopback() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn mapping_access_can_switch_between_read_write_and_read_only() {
+    require_admin();
+    let tmp = TempRoot::in_dir(PathBuf::from(r"C:\ProgramData"));
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let shared = tmp.0.join("shared-toggle");
+    std::fs::create_dir_all(&shared).unwrap();
+    let mapping = |access| Policy {
+        mappings: vec![Mapping {
+            host_path: shared.clone(),
+            access,
+        }],
+        ..Policy::default()
+    };
+    let rec = api
+        .create_box("os-test-toggle", &mapping(MappingAccess::ReadWrite))
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let write = |name: &str| {
+        StartSpec::new(r"C:\Windows\System32\cmd.exe").args(format!(
+            r#"/C echo {name}> "{}\{name}.txt""#,
+            shared.display()
+        ))
+    };
+    api.start_session(&rec.id, &write("one")).unwrap().wait();
+    assert!(shared.join("one.txt").is_file());
+
+    api.save_policy(&rec.id, &mapping(MappingAccess::ReadOnly))
+        .unwrap();
+    api.start_session(&rec.id, &write("two")).unwrap().wait();
+    assert!(
+        !shared.join("two.txt").exists(),
+        "switching to read-only must deny writes"
+    );
+    let read_spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(format!(
+        r#"/C type "{}\one.txt" > "%USERPROFILE%\read.txt""#,
+        shared.display()
+    ));
+    api.start_session(&rec.id, &read_spec).unwrap().wait();
+    assert!(
+        std::fs::read_to_string(profile.join("read.txt"))
+            .unwrap_or_default()
+            .contains("one"),
+        "read-only mapping must still allow reads"
+    );
+
+    api.save_policy(&rec.id, &mapping(MappingAccess::ReadWrite))
+        .unwrap();
+    api.start_session(&rec.id, &write("three")).unwrap().wait();
+    assert!(
+        shared.join("three.txt").is_file(),
+        "switching back to read-write must allow writes again"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
