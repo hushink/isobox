@@ -7,7 +7,7 @@ use isobox::elevated_helper::{ElevatedHelper, LaunchMode, is_process_elevated};
 use isobox::helper_ops::{lookup_account_sid, sid_has_ace};
 use isobox::{
     BoxId, EventKind, Isobox, IsoboxError, Mapping, MappingAccess, NetworkMode, NetworkPolicy,
-    Policy, StartSpec,
+    Policy, ResourceLimits, StartSpec,
 };
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -464,4 +464,154 @@ fn process_tree_events_and_concurrent_boxes() {
     api.delete_box(&b.id).unwrap();
     guard_a.disarm();
     guard_b.disarm();
+}
+
+#[test]
+fn elevated_mode_runs_helper_via_runas() {
+    require_admin();
+    let tmp = TempRoot::new();
+    // Even from an already-elevated runner, LaunchMode::Elevate exercises the
+    // ShellExecuteEx "runas" spawn path.
+    let helper = Arc::new(ElevatedHelper::new(
+        PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")),
+        LaunchMode::Elevate,
+    ));
+    let api = Isobox::with_helper(&tmp.0, helper);
+    let rec = api
+        .create_box("os-test-elevate", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(r#"/C exit 0"#);
+    api.start_session(&rec.id, &spec).unwrap().wait();
+    api.delete_box(&rec.id).unwrap();
+    assert!(lookup_account_sid(rec.id.as_str()).is_err());
+    guard.disarm();
+}
+
+#[test]
+fn max_processes_limit_blocks_child_spawns() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let policy = Policy {
+        limits: ResourceLimits {
+            max_processes: Some(1),
+            ..ResourceLimits::default()
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("os-test-limit", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let events = api.subscribe();
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe")
+        .args(r#"/C ping -n 2 127.0.0.1 >nul & exit 0"#);
+    api.start_session(&rec.id, &spec).unwrap().wait();
+
+    let mut kinds = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        kinds.push(ev.kind);
+    }
+    let spawns: Vec<_> = kinds
+        .iter()
+        .filter_map(|k| match k {
+            EventKind::ProcessSpawned { exe_path, .. } => Some(exe_path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        spawns.len() <= 2,
+        "conhost may accompany the root, but no other children: {spawns:?}"
+    );
+    assert!(
+        !spawns
+            .iter()
+            .any(|p| p.to_string_lossy().to_lowercase().ends_with("ping.exe")),
+        "{spawns:?}"
+    );
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+fn probe_loopback_v6(api: &Isobox, id: &BoxId) -> (bool, String) {
+    let listener = TcpListener::bind(std::net::SocketAddr::from((
+        std::net::Ipv6Addr::LOCALHOST,
+        0,
+    )))
+    .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let cmd = format!(
+        r#"-NoProfile -Command "$c=[Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetworkV6);try{{$c.Connect([Net.IPAddress]::IPv6Loopback,{port});exit 0}}catch{{[IO.File]::WriteAllText($env:USERPROFILE+'\v6log.txt',($_|Out-String));exit 1}}""#
+    );
+    api.start_session(id, &StartSpec::new(ps).args(cmd))
+        .unwrap()
+        .wait();
+    let log = std::fs::read_to_string(api.store().layout().profile_dir(id).join("v6log.txt"))
+        .unwrap_or_default();
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    let ok = loop {
+        match listener.accept() {
+            Ok(_) => break true,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break false,
+        }
+    };
+    (ok, log)
+}
+
+#[test]
+fn network_policy_blocks_and_allows_ipv6_loopback() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api.create_box("os-test-net6", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+
+    let (ok, log) = probe_loopback_v6(&api, &rec.id);
+    assert!(
+        ok,
+        "allow-all should permit an IPv6 loopback connect; log={log:?}"
+    );
+    api.save_policy(
+        &rec.id,
+        &Policy {
+            network: NetworkPolicy {
+                mode: NetworkMode::DenyAll,
+                cidrs: vec![],
+            },
+            ..Policy::default()
+        },
+    )
+    .unwrap();
+    let (ok, log) = probe_loopback_v6(&api, &rec.id);
+    assert!(
+        !ok,
+        "deny-all must block an IPv6 loopback connect; log={log:?}"
+    );
+    api.save_policy(
+        &rec.id,
+        &Policy {
+            network: NetworkPolicy {
+                mode: NetworkMode::AllowList,
+                cidrs: vec!["::1/128".parse().unwrap()],
+            },
+            ..Policy::default()
+        },
+    )
+    .unwrap();
+    let (ok, log) = probe_loopback_v6(&api, &rec.id);
+    assert!(
+        ok,
+        "allow-list containing ::1/128 must permit it; log={log:?}"
+    );
+    api.save_policy(&rec.id, &Policy::default()).unwrap();
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
 }
