@@ -209,3 +209,28 @@ fn mapping_grants_roundtrip_and_persist() {
         Err(StoreError::NotFound(_))
     ));
 }
+
+#[test]
+fn writes_replace_files_without_leaving_temp_files() {
+    let tmp = TempRoot::new();
+    let store = tmp.store();
+    let rec = store.create("A", &Policy::default()).unwrap();
+    let new_policy = Policy {
+        auto_read_only_exe_dir: false,
+        ..Policy::default()
+    };
+    store.save_policy(&rec.id, &new_policy).unwrap();
+    let grants = vec![Mapping {
+        host_path: PathBuf::from(r"C:\Data\In"),
+        access: MappingAccess::ReadOnly,
+    }];
+    store.save_mapping_grants(&rec.id, &grants).unwrap();
+
+    assert_eq!(store.get(&rec.id).unwrap().policy, new_policy);
+    assert_eq!(store.mapping_grants(&rec.id).unwrap(), grants);
+    let box_dir = store.layout().box_dir(&rec.id);
+    for entry in std::fs::read_dir(&box_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".tmp-"), "temp file left behind: {name}");
+    }
+}

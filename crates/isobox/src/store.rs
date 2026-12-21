@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -144,10 +144,8 @@ impl Store {
         if !self.layout.meta_path(id).is_file() {
             return Err(StoreError::NotFound(id.clone()));
         }
-        fs::write(
-            self.layout.grants_path(id),
-            serde_json::to_string_pretty(grants)?,
-        )?;
+        let json = serde_json::to_string_pretty(grants)?;
+        write_atomic(&self.layout.grants_path(id), json.as_bytes())?;
         Ok(())
     }
 
@@ -160,10 +158,8 @@ impl Store {
     }
 
     fn write_meta(&self, id: &BoxId, meta: &MetaFile) -> Result<(), StoreError> {
-        fs::write(
-            self.layout.meta_path(id),
-            serde_json::to_string_pretty(meta)?,
-        )?;
+        let json = serde_json::to_string_pretty(meta)?;
+        write_atomic(&self.layout.meta_path(id), json.as_bytes())?;
         Ok(())
     }
 
@@ -190,9 +186,27 @@ impl Store {
     }
 
     fn write_policy(&self, id: &BoxId, policy: &Policy) -> Result<(), StoreError> {
-        fs::write(self.layout.policy_path(id), toml::to_string(policy)?)?;
+        let toml = toml::to_string(policy)?;
+        write_atomic(&self.layout.policy_path(id), toml.as_bytes())?;
         Ok(())
     }
+}
+
+/// Write via a same-directory temporary file and rename so a crash never
+/// leaves a truncated metadata/policy/grants file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = parent.join(format!(".{name}.tmp-{}", BoxId::generate().as_str()));
+    fs::write(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 fn validate_display_name(name: &str) -> Result<(), StoreError> {

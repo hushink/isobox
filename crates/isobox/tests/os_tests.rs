@@ -1478,3 +1478,43 @@ fn mapping_access_can_switch_between_read_write_and_read_only() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn restore_snapshot_keeps_profile_usable_for_next_session() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api
+        .create_box("os-test-restore-acl", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let write = |name: &str| {
+        StartSpec::new(r"C:\Windows\System32\cmd.exe")
+            .args(format!(r#"/C echo {name}> "%USERPROFILE%\{name}.txt""#))
+    };
+    api.start_session(&rec.id, &write("alpha")).unwrap().wait();
+    api.create_snapshot(&rec.id, "s1").unwrap();
+    api.start_session(&rec.id, &write("changed"))
+        .unwrap()
+        .wait();
+    assert!(profile.join("changed.txt").is_file());
+
+    api.restore_snapshot(&rec.id, "s1").unwrap();
+    assert!(profile.join("alpha.txt").is_file());
+    assert!(!profile.join("changed.txt").exists());
+
+    api.start_session(&rec.id, &write("after")).unwrap().wait();
+    assert!(
+        profile.join("after.txt").is_file(),
+        "session after atomic restore must still write into the box profile"
+    );
+    assert!(
+        !PathBuf::from(r"C:\Users").join(rec.id.as_str()).exists(),
+        "restore must keep the profile inside the box"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

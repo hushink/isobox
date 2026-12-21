@@ -1,5 +1,5 @@
 use isobox::platform::env::{
-    encode_env_block, merge_env, sandbox_identity_env, sandbox_profile_env,
+    encode_env_block, merge_env, sandbox_identity_env, sandbox_profile_env, sanitize_host_env,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -54,5 +54,48 @@ fn sandbox_identity_env_sets_account_domain_and_home() {
     if let Ok(computer) = std::env::var("COMPUTERNAME") {
         assert_eq!(env["USERDOMAIN"], computer);
         assert_eq!(env["LOGONSERVER"], format!(r"\\{computer}"));
+    }
+}
+
+#[test]
+fn host_env_is_filtered_to_system_allowlist() {
+    let vars = map(&[
+        ("Path", r"C:\Windows\system32"),
+        ("SystemRoot", r"C:\Windows"),
+        ("ProgramFiles", r"C:\Program Files"),
+        ("COMPUTERNAME", "HOSTPC"),
+        ("AWS_SECRET_ACCESS_KEY", "top-secret"),
+        ("GITHUB_TOKEN", "ghp_secret"),
+        ("USERNAME", "hostuser"),
+        ("USERPROFILE", r"C:\Users\hostuser"),
+        ("OneDrive", r"C:\Users\hostuser\OneDrive"),
+        ("TEMP", r"C:\Users\hostuser\AppData\Local\Temp"),
+    ]);
+    let filtered = sanitize_host_env(vars);
+    assert_eq!(
+        filtered.get("Path").map(String::as_str),
+        Some(r"C:\Windows\system32")
+    );
+    assert_eq!(
+        filtered.get("SystemRoot").map(String::as_str),
+        Some(r"C:\Windows")
+    );
+    assert_eq!(
+        filtered.get("ProgramFiles").map(String::as_str),
+        Some(r"C:\Program Files")
+    );
+    assert_eq!(
+        filtered.get("COMPUTERNAME").map(String::as_str),
+        Some("HOSTPC")
+    );
+    for dropped in [
+        "AWS_SECRET_ACCESS_KEY",
+        "GITHUB_TOKEN",
+        "USERNAME",
+        "USERPROFILE",
+        "OneDrive",
+        "TEMP",
+    ] {
+        assert!(!filtered.contains_key(dropped), "leaked {dropped}");
     }
 }

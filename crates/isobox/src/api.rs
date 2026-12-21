@@ -165,11 +165,8 @@ impl Isobox {
             Ok(())
         })();
         if let Err(e) = provision {
-            let _ = self.helper.execute(HelperCommand::DeleteBox {
-                box_id: rec.id.clone(),
-                box_dir: layout.box_dir(&rec.id),
-                revoke_paths: Vec::new(),
-            });
+            // The helper rolls back partial provisioning inside the same
+            // elevated invocation, so no second helper call/UAC is needed.
             let _ = self.store.remove(&rec.id);
             return Err(e);
         }
@@ -451,7 +448,7 @@ impl Isobox {
                 if active == 0 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(10));
             }
             let exit_code = process.exit_code().unwrap_or(0);
             hub.publish(EventKind::ProcessExited {

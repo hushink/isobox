@@ -189,7 +189,11 @@ fn create_box_rolls_back_when_network_policy_fails() {
     assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
     assert!(api.store().list().unwrap().is_empty());
     let cmds = fake.commands();
-    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert_eq!(
+        cmds.len(),
+        1,
+        "create_box failure must not need a second helper invocation: {cmds:?}"
+    );
     let HelperCommand::Batch { commands } = &cmds[0] else {
         panic!("create_box must send a batch: {:?}", cmds[0]);
     };
@@ -198,7 +202,6 @@ fn create_box_rolls_back_when_network_policy_fails() {
         commands[1],
         HelperCommand::ApplyNetworkPolicy { .. }
     ));
-    assert!(matches!(cmds[1], HelperCommand::DeleteBox { .. }));
 }
 
 #[test]

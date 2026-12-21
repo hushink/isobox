@@ -25,24 +25,24 @@
 - 显式映射模型：沙盒程序用宿主原绝对路径访问被映射目录（helper 对沙盒账户授 ACL）；只读映射写入失败；读写映射直写宿主目录，不在快照内、不可回滚；未映射路径写入失败；提供"自动只读映射可执行文件所在目录"开关。
 - 每个沙盒是库根目录（默认 `%LOCALAPPDATA%\isobox`，可在构造库实例时配置）下的自包含目录，按宿主 Windows 用户归属，不做跨 Windows 用户共享。Windows 对从未登录过的新账户总在 `C:\Users\<account>` 创建 profile（忽略预写的 `ProfileImagePath`，symlink 会导致回退到临时 profile），因此 provision 时由提权 helper 先以该账户引导登录一次生成 profile，再把整个 profile 目录移入盒内 `profile/` 并把 `ProfileImagePath` 指向盒内路径（跨卷时复制普通文件、丢弃旧式自引用 junction）；宿主用户与沙盒账户都对盒内 profile 有完全控制权限。删盒 = 停会话 + 清理默认位置/临时 profile 残留与 `.bak` 键 + 删盒目录 + 删账户。
 - 盒目录布局：`<root>/boxes/<box_id>/{meta.json, policy.toml, grants.json, profile/, snapshots/<name>/}`。已授予的映射 ACL 记录在 `grants.json`：下次会话启动时差量回收不再需要的映射（含自动只读映射的 exe 目录），删盒时全部回收。
-- 策略落盘为可读 TOML，内部元数据为 JSON；未知策略字段报错。
+- 策略落盘为可读 TOML，内部元数据为 JSON；未知策略字段报错；`meta.json`/`policy.toml`/`grants.json` 均写入同目录临时文件后原子重命名，避免崩溃留下截断文件。
 - 网络：默认放行出站；策略可配 deny-all 或 IPv4/IPv6 CIDR 出站白名单，由 helper 按沙盒账户 SID 在 WFP 上落实；v1 不管入站；deny-all/白名单只管出站，回环按同一条规则处理。已知限制：系统 ICMP API（ping / IcmpSendEcho 经内核 NSI/nsiproxy 事务发送）产生的 ICMP echo 在 WFP `ALE_AUTH_CONNECT` 层归属 SYSTEM 而非调用方用户 SID，静态过滤器无法按沙盒账户匹配，因此不拦截 ping；需内核 callout 驱动才能真正按沙盒阻断，留待后续。TCP/UDP 等套接字流量仍按 SID 正常过滤（已实测 deny-all 拦截非回环 TCP）。
 - 策略字段最小集：映射列表、自动只读映射 exe 目录开关、网络策略、Job 资源限制（内存上限、CPU 速率百分比、最大活动进程数）、注入环境变量、UI 限制开关；磁盘配额/注册表规则/剪贴板细粒度规则放后。
 - 会话启动时冻结策略快照，运行中修改只持久化、下次新会话生效（Job 限制也不热改）。
-- 会话环境变量：`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`TEMP`/`TMP` 指向盒内 profile；`USERNAME` 为沙盒账户名，`USERDOMAIN`/`LOGONSERVER` 固定为本机，`HOMEDRIVE`/`HOMEPATH` 指向盒内 profile，避免宿主身份/家目录路径泄漏进沙盒；策略 `env` 仍可在最上层覆盖。
-- 快照的创建/恢复/删除与重置要求无活动会话（均以盒锁判定）。快照 = 对盒数据目录（`profile/` + 盒内存储）的完整独立拷贝，不含元数据/凭据/账户本身；可命名、列出、删除；回滚 = 丢弃当前数据恢复快照点；重置 = 初始空沙盒；提交/导出 = 把盒内指定文件/目录复制到显式宿主目标路径，不自动合并回系统路径。导出允许在会话运行中执行：逐级以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开、遇到 reparse point（含导出目录内部条目）一律拒绝，并在打开句柄上用最终路径校验仍在盒 profile 内，防止并发替换 junction 越界读取；运行时导出是当前文件内容快照，不保证事务一致性。重置或恢复空快照后 profile 缺少 `NTUSER.DAT`，此时 Windows 登录会丢弃 ProfileList 项并回退临时 profile；因此 `start_session` 在登录前检测到缺少该 hive 时，会从系统默认用户模板（`%SystemDrive%\Users\Default`，跳过旧式 junction）重新播种 profile。
+- 会话环境变量：`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`TEMP`/`TMP` 指向盒内 profile；`USERNAME` 为沙盒账户名，`USERDOMAIN`/`LOGONSERVER` 固定为本机，`HOMEDRIVE`/`HOMEPATH` 指向盒内 profile，避免宿主身份/家目录路径泄漏进沙盒；宿主环境仅按白名单透传系统级变量（`SystemRoot`/`Path`/`ProgramFiles*`/`COMPUTERNAME` 等），其余宿主变量（可能含凭据、宿主用户路径）一律不进入沙盒；策略 `env` 可在最上层注入/覆盖任意变量。
+- 快照的创建/恢复/删除与重置要求无活动会话（均以盒锁判定）。快照 = 对盒数据目录（`profile/` + 盒内存储）的完整独立拷贝，不含元数据/凭据/账户本身；可命名、列出、删除；回滚 = 丢弃当前数据恢复快照点（先复制到盒内 staging 目录并复制原 profile 的 DACL，完成后目录重命名交换，失败保留原 profile）；重置 = 初始空沙盒；提交/导出 = 把盒内指定文件/目录复制到显式宿主目标路径，不自动合并回系统路径。导出允许在会话运行中执行：逐级以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开、遇到 reparse point（含导出目录内部条目）一律拒绝，并在打开句柄上用最终路径校验仍在盒 profile 内，防止并发替换 junction 越界读取；运行时导出是当前文件内容快照，不保证事务一致性。重置或恢复空快照后 profile 缺少 `NTUSER.DAT`，此时 Windows 登录会丢弃 ProfileList 项并回退临时 profile；因此 `start_session` 在登录前检测到缺少该 hive 时，会从系统默认用户模板（`%SystemDrive%\Users\Default`，跳过旧式 junction）重新播种 profile。
 
 ## 提权与 helper
 
 - 独立 `isobox-helper.exe`，由库在宿主 exe 同级目录或 `ISOBOX_HELPER` 环境变量处定位；若其路径对当前普通用户可写则拒绝提权并报错；文档要求随 UI 安装包放进 Program Files 等管理员可写目录。
-- 固定命令集：建账户 + 重定向 profile + ACL、映射授权/回收、WFP 规则、删盒；经命名管道通信并校验调用方身份；UAC 按需弹出，无常驻服务。高层操作通过 `Batch` 复合命令在一次提权调用内按序执行（遇首个失败即停、禁止嵌套），建盒/起会话/删盒/策略应用各只触发一次 UAC（建盒失败回滚可能再触发一次）。
-- 删盒流程（helper 提权执行，单次 UAC）：校验无活动会话 → 尽力回收记录映射 ACL → 杀该账户 SID 残留进程 → 按 SID 删 WFP 规则 → 删 `ProfileList` 重定向项 → 删盒目录 → `NetUserDel` 删账户 → 删元数据（`DeleteBox` 命令携带待回收映射路径）。每步幂等、失败可重试；UAC 被拒则不执行删除。
+- 固定命令集：建账户 + 重定向 profile + ACL、映射授权/回收、WFP 规则、删盒；经命名管道通信并校验调用方身份；UAC 按需弹出，无常驻服务。高层操作通过 `Batch` 复合命令在一次提权调用内按序执行（遇首个失败即停、禁止嵌套）；建盒失败时 helper 在本次调用内回滚已完成的 `ProvisionBox`，因此建盒/起会话/删盒/策略应用连失败回滚路径也各只触发一次 UAC。
+- 删盒流程（helper 提权执行，单次 UAC）：校验无活动会话 → 回收记录映射 ACL（回收失败则中止）→ 按 SID 删 WFP 规则（失败则中止）→ 杀该账户 SID 残留进程 → 删 `ProfileList` 重定向项与默认位置残留 → 删盒目录 → `NetUserDel` 删账户 → 删元数据（`DeleteBox` 命令携带待回收映射路径）。每步幂等、失败可重试；UAC 被拒则不执行删除。
 - 删除有活动会话的沙盒返回错误，由调用方先 stop。
 
 ## 事件与审计
 
 - 运行期内存事件流（不落盘），多订阅者，事件带单调序号 + 时间戳。
-- v1 事件：沙盒/快照生命周期、会话开始/结束、进程 spawn/exit（pid、ppid、可执行路径、退出码）、策略变更。根进程 spawn 事件立即发出（ppid 为宿主进程 pid）；子进程通过约 50ms 轮询 Job 进程列表发现，ppid 取自系统进程快照，存活短于轮询间隔的子进程可能漏报 spawn/exit。
+- v1 事件：沙盒/快照生命周期、会话开始/结束、进程 spawn/exit（pid、ppid、可执行路径、退出码）、策略变更。根进程 spawn 事件立即发出（ppid 为宿主进程 pid）；子进程通过约 10ms 轮询 Job 进程列表发现，ppid 取自系统进程快照，存活短于轮询间隔的子进程可能漏报 spawn/exit。
 - 不做文件/注册表访问审计；网络阻断事件不列为 v1 承诺。
 
 ## 测试（严格 TDD）

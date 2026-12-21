@@ -339,3 +339,38 @@ fn export_rejects_paths_through_intermediate_reparse_point() {
     ));
     assert!(!dest.exists());
 }
+
+#[test]
+fn restore_failure_preserves_existing_profile_data() {
+    let tmp = TempRoot::new();
+    let store = tmp.store();
+    let rec = store.create("A", &Policy::default()).unwrap();
+    let layout = store.layout();
+    let profile = layout.profile_dir(&rec.id);
+    write(&profile.join("keep.txt"), "keep");
+
+    snapshot::create(layout, &rec.id, "s1").unwrap();
+    let snap = layout.snapshot_dir(&rec.id, "s1").unwrap();
+    let outside = tmp.0.join("outside");
+    write(&outside.join("secret.txt"), "secret");
+    let status = Command::new("cmd.exe")
+        .raw_arg(format!(
+            "/C mklink /J \"{}\" \"{}\"",
+            snap.join("badlink").display(),
+            outside.display()
+        ))
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to create junction");
+
+    let err = snapshot::restore(layout, &rec.id, "s1").unwrap_err();
+    assert!(
+        matches!(err, SnapshotError::ReparsePointNotAllowed(_)),
+        "{err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(profile.join("keep.txt")).unwrap(),
+        "keep",
+        "failed restore must leave existing profile data untouched"
+    );
+}

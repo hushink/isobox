@@ -106,7 +106,7 @@ fn batch_executes_commands_and_rejects_empty_or_nested() {
 }
 
 #[test]
-fn network_policy_allow_all_is_noop_and_others_report_unimplemented() {
+fn network_policy_allow_all_is_noop_and_non_admin_apply_is_rejected() {
     let id = BoxId::parse("ibx_0123456789ab").unwrap();
     let ok = HelperCommand::ApplyNetworkPolicy {
         box_id: id.clone(),

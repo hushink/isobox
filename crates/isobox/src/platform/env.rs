@@ -34,8 +34,50 @@ pub fn encode_env_block(env: &BTreeMap<String, String>) -> Vec<u16> {
     block
 }
 
+const HOST_ENV_ALLOWLIST: &[&str] = &[
+    "ALLUSERSPROFILE",
+    "COMSPEC",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "COMPUTERNAME",
+    "DRIVERDATA",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+    "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "PROCESSOR_LEVEL",
+    "PROCESSOR_REVISION",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PUBLIC",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "WINDIR",
+];
+
+/// Copy only host variables that describe the Windows installation and
+/// machine; user-specific paths, identity variables and arbitrary host
+/// variables (which may hold credentials) must not leak into the sandbox.
+/// Profile/identity layers and the policy `env` layer supply the rest.
+pub fn sanitize_host_env(
+    vars: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
+    vars.into_iter()
+        .filter(|(key, _)| {
+            HOST_ENV_ALLOWLIST
+                .iter()
+                .any(|allowed| key.eq_ignore_ascii_case(allowed))
+        })
+        .collect()
+}
+
 pub fn host_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    sanitize_host_env(std::env::vars())
 }
 
 /// Profile-derived variables pointing into the box data directory so apps

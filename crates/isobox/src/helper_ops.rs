@@ -86,7 +86,18 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             box_id,
             password,
             profile_dir,
-        } => provision_box(box_id, password, profile_dir),
+        } => {
+            let result = provision_box(box_id, password, profile_dir);
+            if result.is_err() {
+                let box_dir = profile_dir
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| profile_dir.clone());
+                let _ = delete_wfp_filters_for_box(box_id);
+                let _ = cleanup_box(box_id, &box_dir);
+            }
+            result
+        }
         HelperCommand::GrantMapping {
             box_id,
             host_path,
@@ -107,11 +118,18 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             box_dir,
             revoke_paths,
         } => {
-            // Best-effort ACL revocation before removal; deletion proceeds
-            // even if a mapping path can no longer be revoked.
+            // All mapping ACLs must be revoked before the box and account are
+            // removed; otherwise the SID ACEs would be orphaned with no way
+            // to retry. ACL revoke is idempotent for missing paths/no-ACE.
             if let Ok(sid) = lookup_account_sid(box_id.as_str()) {
+                let mut errors = Vec::new();
                 for path in revoke_paths {
-                    let _ = acl_revoke_sid(path, &sid);
+                    if let Err(e) = acl_revoke_sid(path, &sid) {
+                        errors.push(format!("revoke {}: {e}", path.display()));
+                    }
+                }
+                if !errors.is_empty() {
+                    return Err(errors.join("; "));
                 }
             }
             delete_box(box_id, box_dir)
@@ -120,11 +138,37 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             if commands.is_empty() {
                 return Err("empty helper batch".to_string());
             }
+            let mut provisioned: Option<(BoxId, PathBuf)> = None;
             for (index, command) in commands.iter().enumerate() {
                 if matches!(command, HelperCommand::Batch { .. }) {
                     return Err("nested helper batch is not allowed".to_string());
                 }
-                execute(command).map_err(|e| format!("batch step {} failed: {e}", index + 1))?;
+                match execute(command) {
+                    Ok(()) => {
+                        if let HelperCommand::ProvisionBox {
+                            box_id,
+                            profile_dir,
+                            ..
+                        } = command
+                        {
+                            provisioned = Some((box_id.clone(), profile_dir.clone()));
+                        }
+                    }
+                    Err(e) => {
+                        let mut message = format!("batch step {} failed: {e}", index + 1);
+                        if let Some((box_id, profile_dir)) = provisioned {
+                            let box_dir = profile_dir
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| profile_dir.clone());
+                            let _ = delete_wfp_filters_for_box(&box_id);
+                            if let Err(rollback_err) = cleanup_box(&box_id, &box_dir) {
+                                message.push_str(&format!("; rollback failed: {rollback_err}"));
+                            }
+                        }
+                        return Err(message);
+                    }
+                }
             }
             Ok(())
         }
@@ -274,9 +318,17 @@ fn current_user_sid_string() -> Result<String, String> {
 }
 
 pub fn delete_box(box_id: &BoxId, box_dir: &Path) -> Result<(), String> {
+    // Propagate WFP cleanup failure before removing anything else so the
+    // delete operation stays retryable and filters cannot leak.
+    delete_wfp_filters_for_box(box_id).map_err(|e| format!("delete WFP filters: {e}"))?;
+    cleanup_box(box_id, box_dir)
+}
+
+/// Remaining account/profile/box cleanup steps; callers that must be
+/// best-effort (provision rollback) ignore the returned error.
+fn cleanup_box(box_id: &BoxId, box_dir: &Path) -> Result<(), String> {
     let account = box_id.as_str();
     let mut errors: Vec<String> = Vec::new();
-    let _ = delete_wfp_filters_for_box(box_id);
     if let Ok(sid) = lookup_account_sid(account) {
         kill_processes_of_sid(&sid);
         if let Err(e) = remove_profile_list_entry(&sid) {
@@ -291,11 +343,11 @@ pub fn delete_box(box_id: &BoxId, box_dir: &Path) -> Result<(), String> {
         leftovers.push(PathBuf::from(r"C:\Users").join(format!("{account}.{computer}")));
     }
     for path in leftovers {
-        if let Err(e) = force_remove_path(&path) {
+        if let Err(e) = force_remove_box_tree(&path) {
             errors.push(format!("remove {}: {e}", path.display()));
         }
     }
-    if let Err(e) = force_remove_path(box_dir) {
+    if let Err(e) = force_remove_box_tree(box_dir) {
         errors.push(format!("remove box dir {}: {e}", box_dir.display()));
     }
     let name_w = to_wide(account);
@@ -598,8 +650,64 @@ fn kill_processes_of_sid(sid: &str) -> u32 {
     killed
 }
 
+/// Remove a profile/box tree, retrying transient sharing errors and, if
+/// access is still denied, re-granting the invoking user full control on the
+/// tree (Windows creates protected-ACL entries like `SFAP\cache1.bin` inside
+/// profiles that omit the user SID).
+fn force_remove_box_tree(path: &Path) -> std::io::Result<()> {
+    match force_remove_with_retry(path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if let Ok(sid) = current_user_sid_string() {
+                grant_tree_access_best_effort(path, &sid);
+            }
+            force_remove_with_retry(path).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("{e} (after ACL reset; initial: {first})"))
+            })
+        }
+    }
+}
+
+fn grant_tree_access_best_effort(path: &Path, sid: &str) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return,
+    };
+    if is_reparse(&meta) {
+        return;
+    }
+    let inheritance = if meta.is_dir() {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    } else {
+        NO_INHERITANCE
+    };
+    let _ = apply_explicit_access(path, sid, GRANT_ACCESS, PROFILE_FULL_ACCESS, inheritance);
+    if meta.is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            grant_tree_access_best_effort(&entry.path(), sid);
+        }
+    }
+}
+
 /// Remove a file, directory tree, or reparse point (link) without following
-/// links: Windows profiles contain legacy self-referential junctions.
+/// links: Windows profiles contain legacy self-referential junctions. Retries
+/// transient sharing errors while the user profile service unloads registry
+/// hives after the sandbox processes exit.
+fn force_remove_with_retry(path: &Path) -> std::io::Result<()> {
+    for attempt in 0..60 {
+        match force_remove_path(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33 | 145)) && attempt < 59 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
 fn force_remove_path(path: &Path) -> std::io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,

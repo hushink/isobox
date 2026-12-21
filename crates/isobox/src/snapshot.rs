@@ -7,9 +7,15 @@ use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
+use std::ptr;
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+};
+use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
+use windows::core::PCWSTR;
 
 use crate::id::BoxId;
 use crate::layout::{Layout, SnapshotNameError};
@@ -72,7 +78,9 @@ pub fn delete(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotErr
     remove_entry(&dir)
 }
 
-/// Discard current box data and restore the named snapshot.
+/// Discard current box data and restore the named snapshot. The snapshot is
+/// staged into a sibling directory and swapped in so a failed restore leaves
+/// the existing profile untouched.
 pub fn restore(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotError> {
     ensure_box(layout, id)?;
     let snap = layout.snapshot_dir(id, name)?;
@@ -80,10 +88,90 @@ pub fn restore(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotEr
         return Err(SnapshotError::NotFound(snap));
     }
     let profile = layout.profile_dir(id);
-    clear_dir(&profile)?;
-    // shortcut: non-atomic restore; upgrade if crash consistency of restore matters.
+    let box_dir = layout.box_dir(id);
+    // Clean up staging directories left by a crash of an earlier restore.
+    if let Ok(entries) = fs::read_dir(&box_dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(".restore-") {
+                let _ = remove_entry(&entry.path());
+            }
+        }
+    }
+    let nonce = BoxId::generate();
+    let stage = box_dir.join(format!(".restore-stage-{}", nonce.as_str()));
+    let backup = box_dir.join(format!(".restore-backup-{}", nonce.as_str()));
     let root = canonical_or_self(&snap);
-    copy_dir_all(&snap, &profile, &root)
+    if let Err(e) = copy_dir_all(&snap, &stage, &root) {
+        let _ = remove_entry(&stage);
+        return Err(e);
+    }
+    let had_profile = profile.is_dir();
+    if had_profile {
+        if let Err(e) = copy_dacl(&profile, &stage) {
+            let _ = remove_entry(&stage);
+            return Err(io_at(&profile, e));
+        }
+        if let Err(e) = fs::rename(&profile, &backup) {
+            let _ = remove_entry(&stage);
+            return Err(io_at(&profile, e));
+        }
+    }
+    if let Err(e) = fs::rename(&stage, &profile) {
+        let _ = remove_entry(&stage);
+        if had_profile {
+            let _ = fs::rename(&backup, &profile);
+        }
+        return Err(io_at(&profile, e));
+    }
+    if had_profile {
+        let _ = remove_entry(&backup);
+    }
+    Ok(())
+}
+
+/// Give a staged restore directory the same DACL as the existing profile
+/// (host full control plus sandbox account full control).
+fn copy_dacl(src: &Path, dst: &Path) -> io::Result<()> {
+    let src_w = to_wide(src);
+    let dst_w = to_wide(dst);
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        let err = GetNamedSecurityInfoW(
+            PCWSTR(src_w.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        if err.is_err() {
+            return Err(io::Error::from_raw_os_error(err.0 as i32));
+        }
+        let set = SetNamedSecurityInfoW(
+            PCWSTR(dst_w.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl),
+            None,
+        );
+        LocalFree(Some(HLOCAL(sd.0)));
+        if set.is_err() {
+            return Err(io::Error::from_raw_os_error(set.0 as i32));
+        }
+    }
+    Ok(())
+}
+
+fn to_wide(path: &Path) -> Vec<u16> {
+    path.to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// Discard current box data, returning the box to its initial empty state.
@@ -351,10 +439,26 @@ fn copy_dir_all(src: &Path, dst: &Path, root: &Path) -> Result<(), SnapshotError
         if meta.is_dir() {
             copy_dir_all(&entry_path, &target, root)?;
         } else if meta.is_file() {
-            fs::copy(&entry_path, &target).map_err(|e| io_at(&entry_path, e))?;
+            copy_file_with_retry(&entry_path, &target)?;
         }
     }
     Ok(())
+}
+
+/// The user profile service can hold registry hive files (NTUSER.DAT,
+/// UsrClass.dat) briefly after the last sandbox process exits; retry sharing
+/// violations while the profile unloads.
+fn copy_file_with_retry(src: &Path, dst: &Path) -> Result<(), SnapshotError> {
+    for attempt in 0..40 {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && attempt < 39 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(io_at(src, e)),
+        }
+    }
+    unreachable!("retry loop always returns")
 }
 
 fn clear_dir(dir: &Path) -> Result<(), SnapshotError> {
