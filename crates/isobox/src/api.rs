@@ -94,6 +94,18 @@ pub struct Isobox {
 }
 
 impl Isobox {
+    /// Production constructor: locates `isobox-helper.exe` next to the host
+    /// executable (or via `ISOBOX_HELPER`) and requests elevation on demand.
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, IsoboxError> {
+        let host_exe =
+            std::env::current_exe().map_err(|e| IsoboxError::Platform(PlatformError::Io(e)))?;
+        let helper = crate::elevated_helper::ElevatedHelper::from_host_exe(
+            &host_exe,
+            crate::elevated_helper::LaunchMode::Elevate,
+        )?;
+        Ok(Isobox::with_helper(root, Arc::new(helper)))
+    }
+
     pub fn with_helper(root: impl Into<PathBuf>, helper: Arc<dyn HelperClient>) -> Self {
         Isobox {
             store: Store::new(root),

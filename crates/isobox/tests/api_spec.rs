@@ -466,3 +466,10 @@ fn start_session_blocked_when_locked() {
     ));
     drop(lock);
 }
+
+#[test]
+fn new_constructor_uses_host_exe_directory() {
+    let tmp = TempRoot::new();
+    let api = Isobox::new(&tmp.0).unwrap();
+    assert!(api.store().list().unwrap().is_empty());
+}

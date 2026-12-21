@@ -8,6 +8,9 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+os-tests = []
+
 [dependencies]
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
