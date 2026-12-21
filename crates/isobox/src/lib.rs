@@ -12,9 +12,9 @@ pub mod store;
 pub use event::{Event, EventHub, EventKind};
 pub use id::{BoxId, IdError};
 pub use layout::{Layout, SnapshotNameError};
-pub use mapping::{effective_mappings, validate_host_path, validate_mappings, MappingError};
+pub use mapping::{MappingError, effective_mappings, validate_host_path, validate_mappings};
 pub use policy::{
-    Cidr, CidrParseError, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy,
-    PolicyError, ResourceLimits, UiRestrictions,
+    Cidr, CidrParseError, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, PolicyError,
+    ResourceLimits, UiRestrictions,
 };
 pub use store::{BoxRecord, Store, StoreError};

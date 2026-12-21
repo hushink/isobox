@@ -55,7 +55,10 @@ impl fmt::Display for HelperPathError {
 impl std::error::Error for HelperPathError {}
 
 pub fn is_valid_nonce(nonce: &str) -> bool {
-    nonce.len() == 32 && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// One request per helper invocation (the helper runs elevated, executes a
@@ -100,7 +103,9 @@ impl fmt::Debug for HelperCommand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HelperCommand::ProvisionBox {
-                box_id, profile_dir, ..
+                box_id,
+                profile_dir,
+                ..
             } => f
                 .debug_struct("ProvisionBox")
                 .field("box_id", box_id)
@@ -166,8 +171,15 @@ impl HelperRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum HelperResponse {
-    Ok { v: u32, nonce: String },
-    Err { v: u32, nonce: String, message: String },
+    Ok {
+        v: u32,
+        nonce: String,
+    },
+    Err {
+        v: u32,
+        nonce: String,
+        message: String,
+    },
 }
 
 impl HelperResponse {

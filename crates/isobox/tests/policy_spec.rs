@@ -79,7 +79,10 @@ block_handles = false
     );
     assert_eq!(p.network.mode, NetworkMode::AllowList);
     assert_eq!(p.network.cidrs[0].prefix(), 8);
-    assert_eq!(p.network.cidrs[0].addr(), "10.0.0.0".parse::<IpAddr>().unwrap());
+    assert_eq!(
+        p.network.cidrs[0].addr(),
+        "10.0.0.0".parse::<IpAddr>().unwrap()
+    );
     assert_eq!(p.network.cidrs[1].prefix(), 32);
     assert_eq!(
         p.limits,

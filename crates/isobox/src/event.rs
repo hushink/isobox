@@ -102,7 +102,9 @@ impl EventHub {
             kind,
         };
         // Drop disconnected subscribers; never fail the publisher.
-        inner.subscribers.retain(|tx| tx.send(event.clone()).is_ok());
+        inner
+            .subscribers
+            .retain(|tx| tx.send(event.clone()).is_ok());
         event
     }
 }

@@ -1,9 +1,9 @@
 use isobox::{
-    helper::{
-        is_valid_nonce, resolve_helper_path, HelperCommand, HelperPathError, HelperProtocolError,
-        HelperRequest, HelperResponse, HELPER_FILE_NAME, HELPER_PROTOCOL_VERSION,
-    },
     BoxId, MappingAccess, NetworkMode, NetworkPolicy,
+    helper::{
+        HELPER_FILE_NAME, HELPER_PROTOCOL_VERSION, HelperCommand, HelperPathError,
+        HelperProtocolError, HelperRequest, HelperResponse, is_valid_nonce, resolve_helper_path,
+    },
 };
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -114,7 +114,9 @@ fn all_commands_roundtrip() {
 
 #[test]
 fn request_rejects_unsupported_version() {
-    let json = format!(r#"{{"v":999,"nonce":"{NONCE}","command":{{"cmd":"revoke-mapping","box_id":"ibx_0123456789ab","host_path":"C:\\Data"}}}}"#);
+    let json = format!(
+        r#"{{"v":999,"nonce":"{NONCE}","command":{{"cmd":"revoke-mapping","box_id":"ibx_0123456789ab","host_path":"C:\\Data"}}}}"#
+    );
     assert!(matches!(
         HelperRequest::from_line(&json),
         Err(HelperProtocolError::UnsupportedVersion(999))
@@ -123,7 +125,9 @@ fn request_rejects_unsupported_version() {
 
 #[test]
 fn request_rejects_invalid_nonce_and_unknown_command() {
-    let bad_nonce = format!(r#"{{"v":1,"nonce":"xyz","command":{{"cmd":"revoke-mapping","box_id":"ibx_0123456789ab","host_path":"C:\\Data"}}}}"#);
+    let bad_nonce = format!(
+        r#"{{"v":1,"nonce":"xyz","command":{{"cmd":"revoke-mapping","box_id":"ibx_0123456789ab","host_path":"C:\\Data"}}}}"#
+    );
     assert!(matches!(
         HelperRequest::from_line(&bad_nonce),
         Err(HelperProtocolError::InvalidNonce)

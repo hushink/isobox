@@ -119,7 +119,9 @@ pub fn listen_once(pipe_name: &str, timeout: Duration) -> Result<Connection, Pla
         hEvent: event,
         ..Default::default()
     };
-    let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).max(1);
+    let timeout_ms = u32::try_from(timeout.as_millis())
+        .unwrap_or(u32::MAX)
+        .max(1);
 
     let mut pending = false;
     match unsafe { ConnectNamedPipe(handle, Some(&mut overlapped)) } {
@@ -220,9 +222,7 @@ fn current_user_sid_string() -> Result<String, PlatformError> {
             let user = &*(buf.as_ptr() as *const TOKEN_USER);
             let mut sid_str = PWSTR::null();
             ConvertSidToStringSidW(user.User.Sid, &mut sid_str)?;
-            let text = sid_str
-                .to_string()
-                .map_err(|_| PlatformError::InvalidUtf8);
+            let text = sid_str.to_string().map_err(|_| PlatformError::InvalidUtf8);
             LocalFree(Some(HLOCAL(sid_str.0 as *mut c_void)));
             text
         })();

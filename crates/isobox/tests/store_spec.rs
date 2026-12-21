@@ -71,10 +71,17 @@ fn display_name_is_validated() {
     let too_long = "a".repeat(65);
     for bad in ["", "   ", "\t", "a\nb", too_long.as_str()] {
         let err = store.create(bad, &Policy::default()).unwrap_err();
-        assert!(matches!(err, StoreError::InvalidName(_)), "{bad:?}: {err:?}");
+        assert!(
+            matches!(err, StoreError::InvalidName(_)),
+            "{bad:?}: {err:?}"
+        );
     }
     assert!(store.create(&"a".repeat(64), &Policy::default()).is_ok());
-    assert!(store.create(" 名字 with space ", &Policy::default()).is_ok());
+    assert!(
+        store
+            .create(" 名字 with space ", &Policy::default())
+            .is_ok()
+    );
 }
 
 #[test]
@@ -169,5 +176,8 @@ fn remove_deletes_box_and_is_not_found_afterwards() {
     assert!(!store.layout().box_dir(&rec.id).exists());
     assert!(store.list().unwrap().is_empty());
     assert!(matches!(store.get(&rec.id), Err(StoreError::NotFound(_))));
-    assert!(matches!(store.remove(&rec.id), Err(StoreError::NotFound(_))));
+    assert!(matches!(
+        store.remove(&rec.id),
+        Err(StoreError::NotFound(_))
+    ));
 }

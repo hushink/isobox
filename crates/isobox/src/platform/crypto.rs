@@ -10,8 +10,7 @@ use windows::core::PCWSTR;
 use super::PlatformError;
 
 const PASSWORD_LEN: usize = 32;
-const PASSWORD_ALPHABET: &[u8] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const PASSWORD_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 /// Random 32-char password guaranteed to contain upper, lower and digit
 /// (meets default Windows password complexity policies).
@@ -51,15 +50,7 @@ pub fn protect_secret(plain: &[u8]) -> Result<Vec<u8>, PlatformError> {
         pbData: ptr::null_mut(),
     };
     unsafe {
-        CryptProtectData(
-            &input,
-            PCWSTR::null(),
-            None,
-            None,
-            None,
-            0,
-            &mut output,
-        )?;
+        CryptProtectData(&input, PCWSTR::null(), None, None, None, 0, &mut output)?;
     }
     Ok(take_blob(output))
 }
@@ -93,16 +84,17 @@ pub fn hex_decode(s: &str) -> Result<Vec<u8>, PlatformError> {
     if bytes.len() % 2 != 0 {
         return Err(PlatformError::InvalidHex);
     }
-    if !bytes
-        .iter()
-        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(PlatformError::InvalidHex);
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16).ok_or(PlatformError::InvalidHex)?;
-        let lo = (pair[1] as char).to_digit(16).ok_or(PlatformError::InvalidHex)?;
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or(PlatformError::InvalidHex)?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or(PlatformError::InvalidHex)?;
         out.push(((hi << 4) | lo) as u8);
     }
     Ok(out)

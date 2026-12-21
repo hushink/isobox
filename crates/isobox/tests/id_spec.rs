@@ -9,7 +9,9 @@ fn generated_ids_have_canonical_format() {
         assert_eq!(s.len(), 16, "{s}");
         assert!(s.starts_with("ibx_"), "{s}");
         assert!(
-            s[4..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            s[4..]
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
             "{s}"
         );
     }

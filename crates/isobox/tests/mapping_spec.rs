@@ -1,4 +1,6 @@
-use isobox::{effective_mappings, validate_host_path, validate_mappings, Mapping, MappingAccess, Policy};
+use isobox::{
+    Mapping, MappingAccess, Policy, effective_mappings, validate_host_path, validate_mappings,
+};
 use std::path::{Path, PathBuf};
 
 fn mapping(path: &str, access: MappingAccess) -> Mapping {
@@ -20,10 +22,7 @@ fn policy_with(mappings: Vec<Mapping>, auto_read_only_exe_dir: bool) -> Policy {
 fn auto_maps_executable_directory_read_only() {
     let policy = policy_with(vec![], true);
     let out = effective_mappings(&policy, Path::new(r"C:\Apps\Demo\app.exe")).unwrap();
-    assert_eq!(
-        out,
-        vec![mapping(r"C:\Apps\Demo", MappingAccess::ReadOnly)]
-    );
+    assert_eq!(out, vec![mapping(r"C:\Apps\Demo", MappingAccess::ReadOnly)]);
 }
 
 #[test]

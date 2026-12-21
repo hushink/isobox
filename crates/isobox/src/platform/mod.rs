@@ -1,6 +1,7 @@
 //! Windows platform primitives (v1 is Windows-only).
 
 pub mod crypto;
+pub mod job;
 pub mod pipe;
 
 use std::fmt;
