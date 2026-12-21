@@ -1,0 +1,15 @@
+[package]
+name = "isobox"
+description = "UI-agnostic Windows high-isolation sandbox library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+toml = { workspace = true }

@@ -1,0 +1,14 @@
+//! isobox: UI-agnostic Windows high-isolation sandbox library (v1).
+
+pub mod id;
+pub mod layout;
+pub mod mapping;
+pub mod policy;
+
+pub use id::{BoxId, IdError};
+pub use layout::{Layout, SnapshotNameError};
+pub use mapping::{effective_mappings, validate_host_path, validate_mappings, MappingError};
+pub use policy::{
+    Cidr, CidrParseError, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy,
+    PolicyError, ResourceLimits, UiRestrictions,
+};
