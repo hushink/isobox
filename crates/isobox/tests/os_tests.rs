@@ -11,6 +11,7 @@ use isobox::{
 };
 use std::collections::BTreeMap;
 use std::net::TcpListener;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1210,6 +1211,58 @@ fn session_env_identifies_sandbox_account_and_home() {
         profile.to_string_lossy().to_lowercase(),
         "HOMEDRIVE+HOMEPATH must point at the box profile"
     );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn sandbox_junction_in_profile_is_rejected_by_snapshot_and_safe_on_reset() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let outside = tmp.0.join("outside-target");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "host-secret").unwrap();
+
+    let rec = api
+        .create_box("os-test-junction", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(format!(
+        r#"/C mklink /J "%USERPROFILE%\escape" "{}""#,
+        outside.display()
+    ));
+    api.start_session(&rec.id, &spec).unwrap().wait();
+    let link = profile.join("escape");
+    let meta = std::fs::symlink_metadata(&link).unwrap();
+    assert!(
+        meta.file_attributes() & 0x400 != 0,
+        "sandbox account must be able to create a junction inside its profile"
+    );
+
+    assert!(matches!(
+        api.create_snapshot(&rec.id, "s1"),
+        Err(IsoboxError::Snapshot(
+            isobox::snapshot::SnapshotError::ReparsePointNotAllowed(_)
+        ))
+    ));
+    assert!(api.list_snapshots(&rec.id).unwrap().is_empty());
+
+    api.reset_data(&rec.id).unwrap();
+    assert!(!link.exists() || std::fs::symlink_metadata(&link).is_err());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+        "host-secret",
+        "reset must remove the junction link without touching its target"
+    );
+
+    let after = StartSpec::new(r"C:\Windows\System32\cmd.exe")
+        .args(r#"/C echo after> "%USERPROFILE%\after.txt""#);
+    api.start_session(&rec.id, &after).unwrap().wait();
+    assert!(profile.join("after.txt").is_file());
 
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
