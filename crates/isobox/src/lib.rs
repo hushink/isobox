@@ -7,6 +7,7 @@ pub mod layout;
 pub mod mapping;
 pub mod platform;
 pub mod policy;
+pub mod snapshot;
 pub mod store;
 
 pub use event::{Event, EventHub, EventKind};
