@@ -1,4 +1,6 @@
-use isobox::platform::env::{encode_env_block, merge_env, sandbox_profile_env};
+use isobox::platform::env::{
+    encode_env_block, merge_env, sandbox_identity_env, sandbox_profile_env,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -40,4 +42,17 @@ fn sandbox_profile_env_points_inside_profile() {
     assert!(env["LOCALAPPDATA"].ends_with(r"profile\AppData\Local"));
     assert!(env["TEMP"].ends_with(r"profile\AppData\Local\Temp"));
     assert_eq!(env["TEMP"], env["TMP"]);
+}
+
+#[test]
+fn sandbox_identity_env_sets_account_domain_and_home() {
+    let profile = Path::new(r"D:\root\boxes\ibx_0123456789ab\profile");
+    let env = sandbox_identity_env(profile, "ibx_0123456789ab");
+    assert_eq!(env["USERNAME"], "ibx_0123456789ab");
+    assert_eq!(env["HOMEDRIVE"], "D:");
+    assert_eq!(env["HOMEPATH"], r"\root\boxes\ibx_0123456789ab\profile");
+    if let Ok(computer) = std::env::var("COMPUTERNAME") {
+        assert_eq!(env["USERDOMAIN"], computer);
+        assert_eq!(env["LOGONSERVER"], format!(r"\\{computer}"));
+    }
 }

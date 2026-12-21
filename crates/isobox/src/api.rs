@@ -13,7 +13,9 @@ use crate::helper::{HelperClient, HelperCommand, HelperError};
 use crate::id::BoxId;
 use crate::layout::Layout;
 use crate::mapping::{effective_mappings, same_host_path};
-use crate::platform::env::{encode_env_block, host_env, merge_env, sandbox_profile_env};
+use crate::platform::env::{
+    encode_env_block, host_env, merge_env, sandbox_identity_env, sandbox_profile_env,
+};
 use crate::platform::job::{Job, JobLimits};
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
@@ -367,9 +369,11 @@ impl Isobox {
             policy: policy.network.clone(),
         })?;
 
+        let profile_dir = layout.profile_dir(id);
         let env = merge_env(&[
             host_env(),
-            sandbox_profile_env(&layout.profile_dir(id)),
+            sandbox_profile_env(&profile_dir),
+            sandbox_identity_env(&profile_dir, id.as_str()),
             policy.env.clone(),
         ]);
         let env_block = encode_env_block(&env);

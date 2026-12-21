@@ -1167,3 +1167,50 @@ fn start_spec_cwd_sets_sandbox_working_directory() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn session_env_identifies_sandbox_account_and_home() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api.create_box("os-test-env", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(
+        r#"/C (echo %USERNAME%& echo %USERDOMAIN%& echo %LOGONSERVER%& echo %HOMEDRIVE%%HOMEPATH%)> "%USERPROFILE%\env.txt""#,
+    );
+    api.start_session(&rec.id, &spec).unwrap().wait();
+
+    let raw = std::fs::read_to_string(profile.join("env.txt")).unwrap_or_default();
+    let lines: Vec<String> = raw
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(lines.len(), 4, "unexpected env output: {raw:?}");
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    assert_eq!(
+        lines[0],
+        rec.id.as_str(),
+        "USERNAME must be the box account"
+    );
+    assert_eq!(
+        lines[1].to_lowercase(),
+        computer.to_lowercase(),
+        "USERDOMAIN must be the local machine for a local sandbox account"
+    );
+    assert_eq!(
+        lines[2].to_lowercase(),
+        format!(r"\\{}", computer).to_lowercase(),
+        "LOGONSERVER must be the local machine"
+    );
+    assert_eq!(
+        lines[3].to_lowercase(),
+        profile.to_string_lossy().to_lowercase(),
+        "HOMEDRIVE+HOMEPATH must point at the box profile"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

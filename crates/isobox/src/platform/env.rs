@@ -61,3 +61,30 @@ pub fn sandbox_profile_env(profile_dir: &Path) -> BTreeMap<String, String> {
     env.insert("TMP".to_string(), temp.to_string_lossy().into_owned());
     env
 }
+
+/// Identity variables for the sandbox account. Host identity variables
+/// (host user name, host home path, domain logon server) must not leak into
+/// the sandbox or apps may address the host profile or wrong domain.
+pub fn sandbox_identity_env(profile_dir: &Path, account: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("USERNAME".to_string(), account.to_string());
+    if let Ok(computer) = std::env::var("COMPUTERNAME")
+        && !computer.is_empty()
+    {
+        env.insert("USERDOMAIN".to_string(), computer.clone());
+        env.insert("LOGONSERVER".to_string(), format!(r"\\{computer}"));
+    }
+    let profile = profile_dir.to_string_lossy();
+    if profile.len() > 2
+        && profile.as_bytes()[0].is_ascii_alphabetic()
+        && profile.as_bytes()[1] == b':'
+        && profile.as_bytes()[2] == b'\\'
+    {
+        env.insert("HOMEDRIVE".to_string(), profile[..2].to_string());
+        env.insert("HOMEPATH".to_string(), profile[2..].to_string());
+    } else {
+        env.insert("HOMEDRIVE".to_string(), String::new());
+        env.insert("HOMEPATH".to_string(), profile.into_owned());
+    }
+    env
+}
