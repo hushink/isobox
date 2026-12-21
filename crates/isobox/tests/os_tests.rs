@@ -615,3 +615,48 @@ fn network_policy_blocks_and_allows_ipv6_loopback() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+fn non_system_volume() -> PathBuf {
+    for letter in [
+        'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U',
+        'V', 'W', 'X', 'Y', 'Z',
+    ] {
+        let root = PathBuf::from(format!("{letter}:\\"));
+        if root.exists() {
+            return root;
+        }
+    }
+    panic!("cross-volume os-test requires a non-system volume");
+}
+
+#[test]
+fn provision_with_root_on_non_system_volume() {
+    require_admin();
+    let tmp = TempRoot::in_dir(non_system_volume());
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api
+        .create_box("os-test-crossvol", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe")
+        .args(r#"/C echo cross> "%USERPROFILE%\out.txt" && exit 0"#);
+    api.start_session(&rec.id, &spec).unwrap().wait();
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    assert!(profile.join("NTUSER.DAT").is_file());
+    assert!(
+        profile.join("out.txt").is_file(),
+        "sandbox must write into the relocated profile"
+    );
+    assert!(!PathBuf::from(r"C:\Users").join(rec.id.as_str()).exists());
+
+    api.create_snapshot(&rec.id, "s1").unwrap();
+    api.reset_data(&rec.id).unwrap();
+    api.restore_snapshot(&rec.id, "s1").unwrap();
+    assert!(profile.join("out.txt").is_file());
+
+    api.delete_box(&rec.id).unwrap();
+    assert!(lookup_account_sid(rec.id.as_str()).is_err());
+    guard.disarm();
+}

@@ -204,9 +204,9 @@ fn move_profile_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
         Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE) => {
             // Cross-volume: copy without reparse points (legacy self-referential
             // junctions inside the profile are dropped), then remove the source.
-            let result = copy_profile_tree(src, dst).and_then(|()| fs::remove_dir_all(src));
+            let result = copy_profile_tree(src, dst).and_then(|()| force_remove_path(src));
             if result.is_err() {
-                let _ = fs::remove_dir_all(dst);
+                let _ = force_remove_path(dst);
             }
             result
         }
