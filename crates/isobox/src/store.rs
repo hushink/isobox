@@ -24,6 +24,9 @@ struct MetaFile {
     id: BoxId,
     display_name: String,
     created_at_ms: u64,
+    /// DPAPI-encrypted sandbox account password, lowercase hex.
+    #[serde(default)]
+    password_dpapi: Option<String>,
 }
 
 /// File-level box definition store. OS provisioning (account, ACLs) and box
@@ -61,11 +64,7 @@ impl Store {
     }
 
     pub fn get(&self, id: &BoxId) -> Result<BoxRecord, StoreError> {
-        let meta_path = self.layout.meta_path(id);
-        if !meta_path.is_file() {
-            return Err(StoreError::NotFound(id.clone()));
-        }
-        let meta: MetaFile = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+        let meta = self.read_meta(id)?;
         let policy: Policy = toml::from_str(&fs::read_to_string(self.layout.policy_path(id))?)?;
         Ok(BoxRecord {
             id: meta.id,
@@ -115,6 +114,39 @@ impl Store {
         Ok(())
     }
 
+    /// Store the DPAPI-encrypted sandbox account password for this box.
+    pub fn set_credential(&self, id: &BoxId, dpapi_blob: &[u8]) -> Result<(), StoreError> {
+        let mut meta = self.read_meta(id)?;
+        meta.password_dpapi = Some(crate::platform::crypto::hex_encode(dpapi_blob));
+        self.write_meta(id, &meta)
+    }
+
+    pub fn credential(&self, id: &BoxId) -> Result<Option<Vec<u8>>, StoreError> {
+        let meta = self.read_meta(id)?;
+        match meta.password_dpapi {
+            None => Ok(None),
+            Some(hex) => crate::platform::crypto::hex_decode(&hex)
+                .map(Some)
+                .map_err(|e| StoreError::Credential(e.to_string())),
+        }
+    }
+
+    fn read_meta(&self, id: &BoxId) -> Result<MetaFile, StoreError> {
+        let meta_path = self.layout.meta_path(id);
+        if !meta_path.is_file() {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        Ok(serde_json::from_str(&fs::read_to_string(&meta_path)?)?)
+    }
+
+    fn write_meta(&self, id: &BoxId, meta: &MetaFile) -> Result<(), StoreError> {
+        fs::write(
+            self.layout.meta_path(id),
+            serde_json::to_string_pretty(meta)?,
+        )?;
+        Ok(())
+    }
+
     fn fresh_id(&self) -> BoxId {
         loop {
             let id = BoxId::generate();
@@ -132,12 +164,9 @@ impl Store {
             id: record.id.clone(),
             display_name: record.display_name.clone(),
             created_at_ms: record.created_at_ms,
+            password_dpapi: None,
         };
-        fs::write(
-            self.layout.meta_path(&record.id),
-            serde_json::to_string_pretty(&meta)?,
-        )?;
-        Ok(())
+        self.write_meta(&record.id, &meta)
     }
 
     fn write_policy(&self, id: &BoxId, policy: &Policy) -> Result<(), StoreError> {
@@ -171,6 +200,7 @@ pub enum StoreError {
     InvalidName(String),
     InvalidPolicy(PolicyError),
     NotFound(BoxId),
+    Credential(String),
     Io(std::io::Error),
     Json(serde_json::Error),
     TomlDe(toml::de::Error),
@@ -183,6 +213,7 @@ impl fmt::Display for StoreError {
             StoreError::InvalidName(msg) => write!(f, "invalid box name: {msg}"),
             StoreError::InvalidPolicy(e) => write!(f, "invalid policy: {e}"),
             StoreError::NotFound(id) => write!(f, "box not found: {id}"),
+            StoreError::Credential(msg) => write!(f, "invalid stored credential: {msg}"),
             StoreError::Io(e) => write!(f, "i/o error: {e}"),
             StoreError::Json(e) => write!(f, "metadata json error: {e}"),
             StoreError::TomlDe(e) => write!(f, "policy toml parse error: {e}"),

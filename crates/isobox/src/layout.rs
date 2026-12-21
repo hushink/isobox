@@ -30,6 +30,10 @@ impl Layout {
         self.box_dir(id).join("policy.toml")
     }
 
+    pub fn lock_path(&self, id: &BoxId) -> PathBuf {
+        self.box_dir(id).join("session.lock")
+    }
+
     pub fn meta_path(&self, id: &BoxId) -> PathBuf {
         self.box_dir(id).join("meta.json")
     }
