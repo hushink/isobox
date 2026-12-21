@@ -107,53 +107,6 @@ static int same_drive(PathView prefix, PathView path) {
     return fold_char(prefix.data[0]) == fold_char(path.data[0]);
 }
 
-/*
- * Returns true when path is under system_drive plus one of the virtualized
- * roots: \Users, \ProgramData, \Program Files, \Program Files (x86).
- */
-static int in_virtual_scope(const IbxVirtConfig *config, PathView path) {
-    static const ibx_wchar users[] = L"\\Users";
-    static const ibx_wchar program_data[] = L"\\ProgramData";
-    static const ibx_wchar program_files[] = L"\\Program Files";
-    static const ibx_wchar program_files_x86[] = L"\\Program Files (x86)";
-    static const ibx_wchar *const roots[] = {
-        users, program_data, program_files, program_files_x86
-    };
-    ibx_wchar prefix_buf[64];
-    ibx_u32 r;
-    if (!path_is_drive_letter(config->system_drive.data[0]) ||
-        config->system_drive.len != 2 ||
-        config->system_drive.data[1] != L':') {
-        return 0;
-    }
-    if (!chars_equal(config->system_drive.data[0], path.data[0])) {
-        return 0;
-    }
-    for (r = 0; r < sizeof(roots) / sizeof(roots[0]); ++r) {
-        ibx_u32 root_len = 0;
-        ibx_u32 j;
-        PathView root_prefix;
-        const ibx_wchar *root = roots[r];
-        while (root[root_len] != 0) {
-            root_len++;
-        }
-        if (2 + root_len > sizeof(prefix_buf) / sizeof(prefix_buf[0])) {
-            continue;
-        }
-        prefix_buf[0] = path.data[0];
-        prefix_buf[1] = L':';
-        for (j = 0; j < root_len; ++j) {
-            prefix_buf[2 + j] = root[j];
-        }
-        root_prefix.data = prefix_buf;
-        root_prefix.len = 2 + root_len;
-        if (path_within(root_prefix, path)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static int in_windows_dir(const IbxVirtConfig *config, PathView path) {
     ibx_wchar prefix_buf[32];
     PathView windows_prefix;
@@ -226,24 +179,27 @@ IbxRoute ibx_route_path(const IbxVirtConfig *config, IbxWStr host_path,
     }
 
     if (access == IBX_ACCESS_READ) {
-        if (config->files_enabled != 0 && in_virtual_scope(config, path)) {
+        if (config->files_enabled != 0 && config->deny_writes == 0) {
             return IBX_ROUTE_VIRTUAL_READ;
         }
         return IBX_ROUTE_HOST;
     }
     if (access == IBX_ACCESS_ENUM) {
-        if (config->files_enabled != 0 && in_virtual_scope(config, path)) {
+        if (config->files_enabled != 0 && config->deny_writes == 0) {
             return IBX_ROUTE_VIRTUAL_ENUM;
         }
         return IBX_ROUTE_HOST;
     }
 
-    /* Write or delete. */
-    if (config->files_enabled != 0 && in_virtual_scope(config, path)) {
+    /* Write or delete. Drive root writes are never virtualized. */
+    if (path.len == 3) {
+        return IBX_ROUTE_DENY_SYSTEM_CRITICAL;
+    }
+    if (config->files_enabled != 0 && config->deny_writes == 0) {
         return access == IBX_ACCESS_DELETE ? IBX_ROUTE_VIRTUAL_DELETE
                                            : IBX_ROUTE_VIRTUAL_WRITE;
     }
-    if (in_windows_dir(config, path) || path.len == 3) {
+    if (in_windows_dir(config, path)) {
         return IBX_ROUTE_DENY_SYSTEM_CRITICAL;
     }
     return IBX_ROUTE_DENY_UNMAPPED;

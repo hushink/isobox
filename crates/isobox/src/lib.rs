@@ -26,6 +26,7 @@ pub use mapping::{MappingError, effective_mappings, validate_host_path, validate
 pub use policy::{
     Cidr, CidrParseError, InboundPolicy, Mapping, MappingAccess, NetworkMode, NetworkPolicy,
     Policy, PolicyError, RegistryMapping, ResourceLimits, UiRestrictions, VirtualizationPolicy,
+    WriteStrategy,
 };
 pub use registry::{
     RegistryMappingError, parse_hklm_subkey, same_registry_key, validate_registry_key,

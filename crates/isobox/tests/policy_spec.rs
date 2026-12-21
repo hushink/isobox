@@ -128,7 +128,10 @@ fn full_policy_toml_roundtrip() {
             block_clipboard_write: false,
             block_handles: true,
         },
-        virtualization: VirtualizationPolicy { files: true },
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: isobox::WriteStrategy::Deny,
+        },
     };
     let text = toml::to_string(&p).unwrap();
     let back: Policy = toml::from_str(&text).unwrap();
@@ -508,19 +511,34 @@ access = "read-write"
 #[test]
 fn virtualization_policy_defaults_and_roundtrips() {
     assert!(!Policy::default().virtualization.files);
+    assert_eq!(
+        Policy::default().virtualization.strategy,
+        isobox::WriteStrategy::Virtualize
+    );
     assert!(!VirtualizationPolicy::default().files);
 
     let policy = Policy {
-        virtualization: VirtualizationPolicy { files: true },
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: isobox::WriteStrategy::Deny,
+        },
         ..Policy::default()
     };
     let text = toml::to_string(&policy).unwrap();
     let back: Policy = toml::from_str(&text).unwrap();
     assert_eq!(back, policy);
 
-    let parsed: Policy = toml::from_str("[virtualization]\nfiles = true\n").unwrap();
+    let parsed: Policy =
+        toml::from_str("[virtualization]\nfiles = true\nstrategy = \"deny\"\n").unwrap();
     assert!(parsed.virtualization.files);
+    assert_eq!(parsed.virtualization.strategy, isobox::WriteStrategy::Deny);
     assert!(parsed.validate().is_ok());
+    let default_strategy: Policy = toml::from_str("[virtualization]\nfiles = true\n").unwrap();
+    assert_eq!(
+        default_strategy.virtualization.strategy,
+        isobox::WriteStrategy::Virtualize
+    );
     assert!(toml::from_str::<Policy>("[virtualization]\nbogus = true\n").is_err());
     assert!(toml::from_str::<Policy>("[virtualization]\nfiles = \"yes\"\n").is_err());
+    assert!(toml::from_str::<Policy>("[virtualization]\nstrategy = \"bogus\"\n").is_err());
 }

@@ -65,6 +65,8 @@ typedef struct {
     const IbxVirtMapping *mappings;
     ibx_u32 mapping_count;
     ibx_u32 files_enabled;
+    /* 0 = virtualize unmapped writes (default), 1 = deny them. */
+    ibx_u32 deny_writes;
 } IbxVirtConfig;
 
 #define IBX_VIRT_MAX_MAPPINGS 4096u

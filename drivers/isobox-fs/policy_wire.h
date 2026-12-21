@@ -17,6 +17,7 @@ typedef char ibx_check_u32[(sizeof(ibx_u32) == 4) ? 1 : -1];
 
 #define IBX_WIRE_VERSION 1u
 #define IBX_WIRE_FLAG_FILES 1u
+#define IBX_WIRE_FLAG_DENY_WRITES 2u
 #define IBX_WIRE_MAX_MAPPINGS 4096u
 #define IBX_WIRE_MAX_STRING_BYTES 32768u
 #define IBX_WIRE_MAX_PAYLOAD_BYTES 1048576u

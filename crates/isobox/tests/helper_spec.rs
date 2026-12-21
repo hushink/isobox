@@ -228,7 +228,10 @@ fn virtualization_policy_command_roundtrip() {
         box_id: box_id(),
         box_dir: PathBuf::from(r"C:\isobox-root\boxes\ibx_0123456789ab"),
         profile_dir: PathBuf::from(r"C:\isobox-root\boxes\ibx_0123456789ab\profile"),
-        policy: VirtualizationPolicy { files: true },
+        policy: VirtualizationPolicy {
+            files: true,
+            ..VirtualizationPolicy::default()
+        },
         mappings: vec![Mapping {
             host_path: PathBuf::from(r"C:\Data\Input"),
             access: MappingAccess::ReadOnly,

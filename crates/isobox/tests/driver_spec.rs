@@ -3,7 +3,7 @@ use isobox::driver::{
     IOCTL_ISOBOX_SET_BOX_POLICY, apply_virtualization_policy, decode_box_policy, decode_remove_box,
     encode_box_policy, encode_remove_box, remove_box,
 };
-use isobox::{BoxId, Mapping, MappingAccess, VirtualizationPolicy};
+use isobox::{BoxId, Mapping, MappingAccess, VirtualizationPolicy, WriteStrategy};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -18,6 +18,7 @@ fn sample_policy(files_enabled: bool) -> DriverBoxPolicy {
         box_dir: PathBuf::from(r"C:\isobox-root\boxes\ibx_0123456789ab"),
         profile_dir: PathBuf::from(r"C:\isobox-root\boxes\ibx_0123456789ab\profile"),
         files_enabled,
+        write_strategy: WriteStrategy::Virtualize,
         mappings: vec![
             Mapping {
                 host_path: PathBuf::from(r"C:\Data\输入"),
@@ -61,6 +62,14 @@ fn box_policy_wire_roundtrips() {
         decode_box_policy(&encode_box_policy(&empty)).unwrap(),
         empty
     );
+
+    let deny = DriverBoxPolicy {
+        write_strategy: WriteStrategy::Deny,
+        ..sample_policy(true)
+    };
+    let deny_bytes = encode_box_policy(&deny);
+    assert_eq!(u32::from_le_bytes(deny_bytes[4..8].try_into().unwrap()), 3);
+    assert_eq!(decode_box_policy(&deny_bytes).unwrap(), deny);
 }
 
 #[test]
@@ -182,7 +191,10 @@ fn apply_virtualization_fails_closed_when_driver_missing() {
         "S-1-5-21-1-2-3-1001",
         std::path::Path::new(r"C:\box"),
         std::path::Path::new(r"C:\box\profile"),
-        &VirtualizationPolicy { files: true },
+        &VirtualizationPolicy {
+            files: true,
+            ..VirtualizationPolicy::default()
+        },
         &[],
     );
     assert!(
@@ -219,7 +231,10 @@ fn apply_virtualization_propagates_driver_rejection() {
         "S-1-5-21-1-2-3-1001",
         std::path::Path::new(r"C:\box"),
         std::path::Path::new(r"C:\box\profile"),
-        &VirtualizationPolicy { files: true },
+        &VirtualizationPolicy {
+            files: true,
+            ..VirtualizationPolicy::default()
+        },
         &[],
     )
     .unwrap_err();
@@ -252,7 +267,10 @@ fn apply_virtualization_sends_enabled_policy() {
         "S-1-5-21-1-2-3-1001",
         std::path::Path::new(r"C:\box"),
         std::path::Path::new(r"C:\box\profile"),
-        &VirtualizationPolicy { files: true },
+        &VirtualizationPolicy {
+            files: true,
+            ..VirtualizationPolicy::default()
+        },
         &mappings,
     )
     .unwrap();

@@ -112,12 +112,25 @@ pub struct RegistryMapping {
     pub access: MappingAccess,
 }
 
-/// Optional kernel-driver backed capabilities. Disabled by default; enabling
-/// file virtualization requires the optional isobox driver to be installed.
+/// How writes outside the box profile and explicit mappings are handled when
+/// file virtualization is enabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WriteStrategy {
+    /// Redirect writes to the box virtual store (default).
+    #[default]
+    Virtualize,
+    /// Reject writes instead of virtualizing them.
+    Deny,
+}
+
+/// Kernel-driver backed capabilities. The driver is installed as a mandatory
+/// part of the main application; enabling file virtualization requires it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VirtualizationPolicy {
     pub files: bool,
+    pub strategy: WriteStrategy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

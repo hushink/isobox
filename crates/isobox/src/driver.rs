@@ -16,7 +16,7 @@ use windows::Win32::System::IO::DeviceIoControl;
 use windows::core::PCWSTR;
 
 use crate::id::BoxId;
-use crate::policy::{Mapping, MappingAccess, VirtualizationPolicy};
+use crate::policy::{Mapping, MappingAccess, VirtualizationPolicy, WriteStrategy};
 
 pub const DRIVER_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_DEVICE_PATH: &str = r"\\.\IsoboxControl";
@@ -68,6 +68,7 @@ pub struct DriverBoxPolicy {
     pub box_dir: PathBuf,
     pub profile_dir: PathBuf,
     pub files_enabled: bool,
+    pub write_strategy: WriteStrategy,
     pub mappings: Vec<Mapping>,
 }
 
@@ -125,10 +126,20 @@ fn read_utf16_string(buf: &[u8], pos: &mut usize) -> Result<String, DriverError>
         .map_err(|_| DriverError::Protocol("invalid UTF-16 string".to_string()))
 }
 
+const DRIVER_FLAG_FILES_ENABLED: u32 = 1;
+const DRIVER_FLAG_DENY_WRITES: u32 = 2;
+
 pub fn encode_box_policy(policy: &DriverBoxPolicy) -> Vec<u8> {
     let mut buf = Vec::new();
+    let mut flags = 0u32;
+    if policy.files_enabled {
+        flags |= DRIVER_FLAG_FILES_ENABLED;
+        if policy.write_strategy == WriteStrategy::Deny {
+            flags |= DRIVER_FLAG_DENY_WRITES;
+        }
+    }
     write_u32(&mut buf, DRIVER_PROTOCOL_VERSION);
-    write_u32(&mut buf, u32::from(policy.files_enabled));
+    write_u32(&mut buf, flags);
     write_utf16_string(&mut buf, &policy.sid);
     write_utf16_string(&mut buf, policy.box_id.as_str());
     write_utf16_string(&mut buf, &policy.box_dir.to_string_lossy());
@@ -150,8 +161,13 @@ pub fn decode_box_policy(buf: &[u8]) -> Result<DriverBoxPolicy, DriverError> {
         )));
     }
     let flags = read_u32(buf, &mut pos)?;
-    if flags & !1 != 0 {
+    if flags & !(DRIVER_FLAG_FILES_ENABLED | DRIVER_FLAG_DENY_WRITES) != 0 {
         return Err(DriverError::Protocol(format!("unknown flags 0x{flags:x}")));
+    }
+    if flags & DRIVER_FLAG_DENY_WRITES != 0 && flags & DRIVER_FLAG_FILES_ENABLED == 0 {
+        return Err(DriverError::Protocol(
+            "deny-writes flag requires files-enabled".to_string(),
+        ));
     }
     let sid = read_utf16_string(buf, &mut pos)?;
     let box_id_raw = read_utf16_string(buf, &mut pos)?;
@@ -179,7 +195,12 @@ pub fn decode_box_policy(buf: &[u8]) -> Result<DriverBoxPolicy, DriverError> {
         sid,
         box_dir,
         profile_dir,
-        files_enabled: flags & 1 != 0,
+        files_enabled: flags & DRIVER_FLAG_FILES_ENABLED != 0,
+        write_strategy: if flags & DRIVER_FLAG_DENY_WRITES != 0 {
+            WriteStrategy::Deny
+        } else {
+            WriteStrategy::Virtualize
+        },
         mappings,
     })
 }
@@ -225,8 +246,8 @@ pub fn decode_remove_box(buf: &[u8]) -> Result<BoxId, DriverError> {
     Ok(box_id)
 }
 
-/// Apply the optional driver policy for a session. Disabling is a no-op when
-/// the driver is not installed; enabling fails closed so a policy requesting
+/// Apply the mandatory driver policy for a session. Disabling is a no-op when
+/// the driver is not loaded; enabling fails closed so a policy requesting
 /// virtualization can never silently run with weaker v1 semantics.
 pub fn apply_virtualization_policy(
     client: &dyn DriverClient,
@@ -244,6 +265,7 @@ pub fn apply_virtualization_policy(
             box_dir: box_dir.to_path_buf(),
             profile_dir: profile_dir.to_path_buf(),
             files_enabled: true,
+            write_strategy: policy.strategy,
             mappings: mappings.to_vec(),
         };
         client.set_box_policy(&request).map_err(|e| e.to_string())

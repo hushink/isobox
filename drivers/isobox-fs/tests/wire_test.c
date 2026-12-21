@@ -92,13 +92,19 @@ int main(void) {
     CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 1);
     CHECK(view.mapping_count == 0 && view.mappings_bytes == 0);
 
+    make_policy(&b, IBX_WIRE_FLAG_FILES | IBX_WIRE_FLAG_DENY_WRITES, 0);
+    CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 1);
+    CHECK(view.flags == (IBX_WIRE_FLAG_FILES | IBX_WIRE_FLAG_DENY_WRITES));
+    make_policy(&b, IBX_WIRE_FLAG_DENY_WRITES, 0);
+    CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 0);
+
     /* Malformed policy payloads. */
     CHECK(ibx_parse_box_policy(0, 0, &view) == 0);
     CHECK(ibx_parse_box_policy(b.data, 7, &view) == 0);
     make_policy(&b, 0, 0);
     b.data[0] = 2; /* bad version */
     CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 0);
-    make_policy(&b, 2, 0); /* unknown flags */
+    make_policy(&b, 4, 0); /* unknown flags */
     CHECK(ibx_parse_box_policy(b.data, b.len, &view) == 0);
     make_policy(&b, 0, 1);
     CHECK(ibx_parse_box_policy(b.data, b.len - 1, &view) == 0);

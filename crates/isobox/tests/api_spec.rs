@@ -971,7 +971,10 @@ fn start_session_applies_and_clears_virtualization_policy() {
             host_path: PathBuf::from(r"C:\Data\Input"),
             access: MappingAccess::ReadOnly,
         }],
-        virtualization: VirtualizationPolicy { files: true },
+        virtualization: VirtualizationPolicy {
+            files: true,
+            ..VirtualizationPolicy::default()
+        },
         ..Policy::default()
     };
     let rec = api.create_box("V", &policy).unwrap();
@@ -1045,7 +1048,10 @@ fn start_session_fails_closed_when_virtualization_apply_fails() {
     let fake = FakeHelper::new();
     let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
     let policy = Policy {
-        virtualization: VirtualizationPolicy { files: true },
+        virtualization: VirtualizationPolicy {
+            files: true,
+            ..VirtualizationPolicy::default()
+        },
         ..Policy::default()
     };
     let rec = api.create_box("V", &policy).unwrap();

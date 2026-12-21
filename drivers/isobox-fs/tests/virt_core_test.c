@@ -67,6 +67,7 @@ int main(void) {
     cfg.mappings = mappings;
     cfg.mapping_count = 3;
     cfg.files_enabled = 1;
+    cfg.deny_writes = 0;
 
 #define ROUTE(path, access)                                                   \
     ibx_route_path(&cfg, W(path, p_buf, 256), access)
@@ -91,7 +92,7 @@ int main(void) {
           IBX_ROUTE_DENY_READ_ONLY);
     CHECK(ROUTE("C:\\Data\\RO\\in.txt", IBX_ACCESS_ENUM) == IBX_ROUTE_HOST);
     CHECK(ROUTE("C:\\Data\\RW2\\out.txt", IBX_ACCESS_WRITE) ==
-          IBX_ROUTE_DENY_UNMAPPED);
+          IBX_ROUTE_VIRTUAL_WRITE);
     CHECK(ROUTE("C:\\Users\\host\\Shared\\x.txt", IBX_ACCESS_WRITE) ==
           IBX_ROUTE_HOST);
     CHECK(ROUTE("C:\\Users\\host\\Shared\\x.txt", IBX_ACCESS_READ) ==
@@ -99,7 +100,7 @@ int main(void) {
     CHECK(ROUTE("C:\\Users\\host\\Shared\\sub\\x.txt", IBX_ACCESS_ENUM) ==
           IBX_ROUTE_HOST);
 
-    /* Virtualized roots: read/enum merged, write/delete redirected. */
+    /* Default strategy: all unmapped writes/reads use the virtual layer. */
     CHECK(ROUTE("C:\\Users\\host\\Documents\\a.txt", IBX_ACCESS_WRITE) ==
           IBX_ROUTE_VIRTUAL_WRITE);
     CHECK(ROUTE("c:/users/HOST/documents/a.txt", IBX_ACCESS_WRITE) ==
@@ -117,23 +118,24 @@ int main(void) {
     CHECK(ROUTE("C:\\PROGRAM FILES (X86)\\App\\cfg", IBX_ACCESS_WRITE) ==
           IBX_ROUTE_VIRTUAL_WRITE);
     CHECK(ROUTE("C:\\Users", IBX_ACCESS_WRITE) == IBX_ROUTE_VIRTUAL_WRITE);
-
-    /* Non-scope and critical paths. */
     CHECK(ROUTE("C:\\Windows\\System32\\x.dll", IBX_ACCESS_WRITE) ==
-          IBX_ROUTE_DENY_SYSTEM_CRITICAL);
+          IBX_ROUTE_VIRTUAL_WRITE);
     CHECK(ROUTE("C:\\WINDOWS\\x.dll", IBX_ACCESS_DELETE) ==
-          IBX_ROUTE_DENY_SYSTEM_CRITICAL);
+          IBX_ROUTE_VIRTUAL_DELETE);
     CHECK(ROUTE("C:\\Windows\\System32\\x.dll", IBX_ACCESS_READ) ==
-          IBX_ROUTE_HOST);
-    CHECK(ROUTE("C:\\Windows\\System32", IBX_ACCESS_ENUM) == IBX_ROUTE_HOST);
-    CHECK(ROUTE("C:\\Windows.old\\x", IBX_ACCESS_WRITE) ==
-          IBX_ROUTE_DENY_UNMAPPED);
-    CHECK(ROUTE("C:\\Program Files2\\x", IBX_ACCESS_WRITE) ==
-          IBX_ROUTE_DENY_UNMAPPED);
+          IBX_ROUTE_VIRTUAL_READ);
+    CHECK(ROUTE("C:\\Windows\\System32", IBX_ACCESS_ENUM) ==
+          IBX_ROUTE_VIRTUAL_ENUM);
     CHECK(ROUTE("D:\\Users\\host\\x", IBX_ACCESS_WRITE) ==
-          IBX_ROUTE_DENY_UNMAPPED);
-    CHECK(ROUTE("C:\\other\\x", IBX_ACCESS_WRITE) == IBX_ROUTE_DENY_UNMAPPED);
-    CHECK(ROUTE("C:\\other\\x", IBX_ACCESS_READ) == IBX_ROUTE_HOST);
+          IBX_ROUTE_VIRTUAL_WRITE);
+    CHECK(ROUTE("D:\\Users\\host\\x", IBX_ACCESS_READ) ==
+          IBX_ROUTE_VIRTUAL_READ);
+    CHECK(ROUTE("C:\\other\\x", IBX_ACCESS_WRITE) == IBX_ROUTE_VIRTUAL_WRITE);
+    CHECK(ROUTE("C:\\other\\x", IBX_ACCESS_READ) == IBX_ROUTE_VIRTUAL_READ);
+    CHECK(ROUTE("C:\\Windows.old\\x", IBX_ACCESS_WRITE) ==
+          IBX_ROUTE_VIRTUAL_WRITE);
+    CHECK(ROUTE("C:\\Program Files2\\x", IBX_ACCESS_WRITE) ==
+          IBX_ROUTE_VIRTUAL_WRITE);
     CHECK(ROUTE("C:\\", IBX_ACCESS_WRITE) == IBX_ROUTE_DENY_SYSTEM_CRITICAL);
 
     /* Malformed paths fail closed. */
@@ -162,7 +164,7 @@ int main(void) {
                                      512, &out_len) == 0);
     }
 
-    /* Scope disabled: no virtual routing; writes outside mappings denied. */
+    /* Disabled: no virtual routing; writes outside mappings denied. */
     {
         IbxVirtConfig disabled = cfg;
         disabled.files_enabled = 0;
@@ -173,6 +175,30 @@ int main(void) {
                              W("C:\\Users\\host\\a.txt", p_buf, 256),
                              IBX_ACCESS_READ) == IBX_ROUTE_HOST);
         CHECK(ibx_route_path(&disabled,
+                             W("C:\\isobox\\boxes\\ibx_0123456789ab\\profile\\a",
+                               p_buf, 256),
+                             IBX_ACCESS_WRITE) == IBX_ROUTE_BOX);
+    }
+
+    /* Optional deny strategy: reject unmapped writes, keep host reads. */
+    {
+        IbxVirtConfig deny = cfg;
+        deny.deny_writes = 1;
+        CHECK(ibx_route_path(&deny, W("C:\\Users\\host\\a.txt", p_buf, 256),
+                             IBX_ACCESS_WRITE) == IBX_ROUTE_DENY_UNMAPPED);
+        CHECK(ibx_route_path(&deny, W("C:\\Users\\host\\a.txt", p_buf, 256),
+                             IBX_ACCESS_DELETE) == IBX_ROUTE_DENY_UNMAPPED);
+        CHECK(ibx_route_path(&deny, W("C:\\Users\\host\\a.txt", p_buf, 256),
+                             IBX_ACCESS_READ) == IBX_ROUTE_HOST);
+        CHECK(ibx_route_path(&deny, W("C:\\Users\\host", p_buf, 256),
+                             IBX_ACCESS_ENUM) == IBX_ROUTE_HOST);
+        CHECK(ibx_route_path(&deny, W("C:\\Windows\\System32\\x", p_buf, 256),
+                             IBX_ACCESS_WRITE) == IBX_ROUTE_DENY_SYSTEM_CRITICAL);
+        CHECK(ibx_route_path(&deny, W("C:\\Data\\RW\\x", p_buf, 256),
+                             IBX_ACCESS_WRITE) == IBX_ROUTE_HOST);
+        CHECK(ibx_route_path(&deny, W("C:\\Data\\RO\\x", p_buf, 256),
+                             IBX_ACCESS_WRITE) == IBX_ROUTE_DENY_READ_ONLY);
+        CHECK(ibx_route_path(&deny,
                              W("C:\\isobox\\boxes\\ibx_0123456789ab\\profile\\a",
                                p_buf, 256),
                              IBX_ACCESS_WRITE) == IBX_ROUTE_BOX);

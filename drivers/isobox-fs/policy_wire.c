@@ -133,7 +133,10 @@ int ibx_parse_box_policy(const ibx_u8 *buf, ibx_u32 len, IbxBoxPolicyWire *out) 
     if (!read_u32(buf, len, &pos, &version) || version != IBX_WIRE_VERSION) {
         return 0;
     }
-    if (!read_u32(buf, len, &pos, &flags) || (flags & ~IBX_WIRE_FLAG_FILES) != 0) {
+    if (!read_u32(buf, len, &pos, &flags) ||
+        (flags & ~(IBX_WIRE_FLAG_FILES | IBX_WIRE_FLAG_DENY_WRITES)) != 0 ||
+        ((flags & IBX_WIRE_FLAG_DENY_WRITES) != 0 &&
+         (flags & IBX_WIRE_FLAG_FILES) == 0)) {
         return 0;
     }
     if (!read_string(buf, len, &pos, &parsed.sid, &parsed.sid_bytes) ||
