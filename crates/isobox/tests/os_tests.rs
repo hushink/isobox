@@ -3,6 +3,12 @@
 //! Run from an administrator terminal:
 //!   cargo test -p isobox --features os-tests --test os_tests -- --test-threads=1
 
+use isobox::c_abi::{
+    ISOBOX_OK, ISOBOX_TIMEOUT, isobox_close, isobox_create_box, isobox_delete_box, isobox_open,
+    isobox_session_free, isobox_session_pid, isobox_session_stop, isobox_session_wait,
+    isobox_start_session, isobox_string_free, isobox_subscribe, isobox_subscription_free,
+    isobox_subscription_next_json,
+};
 use isobox::elevated_helper::{ElevatedHelper, LaunchMode, is_process_elevated};
 use isobox::helper_ops::{
     lookup_account_sid, registry_acl_grant_sid, registry_sid_has_ace, sid_has_ace,
@@ -12,9 +18,11 @@ use isobox::{
     NetworkPolicy, Policy, RegistryMapping, ResourceLimits, StartSpec, UiRestrictions,
 };
 use std::collections::BTreeMap;
+use std::ffi::{CStr, CString};
 use std::net::TcpListener;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -2045,4 +2053,125 @@ fn registry_read_only_denies_inherited_group_write() {
 
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
+}
+
+unsafe fn c_take_string(value: *mut std::ffi::c_char) -> String {
+    assert!(!value.is_null(), "expected allocated C ABI string");
+    let text = unsafe { CStr::from_ptr(value) }
+        .to_str()
+        .unwrap()
+        .to_owned();
+    unsafe { isobox_string_free(value) };
+    text
+}
+
+#[test]
+fn c_abi_creates_runs_stops_and_deletes_real_box() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let previous_helper = std::env::var_os("ISOBOX_HELPER");
+    unsafe {
+        std::env::set_var("ISOBOX_HELPER", env!("CARGO_BIN_EXE_isobox-helper"));
+    }
+    let root = CString::new(tmp.0.to_str().unwrap()).unwrap();
+    let mut err = ptr::null_mut();
+    let handle = unsafe { isobox_open(root.as_ptr(), &mut err) };
+    assert!(!handle.is_null(), "isobox_open failed: {}", unsafe {
+        c_take_string(err)
+    });
+    let mut err = ptr::null_mut();
+    let sub = unsafe { isobox_subscribe(handle, &mut err) };
+    assert!(!sub.is_null(), "isobox_subscribe failed: {}", unsafe {
+        c_take_string(err)
+    });
+
+    let name = CString::new("os-test-c-abi").unwrap();
+    let mut out_id = ptr::null_mut();
+    let mut err = ptr::null_mut();
+    let status =
+        unsafe { isobox_create_box(handle, name.as_ptr(), ptr::null(), &mut out_id, &mut err) };
+    assert_eq!(status, ISOBOX_OK, "isobox_create_box failed: {}", unsafe {
+        c_take_string(err)
+    });
+    let id_text = unsafe { c_take_string(out_id) };
+    let id = BoxId::parse(&id_text).unwrap();
+    let guard_api = Isobox::with_helper(&tmp.0, helper());
+    let mut guard = BoxGuard::new(&guard_api, id.clone());
+    let id_c = CString::new(id_text).unwrap();
+
+    let exe = CString::new(r"C:\Windows\System32\cmd.exe").unwrap();
+    let args = CString::new("/C ping -n 30 127.0.0.1 >nul").unwrap();
+    let mut err = ptr::null_mut();
+    let session = unsafe {
+        isobox_start_session(
+            handle,
+            id_c.as_ptr(),
+            exe.as_ptr(),
+            args.as_ptr(),
+            ptr::null(),
+            &mut err,
+        )
+    };
+    assert!(
+        !session.is_null(),
+        "isobox_start_session failed: {}",
+        unsafe { c_take_string(err) }
+    );
+    let pid = unsafe { isobox_session_pid(session) };
+    assert!(pid > 0);
+    std::thread::sleep(Duration::from_millis(200));
+    let mut err = ptr::null_mut();
+    let status = unsafe { isobox_session_stop(session, &mut err) };
+    assert_eq!(
+        status,
+        ISOBOX_OK,
+        "isobox_session_stop failed: {}",
+        unsafe { c_take_string(err) }
+    );
+    let mut err = ptr::null_mut();
+    let status = unsafe { isobox_session_wait(session, &mut err) };
+    assert_eq!(
+        status,
+        ISOBOX_OK,
+        "isobox_session_wait failed: {}",
+        unsafe { c_take_string(err) }
+    );
+    assert_eq!(unsafe { isobox_session_pid(session) }, pid);
+    unsafe { isobox_session_free(session) };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_session_end = false;
+    while Instant::now() < deadline {
+        let mut out = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        let status = unsafe { isobox_subscription_next_json(sub, 200, &mut out, &mut err) };
+        if status == ISOBOX_OK {
+            let event: serde_json::Value =
+                serde_json::from_str(&unsafe { c_take_string(out) }).unwrap();
+            if event["kind"]["type"] == "session-ended" {
+                saw_session_end = true;
+                break;
+            }
+        } else if status == ISOBOX_TIMEOUT {
+            continue;
+        } else {
+            panic!("subscription failed: {}", unsafe { c_take_string(err) });
+        }
+    }
+    assert!(saw_session_end, "session-ended event was not delivered");
+
+    let mut err = ptr::null_mut();
+    let status = unsafe { isobox_delete_box(handle, id_c.as_ptr(), &mut err) };
+    assert_eq!(status, ISOBOX_OK, "isobox_delete_box failed: {}", unsafe {
+        c_take_string(err)
+    });
+    guard.disarm();
+    unsafe {
+        isobox_subscription_free(sub);
+        isobox_close(handle);
+    }
+    match previous_helper {
+        Some(value) => unsafe { std::env::set_var("ISOBOX_HELPER", value) },
+        None => unsafe { std::env::remove_var("ISOBOX_HELPER") },
+    }
 }

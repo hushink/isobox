@@ -5,10 +5,10 @@
 ## 定位与形态
 
 - v1 仅 Windows（Win10 1809+ x64），不做平台抽象层。
-- 单个 Rust crate `crates/isobox`：lib + `src/bin/isobox-helper.rs`，`cargo build --workspace` 同时产出。
+- 单个 Rust crate `crates/isobox`：lib（产出 rlib + cdylib + staticlib）+ `src/bin/isobox-helper.rs`，`cargo build --workspace` 同时产出；C 头文件位于 `crates/isobox/include/isobox.h`。
 - UI 无关：多实例、无全局单例、声明式策略、结构化事件通道。
-- 公开 API 为同步阻塞 + 库内后台线程，经 `std::sync::mpsc`/回调推送事件，不绑定 tokio；C ABI 留到 UI 技术栈确定后再议。
-- 依赖仅 `windows` 官方 crate + workspace 已有的 `serde`/`serde_json`/`toml`；`unsafe` 只在底层平台封装模块，公开 API 不暴露 unsafe。
+- 公开 API 为同步阻塞 + 库内后台线程，经 `std::sync::mpsc`/回调推送事件，不绑定 tokio；同时提供 C ABI（`src/c_abi.rs` + `include/isobox.h`）：opaque handle、UTF-8 C 字符串、策略以 TOML 传入、结果/事件以 JSON 返回、错误通过可选出参字符串报告（调用方用 `isobox_string_free` 释放），覆盖开盒/关盒、盒 CRUD、策略保存、快照、重置、导出、会话 start/pid/stop/wait/free、事件订阅轮询；FFI 边界捕获 panic 转错误，不向 C 暴露 Rust 类型。
+- 依赖仅 `windows` 官方 crate + workspace 已有的 `serde`/`serde_json`/`toml`；`unsafe` 只在底层平台封装与 C ABI 边界模块，Rust 公开 API 不暴露 unsafe。
 
 ## 威胁模型与隔离机制
 
