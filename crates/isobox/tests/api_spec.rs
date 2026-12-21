@@ -66,12 +66,7 @@ impl FakeHelper {
 impl HelperClient for FakeHelper {
     fn execute(&self, command: HelperCommand) -> Result<(), HelperError> {
         let mut state = self.state.lock().unwrap();
-        let fail = match &command {
-            HelperCommand::ProvisionBox { .. } => state.fail_provision,
-            HelperCommand::ApplyNetworkPolicy { .. } => state.fail_network,
-            HelperCommand::RevokeMapping { .. } => state.fail_revoke,
-            _ => false,
-        };
+        let fail = should_fail(&state, &command);
         state.commands.push(command);
         if fail {
             Err(HelperError::Rejected("fake helper failure".to_string()))
@@ -79,6 +74,28 @@ impl HelperClient for FakeHelper {
             Ok(())
         }
     }
+}
+
+fn should_fail(state: &FakeState, command: &HelperCommand) -> bool {
+    match command {
+        HelperCommand::ProvisionBox { .. } => state.fail_provision,
+        HelperCommand::ApplyNetworkPolicy { .. } => state.fail_network,
+        HelperCommand::RevokeMapping { .. } => state.fail_revoke,
+        HelperCommand::GrantMapping { .. } | HelperCommand::DeleteBox { .. } => false,
+        HelperCommand::Batch { commands } => commands.iter().any(|c| should_fail(state, c)),
+    }
+}
+
+/// Flatten one level of `Batch` commands for assertions on primitive steps.
+fn flatten_commands(commands: &[HelperCommand]) -> Vec<HelperCommand> {
+    let mut out = Vec::new();
+    for command in commands {
+        match command {
+            HelperCommand::Batch { commands } => out.extend(commands.iter().cloned()),
+            other => out.push(other.clone()),
+        }
+    }
+    out
 }
 
 fn with_network(network: NetworkPolicy) -> Policy {
@@ -100,19 +117,27 @@ fn create_box_provisions_and_stores_credential() {
     assert_eq!(rec.display_name, "浏览器沙盒");
 
     let cmds = fake.commands();
-    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert_eq!(
+        cmds.len(),
+        1,
+        "create_box must use one helper invocation: {cmds:?}"
+    );
+    let HelperCommand::Batch { commands } = &cmds[0] else {
+        panic!("create_box must send a batch: {:?}", cmds[0]);
+    };
+    assert_eq!(commands.len(), 2, "{commands:?}");
     let HelperCommand::ProvisionBox {
         box_id,
         password,
         profile_dir,
-    } = &cmds[0]
+    } = &commands[0]
     else {
-        panic!("first command must be ProvisionBox: {:?}", cmds[0]);
+        panic!("first command must be ProvisionBox: {:?}", commands[0]);
     };
     assert_eq!(box_id, &rec.id);
     assert_eq!(profile_dir, &api.store().layout().profile_dir(&rec.id));
     assert_eq!(password.len(), 32);
-    match &cmds[1] {
+    match &commands[1] {
         HelperCommand::ApplyNetworkPolicy {
             box_id,
             policy: applied,
@@ -164,9 +189,16 @@ fn create_box_rolls_back_when_network_policy_fails() {
     assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
     assert!(api.store().list().unwrap().is_empty());
     let cmds = fake.commands();
-    assert!(matches!(cmds[0], HelperCommand::ProvisionBox { .. }));
-    assert!(matches!(cmds[1], HelperCommand::ApplyNetworkPolicy { .. }));
-    assert!(matches!(cmds[2], HelperCommand::DeleteBox { .. }));
+    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    let HelperCommand::Batch { commands } = &cmds[0] else {
+        panic!("create_box must send a batch: {:?}", cmds[0]);
+    };
+    assert!(matches!(commands[0], HelperCommand::ProvisionBox { .. }));
+    assert!(matches!(
+        commands[1],
+        HelperCommand::ApplyNetworkPolicy { .. }
+    ));
+    assert!(matches!(cmds[1], HelperCommand::DeleteBox { .. }));
 }
 
 #[test]
@@ -276,15 +308,16 @@ fn delete_box_revokes_mappings_and_deletes() {
 
     api.delete_box(&rec.id).unwrap();
     let cmds = fake.commands();
-    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert_eq!(
+        cmds.len(),
+        1,
+        "delete_box must use one helper invocation: {cmds:?}"
+    );
     assert!(matches!(
         &cmds[0],
-        HelperCommand::RevokeMapping { box_id, host_path }
-            if box_id == &rec.id && host_path == &PathBuf::from(r"C:\Data\Input")
-    ));
-    assert!(matches!(
-        &cmds[1],
-        HelperCommand::DeleteBox { box_id, .. } if box_id == &rec.id
+        HelperCommand::DeleteBox { box_id, revoke_paths, .. }
+            if box_id == &rec.id
+                && revoke_paths == &vec![PathBuf::from(r"C:\Data\Input")]
     ));
     assert!(matches!(
         api.store().get(&rec.id),
@@ -479,18 +512,29 @@ fn start_session_grants_mappings_then_fails_cleanly_on_logon() {
     assert!(matches!(err, IsoboxError::Platform(_)), "{err:?}");
 
     let cmds = fake.commands();
-    assert_eq!(cmds.len(), 3, "{cmds:?}");
+    assert_eq!(
+        cmds.len(),
+        1,
+        "start_session must use one helper invocation: {cmds:?}"
+    );
+    let HelperCommand::Batch { commands } = &cmds[0] else {
+        panic!("start_session must send a batch: {:?}", cmds[0]);
+    };
+    assert_eq!(commands.len(), 3, "{commands:?}");
     assert!(matches!(
-        &cmds[0],
+        &commands[0],
         HelperCommand::GrantMapping { host_path, .. }
             if host_path == &PathBuf::from(r"C:\Data\Input")
     ));
     assert!(matches!(
-        &cmds[1],
+        &commands[1],
         HelperCommand::GrantMapping { host_path, .. }
             if host_path == &PathBuf::from(r"C:\Windows\System32")
     ));
-    assert!(matches!(&cmds[2], HelperCommand::ApplyNetworkPolicy { .. }));
+    assert!(matches!(
+        &commands[2],
+        HelperCommand::ApplyNetworkPolicy { .. }
+    ));
     let lock = BoxLock::acquire(api.store().layout(), &rec.id).unwrap();
     drop(lock);
 }
@@ -574,29 +618,31 @@ fn start_session_records_grants_and_revokes_stale_ones() {
 
     assert!(api.start_session(&rec.id, &spec).is_err());
     let cmds = fake.commands();
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
+    let flat = flatten_commands(&cmds);
     assert!(
-        cmds.iter().any(|c| matches!(
+        flat.iter().any(|c| matches!(
             c,
             HelperCommand::RevokeMapping { host_path, .. }
                 if host_path == &PathBuf::from(r"C:\Data\Input")
         )),
-        "{cmds:?}"
+        "{flat:?}"
     );
     assert!(
-        cmds.iter().any(|c| matches!(
+        flat.iter().any(|c| matches!(
             c,
             HelperCommand::GrantMapping { host_path, .. }
                 if host_path == &PathBuf::from(r"D:\Other")
         )),
-        "{cmds:?}"
+        "{flat:?}"
     );
     assert!(
-        !cmds.iter().any(|c| matches!(
+        !flat.iter().any(|c| matches!(
             c,
             HelperCommand::RevokeMapping { host_path, .. }
                 if host_path == &PathBuf::from(r"C:\Windows\System32")
         )),
-        "{cmds:?}"
+        "{flat:?}"
     );
     let grants = api.store().mapping_grants(&rec.id).unwrap();
     assert_eq!(grants.len(), 2, "{grants:?}");
@@ -643,14 +689,33 @@ fn start_session_fails_when_stale_mapping_revocation_fails() {
 
     let err = api.start_session(&rec.id, &spec).unwrap_err();
     assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
+    let cmds = fake.commands();
+    assert_eq!(
+        cmds.len(),
+        1,
+        "start_session must use one helper invocation: {cmds:?}"
+    );
+    let flat = flatten_commands(&cmds);
+    let revoke_idx = flat
+        .iter()
+        .position(|c| matches!(c, HelperCommand::RevokeMapping { host_path, .. } if host_path == &old_path))
+        .unwrap_or_else(|| panic!("missing stale revoke: {flat:?}"));
+    let grant_idx = flat
+        .iter()
+        .position(|c| matches!(c, HelperCommand::GrantMapping { host_path, .. } if host_path == &new_path))
+        .unwrap_or_else(|| panic!("missing new grant: {flat:?}"));
+    assert!(
+        revoke_idx < grant_idx,
+        "stale revoke must precede granting new mappings: {flat:?}"
+    );
     let grants = api.store().mapping_grants(&rec.id).unwrap();
     assert!(
         grants.iter().any(|g| g.host_path == old_path),
         "failed revocation must keep the stale grant recorded for retry: {grants:?}"
     );
     assert!(
-        !grants.iter().any(|g| g.host_path == new_path),
-        "must not grant new mappings after a stale revocation failure: {grants:?}"
+        grants.iter().any(|g| g.host_path == new_path),
+        "attempted mappings must be tracked conservatively for cleanup: {grants:?}"
     );
 
     fake.set_fail_revoke(false);
@@ -674,16 +739,13 @@ fn delete_box_revokes_recorded_auto_mapping_grants() {
 
     api.delete_box(&rec.id).unwrap();
     let cmds = fake.commands();
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
     assert!(
-        cmds.iter().any(|c| matches!(
-            c,
-            HelperCommand::RevokeMapping { host_path, .. }
-                if host_path == &PathBuf::from(r"C:\Windows\System32")
-        )),
-        "{cmds:?}"
-    );
-    assert!(
-        matches!(cmds.last(), Some(HelperCommand::DeleteBox { .. })),
+        matches!(
+            &cmds[0],
+            HelperCommand::DeleteBox { revoke_paths, .. }
+                if revoke_paths.iter().any(|p| p == Path::new(r"C:\Windows\System32"))
+        ),
         "{cmds:?}"
     );
 }

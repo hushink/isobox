@@ -102,7 +102,32 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
         HelperCommand::ApplyNetworkPolicy { box_id, policy } => {
             apply_network_policy(box_id, policy)
         }
-        HelperCommand::DeleteBox { box_id, box_dir } => delete_box(box_id, box_dir),
+        HelperCommand::DeleteBox {
+            box_id,
+            box_dir,
+            revoke_paths,
+        } => {
+            // Best-effort ACL revocation before removal; deletion proceeds
+            // even if a mapping path can no longer be revoked.
+            if let Ok(sid) = lookup_account_sid(box_id.as_str()) {
+                for path in revoke_paths {
+                    let _ = acl_revoke_sid(path, &sid);
+                }
+            }
+            delete_box(box_id, box_dir)
+        }
+        HelperCommand::Batch { commands } => {
+            if commands.is_empty() {
+                return Err("empty helper batch".to_string());
+            }
+            for (index, command) in commands.iter().enumerate() {
+                if matches!(command, HelperCommand::Batch { .. }) {
+                    return Err("nested helper batch is not allowed".to_string());
+                }
+                execute(command).map_err(|e| format!("batch step {} failed: {e}", index + 1))?;
+            }
+            Ok(())
+        }
     }
 }
 

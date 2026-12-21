@@ -103,6 +103,19 @@ fn all_commands_roundtrip() {
         HelperCommand::DeleteBox {
             box_id: box_id(),
             box_dir: PathBuf::from(r"C:\isobox-root\boxes\ibx_0123456789ab"),
+            revoke_paths: vec![PathBuf::from(r"C:\Data\Input")],
+        },
+        HelperCommand::Batch {
+            commands: vec![
+                HelperCommand::ApplyNetworkPolicy {
+                    box_id: box_id(),
+                    policy: NetworkPolicy::default(),
+                },
+                HelperCommand::RevokeMapping {
+                    box_id: box_id(),
+                    host_path: PathBuf::from(r"C:\Data\Input"),
+                },
+            ],
         },
     ];
     for command in commands {
@@ -163,5 +176,19 @@ fn debug_redacts_password() {
     };
     let dbg = format!("{cmd:?}");
     assert!(!dbg.contains("super-secret"), "{dbg}");
+    assert!(dbg.contains("redacted"), "{dbg}");
+}
+
+#[test]
+fn batch_debug_redacts_nested_password() {
+    let cmd = HelperCommand::Batch {
+        commands: vec![HelperCommand::ProvisionBox {
+            box_id: box_id(),
+            password: "nested-secret".to_string(),
+            profile_dir: PathBuf::from(r"C:\p"),
+        }],
+    };
+    let dbg = format!("{cmd:?}");
+    assert!(!dbg.contains("nested-secret"), "{dbg}");
     assert!(dbg.contains("redacted"), "{dbg}");
 }

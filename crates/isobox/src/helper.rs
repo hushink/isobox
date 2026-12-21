@@ -96,6 +96,17 @@ pub enum HelperCommand {
     DeleteBox {
         box_id: BoxId,
         box_dir: PathBuf,
+        /// Mapping paths whose explicit ACLs must be revoked best-effort
+        /// before the box is removed (one helper elevation for the whole
+        /// delete operation).
+        #[serde(default)]
+        revoke_paths: Vec<PathBuf>,
+    },
+    /// Execute several primitive commands in one elevated helper invocation
+    /// so a high-level operation triggers at most one UAC prompt. Stops at the
+    /// first failure; nested batches are rejected.
+    Batch {
+        commands: Vec<HelperCommand>,
     },
 }
 
@@ -133,11 +144,19 @@ impl fmt::Debug for HelperCommand {
                 .field("box_id", box_id)
                 .field("policy", policy)
                 .finish(),
-            HelperCommand::DeleteBox { box_id, box_dir } => f
+            HelperCommand::DeleteBox {
+                box_id,
+                box_dir,
+                revoke_paths,
+            } => f
                 .debug_struct("DeleteBox")
                 .field("box_id", box_id)
                 .field("box_dir", box_dir)
+                .field("revoke_paths", revoke_paths)
                 .finish(),
+            HelperCommand::Batch { commands } => {
+                f.debug_struct("Batch").field("commands", commands).finish()
+            }
         }
     }
 }

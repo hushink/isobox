@@ -19,7 +19,7 @@ use crate::platform::env::{
 use crate::platform::job::{Job, JobLimits};
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
-use crate::policy::{Mapping, Policy};
+use crate::policy::Policy;
 use crate::snapshot::{self, SnapshotError};
 use crate::store::{BoxRecord, Store, StoreError};
 
@@ -150,15 +150,17 @@ impl Isobox {
         let provision = (|| -> Result<(), IsoboxError> {
             let password = crypto::generate_password()?;
             let blob = crypto::protect_secret(password.as_bytes())?;
-            self.helper.execute(HelperCommand::ProvisionBox {
-                box_id: rec.id.clone(),
-                password,
-                profile_dir: layout.profile_dir(&rec.id),
-            })?;
-            self.helper.execute(HelperCommand::ApplyNetworkPolicy {
-                box_id: rec.id.clone(),
-                policy: rec.policy.network.clone(),
-            })?;
+            self.execute_batch(vec![
+                HelperCommand::ProvisionBox {
+                    box_id: rec.id.clone(),
+                    password,
+                    profile_dir: layout.profile_dir(&rec.id),
+                },
+                HelperCommand::ApplyNetworkPolicy {
+                    box_id: rec.id.clone(),
+                    policy: rec.policy.network.clone(),
+                },
+            ])?;
             self.store.set_credential(&rec.id, &blob)?;
             Ok(())
         })();
@@ -166,6 +168,7 @@ impl Isobox {
             let _ = self.helper.execute(HelperCommand::DeleteBox {
                 box_id: rec.id.clone(),
                 box_dir: layout.box_dir(&rec.id),
+                revoke_paths: Vec::new(),
             });
             let _ = self.store.remove(&rec.id);
             return Err(e);
@@ -199,15 +202,11 @@ impl Isobox {
                 }
             }
         }
-        for path in revoke_paths {
-            let _ = self.helper.execute(HelperCommand::RevokeMapping {
-                box_id: id.clone(),
-                host_path: path,
-            });
-        }
+        let revoke_paths = revoke_paths;
         self.helper.execute(HelperCommand::DeleteBox {
             box_id: id.clone(),
             box_dir: layout.box_dir(id),
+            revoke_paths,
         })?;
         if layout.meta_path(id).is_file() {
             self.store.remove(id)?;
@@ -320,50 +319,50 @@ impl Isobox {
         let policy = rec.policy.clone();
         let mappings = effective_mappings(&policy, &spec.exe_path)?;
         let previous = self.store.mapping_grants(id)?;
-        // Revoke ACLs granted for mappings that are no longer part of the
-        // effective mapping set (policy or executable directory changed).
+        // One elevated helper invocation (one UAC prompt): revoke ACLs for
+        // stale mappings, grant the effective mappings, and re-apply the
+        // network policy in case it changed while a previous session held
+        // the box lock.
+        let mut commands = Vec::new();
         for stale in &previous {
             if !mappings
                 .iter()
                 .any(|m| same_host_path(&m.host_path, &stale.host_path))
             {
-                self.helper.execute(HelperCommand::RevokeMapping {
+                commands.push(HelperCommand::RevokeMapping {
                     box_id: id.clone(),
                     host_path: stale.host_path.clone(),
-                })?;
+                });
             }
         }
-        let mut active: Vec<Mapping> = previous
-            .into_iter()
-            .filter(|old| {
-                mappings
-                    .iter()
-                    .any(|m| same_host_path(&m.host_path, &old.host_path))
-            })
-            .collect();
         for mapping in &mappings {
-            if let Err(e) = self.helper.execute(HelperCommand::GrantMapping {
+            commands.push(HelperCommand::GrantMapping {
                 box_id: id.clone(),
                 host_path: mapping.host_path.clone(),
                 access: mapping.access,
-            }) {
-                let _ = self.store.save_mapping_grants(id, &active);
-                return Err(e.into());
-            }
-            if !active
-                .iter()
-                .any(|a| same_host_path(&a.host_path, &mapping.host_path))
-            {
-                active.push(mapping.clone());
-            }
+            });
         }
-        self.store.save_mapping_grants(id, &active)?;
-        // Re-applies the network policy in case it changed while a previous
-        // session held the box lock.
-        self.helper.execute(HelperCommand::ApplyNetworkPolicy {
+        commands.push(HelperCommand::ApplyNetworkPolicy {
             box_id: id.clone(),
             policy: policy.network.clone(),
-        })?;
+        });
+        if let Err(e) = self.execute_batch(commands) {
+            // A failed batch may have applied some grants before stopping;
+            // record the union of previous and attempted mappings so any
+            // ACLs created are still tracked for later revocation.
+            let mut tracked = previous;
+            for mapping in &mappings {
+                if !tracked
+                    .iter()
+                    .any(|g| same_host_path(&g.host_path, &mapping.host_path))
+                {
+                    tracked.push(mapping.clone());
+                }
+            }
+            let _ = self.store.save_mapping_grants(id, &tracked);
+            return Err(e);
+        }
+        self.store.save_mapping_grants(id, &mappings)?;
 
         let profile_dir = layout.profile_dir(id);
         let env = merge_env(&[
@@ -469,6 +468,22 @@ impl Isobox {
             pid,
             monitor: Some(monitor),
         })
+    }
+
+    /// Run a group of helper commands in one elevated helper invocation so
+    /// the operation triggers at most one UAC prompt.
+    fn execute_batch(&self, commands: Vec<HelperCommand>) -> Result<(), IsoboxError> {
+        match commands.len() {
+            0 => Ok(()),
+            1 => {
+                let command = commands.into_iter().next().expect("single command");
+                self.helper.execute(command).map_err(IsoboxError::from)
+            }
+            _ => self
+                .helper
+                .execute(HelperCommand::Batch { commands })
+                .map_err(IsoboxError::from),
+        }
     }
 }
 

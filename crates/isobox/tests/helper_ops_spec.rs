@@ -78,6 +78,34 @@ fn revoke_missing_path_is_noop() {
 }
 
 #[test]
+fn batch_executes_commands_and_rejects_empty_or_nested() {
+    let allow_all = HelperCommand::ApplyNetworkPolicy {
+        box_id: BoxId::parse("ibx_0123456789ab").unwrap(),
+        policy: NetworkPolicy::default(),
+    };
+    assert!(
+        execute(&HelperCommand::Batch {
+            commands: vec![allow_all.clone()]
+        })
+        .is_ok()
+    );
+    assert!(
+        execute(&HelperCommand::Batch {
+            commands: Vec::new()
+        })
+        .is_err()
+    );
+    assert!(
+        execute(&HelperCommand::Batch {
+            commands: vec![HelperCommand::Batch {
+                commands: vec![allow_all]
+            }]
+        })
+        .is_err()
+    );
+}
+
+#[test]
 fn network_policy_allow_all_is_noop_and_others_report_unimplemented() {
     let id = BoxId::parse("ibx_0123456789ab").unwrap();
     let ok = HelperCommand::ApplyNetworkPolicy {
