@@ -2175,3 +2175,37 @@ fn c_abi_creates_runs_stops_and_deletes_real_box() {
         None => unsafe { std::env::remove_var("ISOBOX_HELPER") },
     }
 }
+
+#[test]
+fn sandbox_account_cannot_create_windows_service() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api.create_box("os-test-svc", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(
+        r#"/C sc.exe create isobox-os-test-svc binPath= "C:\Windows\System32\cmd.exe" start= demand > "%USERPROFILE%\svc.txt" 2>&1"#,
+    );
+    api.start_session(&rec.id, &spec).unwrap().wait();
+
+    let query = std::process::Command::new("sc.exe")
+        .args(["query", "isobox-os-test-svc"])
+        .output()
+        .unwrap();
+    if query.status.success() {
+        let _ = std::process::Command::new("sc.exe")
+            .args(["delete", "isobox-os-test-svc"])
+            .output();
+        let log = std::fs::read_to_string(profile.join("svc.txt")).unwrap_or_default();
+        panic!("sandbox must not be able to create a Windows service; sc output: {log}");
+    }
+    assert!(
+        !query.status.success(),
+        "service must not exist after sandbox create attempt"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
