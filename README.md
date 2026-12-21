@@ -81,5 +81,6 @@ fn main() -> Result<(), isobox::IsoboxError> {
 
 - 仅 Windows（开发验证于 Windows 11 x64；目标 Win10 1809+ x64）。
 - GUI 程序直接显示在当前交互桌面；同桌面下无法阻断截屏（文档告知）。
+- WFP 网络策略按沙盒账户 SID 过滤套接字流量（TCP/UDP 等），但不拦截 ping/ICMP echo：系统 ICMP API（`IcmpSendEcho`，经内核 NSI/nsiproxy 事务发送）在 `ALE_AUTH_CONNECT` 层归因为 SYSTEM，而非调用方账户 SID，静态 WFP 过滤器无法按沙盒归属；要阻断需内核 callout 驱动，留待后续版本。
 - 不透明重定向（文件系统/注册表虚拟化）、Windows 服务/驱动沙盒、C ABI 绑定、磁盘配额、域名白名单等推迟到后续版本，详见 [docs/design.md](docs/design.md)。
 - 已实现且经管理员 os-tests 验证：账户 provision/删除与清理、profile 盒内迁移（含跨卷根目录）、读写/只读映射与 ACL 回收、策略 env 注入、WFP IPv4/IPv6 回环探测（allow-all / deny-all / CIDR 白名单 / 恢复 allow-all）、快照恢复、并发盒与进程树事件、`max_processes` 限制、`LaunchMode::Elevate`（`ShellExecuteEx runas`）路径；真实交互式 UAC 弹窗已用 `examples/elevate_smoke.rs` 验证。

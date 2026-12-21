@@ -26,7 +26,7 @@
 - 每个沙盒是库根目录（默认 `%LOCALAPPDATA%\isobox`，可在构造库实例时配置）下的自包含目录，按宿主 Windows 用户归属，不做跨 Windows 用户共享。Windows 对从未登录过的新账户总在 `C:\Users\<account>` 创建 profile（忽略预写的 `ProfileImagePath`，symlink 会导致回退到临时 profile），因此 provision 时由提权 helper 先以该账户引导登录一次生成 profile，再把整个 profile 目录移入盒内 `profile/` 并把 `ProfileImagePath` 指向盒内路径（跨卷时复制普通文件、丢弃旧式自引用 junction）；宿主用户与沙盒账户都对盒内 profile 有完全控制权限。删盒 = 停会话 + 清理默认位置/临时 profile 残留与 `.bak` 键 + 删盒目录 + 删账户。
 - 盒目录布局：`<root>/boxes/<box_id>/{meta.json, policy.toml, grants.json, profile/, snapshots/<name>/}`。已授予的映射 ACL 记录在 `grants.json`：下次会话启动时差量回收不再需要的映射（含自动只读映射的 exe 目录），删盒时全部回收。
 - 策略落盘为可读 TOML，内部元数据为 JSON；未知策略字段报错。
-- 网络：默认放行出站；策略可配 deny-all 或 IPv4/IPv6 CIDR 出站白名单，由 helper 按沙盒账户 SID 在 WFP 上落实；v1 不管入站；deny-all/白名单只管出站，回环按同一条规则处理。
+- 网络：默认放行出站；策略可配 deny-all 或 IPv4/IPv6 CIDR 出站白名单，由 helper 按沙盒账户 SID 在 WFP 上落实；v1 不管入站；deny-all/白名单只管出站，回环按同一条规则处理。已知限制：系统 ICMP API（ping / IcmpSendEcho 经内核 NSI/nsiproxy 事务发送）产生的 ICMP echo 在 WFP `ALE_AUTH_CONNECT` 层归属 SYSTEM 而非调用方用户 SID，静态过滤器无法按沙盒账户匹配，因此不拦截 ping；需内核 callout 驱动才能真正按沙盒阻断，留待后续。TCP/UDP 等套接字流量仍按 SID 正常过滤（已实测 deny-all 拦截非回环 TCP）。
 - 策略字段最小集：映射列表、自动只读映射 exe 目录开关、网络策略、Job 资源限制（内存上限、CPU 速率百分比、最大活动进程数）、注入环境变量、UI 限制开关；磁盘配额/注册表规则/剪贴板细粒度规则放后。
 - 会话启动时冻结策略快照，运行中修改只持久化、下次新会话生效（Job 限制也不热改）。
 - 快照要求无活动会话。快照 = 对盒数据目录（`profile/` + 盒内存储）的完整独立拷贝，不含元数据/凭据/账户本身；可命名、列出、删除；回滚 = 丢弃当前数据恢复快照点；重置 = 初始空沙盒；提交/导出 = 把盒内指定文件/目录复制到显式宿主目标路径，不自动合并回系统路径。
