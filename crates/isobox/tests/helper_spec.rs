@@ -99,6 +99,7 @@ fn all_commands_roundtrip() {
                 mode: NetworkMode::DenyAll,
                 cidrs: vec![],
                 domains: Vec::new(),
+                inbound: Default::default(),
             },
         },
         HelperCommand::DeleteBox {

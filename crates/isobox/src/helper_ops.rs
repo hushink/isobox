@@ -22,7 +22,8 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
     FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_USER_ID,
     FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
     FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
     FwpmProviderAdd0,
@@ -1347,10 +1348,11 @@ fn add_wfp_filter(
             description: PWSTR::null(),
         },
         providerKey: &provider_key as *const GUID as *mut GUID,
-        layerKey: if rule.ipv6 {
-            FWPM_LAYER_ALE_AUTH_CONNECT_V6
-        } else {
-            FWPM_LAYER_ALE_AUTH_CONNECT_V4
+        layerKey: match (rule.inbound, rule.ipv6) {
+            (false, false) => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            (false, true) => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            (true, false) => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            (true, true) => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
         },
         weight: FWP_VALUE0 {
             r#type: FWP_UINT8,

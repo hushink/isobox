@@ -1,11 +1,12 @@
 use isobox::netplan::{RemoteAddr, plan_network_filters, plan_network_filters_resolved};
-use isobox::{NetworkMode, NetworkPolicy};
+use isobox::{InboundPolicy, NetworkMode, NetworkPolicy};
 
 fn policy(mode: NetworkMode, cidrs: &[&str]) -> NetworkPolicy {
     NetworkPolicy {
         mode,
         cidrs: cidrs.iter().map(|s| s.parse().unwrap()).collect(),
         domains: Vec::new(),
+        inbound: Default::default(),
     }
 }
 
@@ -139,5 +140,51 @@ fn resolved_domain_ips_become_permit_rules() {
             },
             prefix: 128,
         })
+    );
+}
+
+#[test]
+fn inbound_policy_plans_recv_accept_rules() {
+    let deny = NetworkPolicy {
+        inbound: InboundPolicy {
+            mode: NetworkMode::DenyAll,
+            cidrs: vec![],
+        },
+        ..NetworkPolicy::default()
+    };
+    let rules = plan_network_filters(&deny);
+    assert_eq!(rules.len(), 2);
+    assert!(
+        rules
+            .iter()
+            .all(|r| r.inbound && !r.permit && r.remote.is_none())
+    );
+    assert!(!rules[0].ipv6 && rules[1].ipv6);
+
+    let allow = NetworkPolicy {
+        inbound: InboundPolicy {
+            mode: NetworkMode::AllowList,
+            cidrs: vec!["192.168.1.0/24".parse().unwrap()],
+        },
+        ..NetworkPolicy::default()
+    };
+    let rules = plan_network_filters(&allow);
+    assert_eq!(rules.len(), 3);
+    assert!(rules[0].inbound && !rules[0].permit);
+    assert!(rules[1].inbound && !rules[1].permit);
+    assert!(rules[2].inbound && rules[2].permit && !rules[2].ipv6);
+    assert_eq!(
+        rules[2].remote,
+        Some(RemoteAddr::V4 {
+            addr: u32::from(std::net::Ipv4Addr::new(192, 168, 1, 0)),
+            mask: u32::from(std::net::Ipv4Addr::new(255, 255, 255, 0)),
+        })
+    );
+
+    let outbound_only = policy(NetworkMode::DenyAll, &[]);
+    assert!(
+        plan_network_filters(&outbound_only)
+            .iter()
+            .all(|r| !r.inbound)
     );
 }

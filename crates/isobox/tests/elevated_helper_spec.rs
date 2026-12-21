@@ -32,6 +32,7 @@ fn direct_client_surfaces_helper_rejection() {
                 mode: NetworkMode::DenyAll,
                 cidrs: vec![],
                 domains: Vec::new(),
+                inbound: Default::default(),
             },
         })
         .unwrap_err();

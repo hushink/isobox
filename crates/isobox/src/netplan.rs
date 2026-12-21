@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use crate::policy::{Cidr, NetworkMode, NetworkPolicy};
+use crate::policy::{Cidr, InboundPolicy, NetworkMode, NetworkPolicy};
 
 const BLOCK_WEIGHT: u8 = 1;
 const PERMIT_WEIGHT: u8 = 10;
@@ -23,6 +23,8 @@ pub enum RemoteAddr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterRule {
     pub ipv6: bool,
+    /// True for ALE_AUTH_RECV_ACCEPT (inbound) filters.
+    pub inbound: bool,
     pub permit: bool,
     pub weight: u8,
     pub remote: Option<RemoteAddr>,
@@ -38,26 +40,43 @@ pub fn plan_network_filters_resolved(
     policy: &NetworkPolicy,
     resolved_domains: &[IpAddr],
 ) -> Vec<FilterRule> {
-    match policy.mode {
+    let mut rules = match policy.mode {
         NetworkMode::AllowAll => Vec::new(),
-        NetworkMode::DenyAll => base_block_rules(),
+        NetworkMode::DenyAll => base_block_rules(false),
         NetworkMode::AllowList => {
-            let mut rules = base_block_rules();
+            let mut rules = base_block_rules(false);
             for cidr in &policy.cidrs {
-                rules.push(permit_rule(addr_from_cidr(cidr)));
+                rules.push(permit_rule(addr_from_cidr(cidr), false));
             }
             for ip in resolved_domains {
-                rules.push(permit_rule(addr_from_ip(*ip)));
+                rules.push(permit_rule(addr_from_ip(*ip), false));
+            }
+            rules
+        }
+    };
+    rules.extend(plan_inbound_rules(&policy.inbound));
+    rules
+}
+
+fn plan_inbound_rules(inbound: &InboundPolicy) -> Vec<FilterRule> {
+    match inbound.mode {
+        NetworkMode::AllowAll => Vec::new(),
+        NetworkMode::DenyAll => base_block_rules(true),
+        NetworkMode::AllowList => {
+            let mut rules = base_block_rules(true);
+            for cidr in &inbound.cidrs {
+                rules.push(permit_rule(addr_from_cidr(cidr), true));
             }
             rules
         }
     }
 }
 
-fn permit_rule(remote: RemoteAddr) -> FilterRule {
+fn permit_rule(remote: RemoteAddr, inbound: bool) -> FilterRule {
     let ipv6 = matches!(remote, RemoteAddr::V6 { .. });
     FilterRule {
         ipv6,
+        inbound,
         permit: true,
         weight: PERMIT_WEIGHT,
         remote: Some(remote),
@@ -77,16 +96,18 @@ fn addr_from_ip(ip: IpAddr) -> RemoteAddr {
     }
 }
 
-fn base_block_rules() -> Vec<FilterRule> {
+fn base_block_rules(inbound: bool) -> Vec<FilterRule> {
     vec![
         FilterRule {
             ipv6: false,
+            inbound,
             permit: false,
             weight: BLOCK_WEIGHT,
             remote: None,
         },
         FilterRule {
             ipv6: true,
+            inbound,
             permit: false,
             weight: BLOCK_WEIGHT,
             remote: None,

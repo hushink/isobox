@@ -55,6 +55,7 @@ impl Policy {
         for domain in &self.network.domains {
             validate_domain(domain)?;
         }
+        validate_inbound(&self.network.inbound)?;
         if self.limits.memory_bytes == Some(0) {
             return Err(PolicyError::Limits("memory_bytes must be > 0".to_owned()));
         }
@@ -112,6 +113,8 @@ pub struct NetworkPolicy {
     /// Exact hostnames resolved to IP addresses when the policy is applied.
     #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default)]
+    pub inbound: InboundPolicy,
 }
 
 impl Default for NetworkPolicy {
@@ -120,8 +123,45 @@ impl Default for NetworkPolicy {
             mode: NetworkMode::AllowAll,
             cidrs: Vec::new(),
             domains: Vec::new(),
+            inbound: InboundPolicy::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InboundPolicy {
+    pub mode: NetworkMode,
+    pub cidrs: Vec<Cidr>,
+}
+
+impl Default for InboundPolicy {
+    fn default() -> Self {
+        Self {
+            mode: NetworkMode::AllowAll,
+            cidrs: Vec::new(),
+        }
+    }
+}
+
+fn validate_inbound(inbound: &InboundPolicy) -> Result<(), PolicyError> {
+    match inbound.mode {
+        NetworkMode::AllowList => {
+            if inbound.cidrs.is_empty() {
+                return Err(PolicyError::Network(
+                    "inbound allow-list requires at least one cidr".to_owned(),
+                ));
+            }
+        }
+        NetworkMode::AllowAll | NetworkMode::DenyAll => {
+            if !inbound.cidrs.is_empty() {
+                return Err(PolicyError::Network(
+                    "inbound cidrs are only allowed with mode = \"allow-list\"".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_domain(domain: &str) -> Result<(), PolicyError> {

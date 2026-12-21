@@ -125,6 +125,7 @@ fn save_policy_updates_persisted_policy() {
             mode: NetworkMode::DenyAll,
             cidrs: vec![],
             domains: Vec::new(),
+            inbound: Default::default(),
         },
         ui_restrictions: UiRestrictions {
             block_clipboard_read: false,

@@ -1,5 +1,6 @@
 use isobox::{
-    Cidr, Mapping, MappingAccess, NetworkMode, Policy, PolicyError, ResourceLimits, UiRestrictions,
+    Cidr, InboundPolicy, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, PolicyError,
+    ResourceLimits, UiRestrictions,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -113,6 +114,7 @@ fn full_policy_toml_roundtrip() {
             mode: NetworkMode::AllowList,
             cidrs: vec!["192.168.0.0/16".parse::<Cidr>().unwrap()],
             domains: Vec::new(),
+            inbound: Default::default(),
         },
         limits: ResourceLimits {
             memory_bytes: Some(1024),
@@ -150,6 +152,7 @@ fn allow_list_requires_at_least_one_cidr() {
             mode: NetworkMode::AllowList,
             cidrs: vec![],
             domains: Vec::new(),
+            inbound: Default::default(),
         },
         ..Policy::default()
     };
@@ -164,6 +167,7 @@ fn allow_all_and_deny_all_reject_cidrs() {
                 mode,
                 cidrs: vec!["10.0.0.0/8".parse().unwrap()],
                 domains: Vec::new(),
+                inbound: Default::default(),
             },
             ..Policy::default()
         };
@@ -178,6 +182,7 @@ fn deny_all_without_cidrs_is_valid() {
             mode: NetworkMode::DenyAll,
             cidrs: vec![],
             domains: Vec::new(),
+            inbound: Default::default(),
         },
         ..Policy::default()
     };
@@ -268,6 +273,7 @@ fn allow_list_accepts_valid_domains_and_rejects_invalid_ones() {
             mode: NetworkMode::AllowList,
             cidrs: vec![],
             domains: vec!["localhost".to_string(), "api.example.com".to_string()],
+            inbound: Default::default(),
         },
         ..Policy::default()
     };
@@ -279,6 +285,7 @@ fn allow_list_accepts_valid_domains_and_rejects_invalid_ones() {
                 mode,
                 cidrs: vec![],
                 domains: vec!["example.com".to_string()],
+                inbound: Default::default(),
             },
             ..Policy::default()
         };
@@ -314,6 +321,7 @@ fn allow_list_accepts_valid_domains_and_rejects_invalid_ones() {
                 mode: NetworkMode::AllowList,
                 cidrs: vec![],
                 domains: vec![domain.to_string()],
+                inbound: Default::default(),
             },
             ..Policy::default()
         };
@@ -331,6 +339,7 @@ fn domains_roundtrip_through_toml() {
             mode: NetworkMode::AllowList,
             cidrs: vec!["10.0.0.0/8".parse().unwrap()],
             domains: vec!["localhost".to_string(), "api.example.com".to_string()],
+            inbound: Default::default(),
         },
         ..Policy::default()
     };
@@ -338,4 +347,65 @@ fn domains_roundtrip_through_toml() {
     assert!(text.contains("domains"));
     let back: Policy = toml::from_str(&text).unwrap();
     assert_eq!(back, p);
+}
+
+#[test]
+fn inbound_policy_defaults_validates_and_roundtrips() {
+    assert_eq!(Policy::default().network.inbound, InboundPolicy::default());
+    assert_eq!(InboundPolicy::default().mode, NetworkMode::AllowAll);
+
+    let p = Policy {
+        network: NetworkPolicy {
+            inbound: InboundPolicy {
+                mode: NetworkMode::DenyAll,
+                cidrs: vec![],
+            },
+            ..NetworkPolicy::default()
+        },
+        ..Policy::default()
+    };
+    assert!(p.validate().is_ok());
+
+    for mode in [NetworkMode::AllowAll, NetworkMode::DenyAll] {
+        let p = Policy {
+            network: NetworkPolicy {
+                inbound: InboundPolicy {
+                    mode,
+                    cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+                },
+                ..NetworkPolicy::default()
+            },
+            ..Policy::default()
+        };
+        assert!(matches!(p.validate(), Err(PolicyError::Network(_))));
+    }
+    let empty_list = Policy {
+        network: NetworkPolicy {
+            inbound: InboundPolicy {
+                mode: NetworkMode::AllowList,
+                cidrs: vec![],
+            },
+            ..NetworkPolicy::default()
+        },
+        ..Policy::default()
+    };
+    assert!(matches!(
+        empty_list.validate(),
+        Err(PolicyError::Network(_))
+    ));
+
+    let text = r#"
+[network]
+mode = "allow-all"
+
+[network.inbound]
+mode = "allow-list"
+cidrs = ["192.168.0.0/16"]
+"#;
+    let p: Policy = toml::from_str(text).unwrap();
+    assert_eq!(p.network.inbound.mode, NetworkMode::AllowList);
+    assert_eq!(p.network.inbound.cidrs.len(), 1);
+    assert!(p.validate().is_ok());
+    let roundtrip: Policy = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+    assert_eq!(roundtrip, p);
 }

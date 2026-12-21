@@ -6,8 +6,8 @@
 use isobox::elevated_helper::{ElevatedHelper, LaunchMode, is_process_elevated};
 use isobox::helper_ops::{lookup_account_sid, sid_has_ace};
 use isobox::{
-    BoxId, EventKind, Isobox, IsoboxError, Mapping, MappingAccess, NetworkMode, NetworkPolicy,
-    Policy, ResourceLimits, StartSpec, UiRestrictions,
+    BoxId, EventKind, InboundPolicy, Isobox, IsoboxError, Mapping, MappingAccess, NetworkMode,
+    NetworkPolicy, Policy, ResourceLimits, StartSpec, UiRestrictions,
 };
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -298,6 +298,7 @@ fn network_policy_blocks_and_allows_loopback() {
             mode,
             cidrs: cidr.map(|c| vec![c.parse().unwrap()]).unwrap_or_default(),
             domains: Vec::new(),
+            inbound: Default::default(),
         },
         ..Policy::default()
     };
@@ -588,6 +589,7 @@ fn network_policy_blocks_and_allows_ipv6_loopback() {
                 mode: NetworkMode::DenyAll,
                 cidrs: vec![],
                 domains: Vec::new(),
+                inbound: Default::default(),
             },
             ..Policy::default()
         },
@@ -605,6 +607,7 @@ fn network_policy_blocks_and_allows_ipv6_loopback() {
                 mode: NetworkMode::AllowList,
                 cidrs: vec!["::1/128".parse().unwrap()],
                 domains: Vec::new(),
+                inbound: Default::default(),
             },
             ..Policy::default()
         },
@@ -790,6 +793,7 @@ fn network_policy_is_scoped_per_box() {
             mode: NetworkMode::DenyAll,
             cidrs: Vec::new(),
             domains: Vec::new(),
+            inbound: Default::default(),
         },
         ..Policy::default()
     };
@@ -990,6 +994,7 @@ fn active_session_policy_is_frozen_and_applied_next_session() {
             mode: NetworkMode::DenyAll,
             cidrs: Vec::new(),
             domains: Vec::new(),
+            inbound: Default::default(),
         },
         ..Policy::default()
     };
@@ -1411,6 +1416,7 @@ fn network_policy_blocks_and_allows_udp_loopback() {
                 mode: NetworkMode::DenyAll,
                 cidrs: Vec::new(),
                 domains: Vec::new(),
+                inbound: Default::default(),
             },
             ..Policy::default()
         },
@@ -1652,6 +1658,7 @@ fn network_domain_allowlist_permits_resolved_host_and_blocks_other_ips() {
             mode: NetworkMode::AllowList,
             cidrs: vec![],
             domains: vec!["localhost".to_string()],
+            inbound: Default::default(),
         },
         ..Policy::default()
     };
@@ -1663,6 +1670,107 @@ fn network_domain_allowlist_permits_resolved_host_and_blocks_other_ips() {
     assert!(
         !probe("127.0.0.2"),
         "domain allowlist must block another address in 127.0.0.0/8"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn network_inbound_policy_blocks_and_allows_host_connection() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api
+        .create_box("os-test-inbound-net", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
+    let probe = |api: &Isobox, id: &BoxId| -> bool {
+        let tmp = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = tmp.local_addr().unwrap().port();
+        drop(tmp);
+        let ready = profile.join("listen-ready.txt");
+        let _ = std::fs::remove_file(&ready);
+        let script = format!(
+            "$l=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,{port}); \
+             $l.Start(); Set-Content -Path '{}' -Value 'ok'; Start-Sleep -Seconds 30",
+            ready.display()
+        );
+        let spec =
+            StartSpec::new(ps).args(format!("-NoProfile -NonInteractive -Command \"{script}\""));
+        let session = api.start_session(id, &spec).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ready_ok = ready.is_file();
+        let connected = if ready_ok {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(800)).is_ok()
+        } else {
+            false
+        };
+        let _ = session.stop();
+        session.wait();
+        let _ = std::fs::remove_file(&ready);
+        assert!(ready_ok, "sandbox listener did not become ready");
+        connected
+    };
+
+    assert!(
+        probe(&api, &rec.id),
+        "default inbound allow-all must permit host connection to sandbox listener"
+    );
+
+    let deny = Policy {
+        network: NetworkPolicy {
+            inbound: InboundPolicy {
+                mode: NetworkMode::DenyAll,
+                cidrs: vec![],
+            },
+            ..NetworkPolicy::default()
+        },
+        ..Policy::default()
+    };
+    api.save_policy(&rec.id, &deny).unwrap();
+    assert!(
+        !probe(&api, &rec.id),
+        "inbound deny-all must block host connection to sandbox listener"
+    );
+
+    let allow_loopback = Policy {
+        network: NetworkPolicy {
+            inbound: InboundPolicy {
+                mode: NetworkMode::AllowList,
+                cidrs: vec!["127.0.0.0/8".parse().unwrap()],
+            },
+            ..NetworkPolicy::default()
+        },
+        ..Policy::default()
+    };
+    api.save_policy(&rec.id, &allow_loopback).unwrap();
+    assert!(
+        probe(&api, &rec.id),
+        "inbound allow-list containing loopback must permit host connection"
+    );
+
+    let allow_other = Policy {
+        network: NetworkPolicy {
+            inbound: InboundPolicy {
+                mode: NetworkMode::AllowList,
+                cidrs: vec!["10.0.0.0/8".parse().unwrap()],
+            },
+            ..NetworkPolicy::default()
+        },
+        ..Policy::default()
+    };
+    api.save_policy(&rec.id, &allow_other).unwrap();
+    assert!(
+        !probe(&api, &rec.id),
+        "inbound allow-list without loopback must block host connection"
     );
 
     api.delete_box(&rec.id).unwrap();
