@@ -1,0 +1,242 @@
+use std::ffi::OsStr;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::id::BoxId;
+use crate::policy::{MappingAccess, NetworkPolicy};
+
+pub const HELPER_PROTOCOL_VERSION: u32 = 1;
+pub const HELPER_FILE_NAME: &str = "isobox-helper.exe";
+pub const HELPER_PATH_ENV: &str = "ISOBOX_HELPER";
+
+/// Locate `isobox-helper.exe`: explicit env override (absolute) wins,
+/// otherwise a sibling of the host executable.
+pub fn resolve_helper_path(
+    env_override: Option<&OsStr>,
+    host_exe: &Path,
+) -> Result<PathBuf, HelperPathError> {
+    if let Some(raw) = env_override.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if !p.is_absolute() {
+            return Err(HelperPathError::EnvNotAbsolute(p));
+        }
+        return Ok(p);
+    }
+    if !host_exe.is_absolute() {
+        return Err(HelperPathError::HostExeNotAbsolute(host_exe.to_path_buf()));
+    }
+    match host_exe.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => Ok(dir.join(HELPER_FILE_NAME)),
+        _ => Err(HelperPathError::HostExeNotAbsolute(host_exe.to_path_buf())),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperPathError {
+    EnvNotAbsolute(PathBuf),
+    HostExeNotAbsolute(PathBuf),
+}
+
+impl fmt::Display for HelperPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HelperPathError::EnvNotAbsolute(p) => {
+                write!(f, "ISOBOX_HELPER must be an absolute path: {}", p.display())
+            }
+            HelperPathError::HostExeNotAbsolute(p) => {
+                write!(f, "host executable path must be absolute: {}", p.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for HelperPathError {}
+
+pub fn is_valid_nonce(nonce: &str) -> bool {
+    nonce.len() == 32 && nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// One request per helper invocation (the helper runs elevated, executes a
+/// single fixed command and exits). Newline-delimited JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelperRequest {
+    pub v: u32,
+    pub nonce: String,
+    pub command: HelperCommand,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum HelperCommand {
+    ProvisionBox {
+        box_id: BoxId,
+        password: String,
+        profile_dir: PathBuf,
+    },
+    GrantMapping {
+        box_id: BoxId,
+        host_path: PathBuf,
+        access: MappingAccess,
+    },
+    RevokeMapping {
+        box_id: BoxId,
+        host_path: PathBuf,
+    },
+    ApplyNetworkPolicy {
+        box_id: BoxId,
+        policy: NetworkPolicy,
+    },
+    DeleteBox {
+        box_id: BoxId,
+        box_dir: PathBuf,
+    },
+}
+
+// Redact the account password from debug output.
+impl fmt::Debug for HelperCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HelperCommand::ProvisionBox {
+                box_id, profile_dir, ..
+            } => f
+                .debug_struct("ProvisionBox")
+                .field("box_id", box_id)
+                .field("password", &"<redacted>")
+                .field("profile_dir", profile_dir)
+                .finish(),
+            HelperCommand::GrantMapping {
+                box_id,
+                host_path,
+                access,
+            } => f
+                .debug_struct("GrantMapping")
+                .field("box_id", box_id)
+                .field("host_path", host_path)
+                .field("access", access)
+                .finish(),
+            HelperCommand::RevokeMapping { box_id, host_path } => f
+                .debug_struct("RevokeMapping")
+                .field("box_id", box_id)
+                .field("host_path", host_path)
+                .finish(),
+            HelperCommand::ApplyNetworkPolicy { box_id, policy } => f
+                .debug_struct("ApplyNetworkPolicy")
+                .field("box_id", box_id)
+                .field("policy", policy)
+                .finish(),
+            HelperCommand::DeleteBox { box_id, box_dir } => f
+                .debug_struct("DeleteBox")
+                .field("box_id", box_id)
+                .field("box_dir", box_dir)
+                .finish(),
+        }
+    }
+}
+
+impl HelperRequest {
+    pub fn new(nonce: String, command: HelperCommand) -> Self {
+        HelperRequest {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce,
+            command,
+        }
+    }
+
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
+        let req: HelperRequest = serde_json::from_str(trim_line(line))?;
+        if req.v != HELPER_PROTOCOL_VERSION {
+            return Err(HelperProtocolError::UnsupportedVersion(req.v));
+        }
+        if !is_valid_nonce(&req.nonce) {
+            return Err(HelperProtocolError::InvalidNonce);
+        }
+        Ok(req)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum HelperResponse {
+    Ok { v: u32, nonce: String },
+    Err { v: u32, nonce: String, message: String },
+}
+
+impl HelperResponse {
+    pub fn ok(nonce: &str) -> Self {
+        HelperResponse::Ok {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce: nonce.to_owned(),
+        }
+    }
+
+    pub fn err(nonce: &str, message: impl Into<String>) -> Self {
+        HelperResponse::Err {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce: nonce.to_owned(),
+            message: message.into(),
+        }
+    }
+
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    pub fn from_line(line: &str, expected_nonce: &str) -> Result<Self, HelperProtocolError> {
+        let resp: HelperResponse = serde_json::from_str(trim_line(line))?;
+        let (v, nonce) = match &resp {
+            HelperResponse::Ok { v, nonce } => (*v, nonce),
+            HelperResponse::Err { v, nonce, .. } => (*v, nonce),
+        };
+        if v != HELPER_PROTOCOL_VERSION {
+            return Err(HelperProtocolError::UnsupportedVersion(v));
+        }
+        if nonce != expected_nonce {
+            return Err(HelperProtocolError::NonceMismatch);
+        }
+        Ok(resp)
+    }
+}
+
+fn trim_line(line: &str) -> &str {
+    line.trim_end_matches('\n').trim_end_matches('\r')
+}
+
+#[derive(Debug)]
+pub enum HelperProtocolError {
+    Json(serde_json::Error),
+    UnsupportedVersion(u32),
+    InvalidNonce,
+    NonceMismatch,
+}
+
+impl fmt::Display for HelperProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HelperProtocolError::Json(e) => write!(f, "helper protocol json error: {e}"),
+            HelperProtocolError::UnsupportedVersion(v) => {
+                write!(f, "unsupported helper protocol version: {v}")
+            }
+            HelperProtocolError::InvalidNonce => f.write_str("invalid helper nonce"),
+            HelperProtocolError::NonceMismatch => f.write_str("helper response nonce mismatch"),
+        }
+    }
+}
+
+impl std::error::Error for HelperProtocolError {}
+
+impl From<serde_json::Error> for HelperProtocolError {
+    fn from(e: serde_json::Error) -> Self {
+        HelperProtocolError::Json(e)
+    }
+}

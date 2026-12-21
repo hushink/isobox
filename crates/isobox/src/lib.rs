@@ -1,6 +1,7 @@
 //! isobox: UI-agnostic Windows high-isolation sandbox library (v1).
 
 pub mod event;
+pub mod helper;
 pub mod id;
 pub mod layout;
 pub mod mapping;
