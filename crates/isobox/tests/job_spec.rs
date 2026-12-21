@@ -303,3 +303,72 @@ fn cpu_rate_limit_throttles_busy_loop() {
         "1% CPU cap should throttle the busy loop: control={control_ms}ms throttled={throttled_ms}ms"
     );
 }
+
+#[test]
+fn ui_restriction_blocks_cross_process_window_handle() {
+    struct ChildKiller(Child);
+    impl Drop for ChildKiller {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("isobox-handle-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ready = dir.join("ready.txt");
+    let ready_text = ready.to_string_lossy().replace('\\', "\\\\");
+    let owner_script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $f=New-Object System.Windows.Forms.Form; \
+         $f.Text='isobox-handle-marker'; $f.Show(); \
+         [System.Windows.Forms.Application]::DoEvents(); \
+         Set-Content -Path \"{ready_text}\" -Value 'ok'; \
+         $end=(Get-Date).AddSeconds(60); \
+         while((Get-Date) -lt $end){{[System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50}}"
+    );
+    let owner = ChildKiller(spawn_powershell(&owner_script));
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        ready.is_file(),
+        "window owner process did not create its window"
+    );
+
+    let find_script = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; using System.Text; public static class IsoboxFindWindow { [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string lpClassName, string lpWindowName); [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr hWnd, StringBuilder text, int maxCount); public static bool Exists(string title) { var h = FindWindowW(null, title); if (h == IntPtr.Zero) return false; var sb = new StringBuilder(128); return GetWindowTextW(h, sb, sb.Capacity) > 0 && sb.ToString() == title; } }'; if ([IsoboxFindWindow]::Exists('isobox-handle-marker')) { exit 0 } else { exit 7 }"#;
+
+    let mut control = spawn_powershell(find_script);
+    let status = wait_status(&mut control, Duration::from_secs(30)).expect("control timed out");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "control should find window: {status:?}"
+    );
+
+    let job = Job::new().unwrap();
+    let limits = JobLimits {
+        kill_on_close: true,
+        ui: UiRestrictions {
+            block_clipboard_read: false,
+            block_clipboard_write: false,
+            block_handles: true,
+        },
+        ..JobLimits::from_policy(&Policy::default())
+    };
+    job.apply_limits(&limits).unwrap();
+    let mut restricted = spawn_powershell(find_script);
+    job.assign_process(restricted.as_raw_handle()).unwrap();
+    let status = wait_status(&mut restricted, Duration::from_secs(30))
+        .expect("restricted process timed out");
+    let _ = job.terminate();
+    drop(owner);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_ne!(
+        status.code(),
+        Some(0),
+        "FindWindow for a window owned by another process must be blocked by JOB_OBJECT_UILIMIT_HANDLES: {status:?}"
+    );
+}

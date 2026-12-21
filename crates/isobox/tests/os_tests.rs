@@ -1518,3 +1518,88 @@ fn restore_snapshot_keeps_profile_usable_for_next_session() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Re-executed test entry used by `host_process_crash_kills_sandbox_tree`:
+/// starts a long-running sandbox session and reports its root PID, then
+/// sleeps until the parent kills this host process.
+#[test]
+fn host_crash_child_entry() {
+    let Ok(ready) = std::env::var("ISOBOX_CHILD_READY") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var("ISOBOX_CHILD_ROOT").unwrap());
+    let id = BoxId::parse(&std::env::var("ISOBOX_CHILD_BOX").unwrap()).unwrap();
+    let api = Isobox::with_helper(&root, helper());
+    let spec =
+        StartSpec::new(r"C:\Windows\System32\cmd.exe").args(r#"/C ping -n 60 127.0.0.1 >nul"#);
+    let session = api.start_session(&id, &spec).unwrap();
+    std::fs::write(&ready, session.pid().to_string()).unwrap();
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+fn host_process_crash_kills_sandbox_tree() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api.create_box("os-test-crash", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let ready = tmp.0.join("child-root.pid");
+
+    let child = ChildGuard(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host_crash_child_entry",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("ISOBOX_CHILD_READY", &ready)
+            .env("ISOBOX_CHILD_ROOT", &tmp.0)
+            .env("ISOBOX_CHILD_BOX", rec.id.as_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready.is_file(), "child host did not start a session");
+    let root_pid: u32 = std::fs::read_to_string(&ready)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        isobox::platform::process::exe_path(root_pid).is_some(),
+        "sandbox root process {root_pid} should be alive before crash"
+    );
+
+    drop(child);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if isobox::platform::process::exe_path(root_pid).is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        isobox::platform::process::exe_path(root_pid).is_none(),
+        "job kill-on-close must terminate sandbox processes when the host dies"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
