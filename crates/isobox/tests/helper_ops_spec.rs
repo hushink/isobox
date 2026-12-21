@@ -52,6 +52,16 @@ fn acl_grant_rejects_invalid_sid_and_missing_path() {
 }
 
 #[test]
+fn grant_succeeds_when_users_already_have_read_access() {
+    let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+    if cmd.is_file() {
+        // System directories are TrustedInstaller-owned; Users already has RX,
+        // so the grant must succeed without touching the DACL.
+        acl_grant_sid(cmd, FAKE_SID, MappingAccess::ReadOnly).unwrap();
+    }
+}
+
+#[test]
 fn network_policy_allow_all_is_noop_and_others_report_unimplemented() {
     let id = BoxId::parse("ibx_0123456789ab").unwrap();
     let ok = HelperCommand::ApplyNetworkPolicy {

@@ -4,7 +4,8 @@
 //!   cargo test -p isobox --features os-tests --test os_tests -- --test-threads=1
 
 use isobox::elevated_helper::{ElevatedHelper, LaunchMode, is_process_elevated};
-use isobox::{EventKind, Isobox, Mapping, MappingAccess, Policy, StartSpec};
+use isobox::helper_ops::lookup_account_sid;
+use isobox::{BoxId, EventKind, Isobox, Mapping, MappingAccess, Policy, StartSpec};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,7 +26,11 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("isobox-os-test-{}", std::process::id()));
+        Self::in_dir(std::env::temp_dir())
+    }
+
+    fn in_dir(base: PathBuf) -> Self {
+        let dir = base.join(format!("isobox-os-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         TempRoot(dir)
@@ -38,6 +43,46 @@ impl Drop for TempRoot {
     }
 }
 
+/// Deletes the box (and thus its Windows account) even when an assertion
+/// panics, falling back to the privileged helper ops directly.
+struct BoxGuard<'a> {
+    api: &'a Isobox,
+    id: BoxId,
+    armed: bool,
+}
+
+impl<'a> BoxGuard<'a> {
+    fn new(api: &'a Isobox, id: BoxId) -> Self {
+        BoxGuard {
+            api,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BoxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let box_dir = self.api.store().layout().box_dir(&self.id);
+        if self.api.delete_box(&self.id).is_err() {
+            let _ = isobox::helper_ops::delete_box(&self.id, &box_dir);
+            let _ = std::fs::remove_dir_all(&box_dir);
+            let users = PathBuf::from(r"C:\Users");
+            let _ = std::fs::remove_dir_all(users.join(self.id.as_str()));
+            if let Ok(computer) = std::env::var("COMPUTERNAME") {
+                let _ = std::fs::remove_dir_all(users.join(format!("{}.{}", self.id, computer)));
+            }
+        }
+    }
+}
+
 #[test]
 fn provision_run_snapshot_and_delete_end_to_end() {
     require_admin();
@@ -46,15 +91,63 @@ fn provision_run_snapshot_and_delete_end_to_end() {
     let events = api.subscribe();
 
     let rec = api.create_box("os-test", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
 
-    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe")
-        .args(r#"/C echo sandboxed> "%USERPROFILE%\out.txt" && exit 0"#);
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(
+        r#"/C (echo sandboxed> "%USERPROFILE%\out.txt" & echo ad> "%APPDATA%\out2.txt") > "%USERPROFILE%\cmdlog.txt" 2>&1"#,
+    );
     api.start_session(&rec.id, &spec).unwrap().wait();
 
-    let out = api.store().layout().profile_dir(&rec.id).join("out.txt");
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let out = profile.join("out.txt");
     assert!(out.is_file(), "expected {} to exist", out.display());
     let content = std::fs::read_to_string(&out).unwrap();
     assert!(content.contains("sandboxed"), "{content}");
+    let appdata_out = profile.join("AppData").join("Roaming").join("out2.txt");
+    if !appdata_out.is_file() {
+        let log = std::fs::read_to_string(profile.join("cmdlog.txt")).unwrap_or_default();
+        let roaming_exists = profile.join("AppData").join("Roaming").is_dir();
+        panic!(
+            "sandbox must be able to write inside its own profile subdirectories; \
+             roaming_exists={roaming_exists}; cmdlog={log}"
+        );
+    }
+    // The OS profile (hive etc.) must live inside the box, not C:\Users\<id>.
+    assert!(
+        api.store()
+            .layout()
+            .profile_dir(&rec.id)
+            .join("NTUSER.DAT")
+            .is_file(),
+        "profile must be created inside the box directory"
+    );
+    // The profile must be registered inside the box; nothing may remain at the
+    // default location and no temporary profile may be created.
+    let default_location = PathBuf::from(r"C:\Users").join(rec.id.as_str());
+    assert!(
+        !default_location.exists(),
+        "default profile location must not exist after provisioning"
+    );
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    if !computer.is_empty() {
+        let temp_profile = PathBuf::from(r"C:\Users").join(format!("{}.{}", rec.id, computer));
+        assert!(
+            !temp_profile.exists(),
+            "profile service must not fall back to a temporary profile"
+        );
+    }
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    let key = format!(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
+    let reg_out = std::process::Command::new("reg.exe")
+        .args(["query", &key, "/v", "ProfileImagePath"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&reg_out.stdout).to_lowercase();
+    let expected = profile.to_string_lossy().to_lowercase();
+    assert!(
+        text.contains(&expected),
+        "ProfileImagePath must point into the box; reg output: {text}"
+    );
 
     // Writing to a protected system location must fail for the standard user.
     let system_file = Path::new(r"C:\Windows\isobox-os-test-escape.txt");
@@ -101,12 +194,19 @@ fn provision_run_snapshot_and_delete_end_to_end() {
     api.delete_box(&rec.id).unwrap();
     assert!(!api.store().layout().box_dir(&rec.id).exists());
     assert!(api.store().get(&rec.id).is_err());
+    assert!(
+        lookup_account_sid(rec.id.as_str()).is_err(),
+        "box account must be removed on delete"
+    );
+    guard.disarm();
 }
 
 #[test]
 fn file_mapping_is_enforced() {
     require_admin();
-    let tmp = TempRoot::new();
+    // Shared dir must be reachable by the sandbox account: host user's temp
+    // profile directory is not traversable by other accounts.
+    let tmp = TempRoot::in_dir(PathBuf::from(r"C:\ProgramData"));
     let api = Isobox::with_helper(&tmp.0, helper());
     let shared = tmp.0.join("shared-ro");
     std::fs::create_dir_all(&shared).unwrap();
@@ -120,6 +220,7 @@ fn file_mapping_is_enforced() {
         ..Policy::default()
     };
     let rec = api.create_box("os-test-map", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
 
     let read_spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(format!(
         r#"/C type "{}\in.txt" > "%USERPROFILE%\copied.txt""#,
@@ -141,4 +242,9 @@ fn file_mapping_is_enforced() {
     );
 
     api.delete_box(&rec.id).unwrap();
+    assert!(
+        lookup_account_sid(rec.id.as_str()).is_err(),
+        "box account must be removed on delete"
+    );
+    guard.disarm();
 }

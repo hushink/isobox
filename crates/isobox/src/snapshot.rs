@@ -19,7 +19,12 @@ pub fn create(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotErr
     if dest.exists() {
         return Err(SnapshotError::AlreadyExists(dest));
     }
-    let result = copy_dir_all(&layout.profile_dir(id), &dest);
+    let source = layout.profile_dir(id);
+    if !source.exists() {
+        // Box has never run: its profile directory is created on first logon.
+        return Ok(fs::create_dir_all(&dest)?);
+    }
+    let result = copy_dir_all(&source, &dest);
     if result.is_err() {
         let _ = fs::remove_dir_all(&dest);
     }

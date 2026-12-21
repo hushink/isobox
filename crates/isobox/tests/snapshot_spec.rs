@@ -237,6 +237,23 @@ fn export_rejects_unsafe_paths_and_missing_source() {
 }
 
 #[test]
+fn snapshot_before_first_run_handles_missing_profile_dir() {
+    let tmp = TempRoot::new();
+    let store = tmp.store();
+    let rec = store.create("A", &Policy::default()).unwrap();
+    let layout = store.layout();
+    let profile = layout.profile_dir(&rec.id);
+    // A box that has never run has no profile directory yet.
+    fs::remove_dir(&profile).unwrap();
+
+    snapshot::create(layout, &rec.id, "empty").unwrap();
+    assert!(layout.snapshot_dir(&rec.id, "empty").unwrap().is_dir());
+    write(&profile.join("x.txt"), "x");
+    snapshot::reset(layout, &rec.id).unwrap();
+    assert_eq!(fs::read_dir(&profile).unwrap().count(), 0);
+}
+
+#[test]
 fn export_and_snapshot_refuse_reparse_points() {
     let tmp = TempRoot::new();
     let store = tmp.store();
