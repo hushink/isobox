@@ -1315,3 +1315,45 @@ fn export_works_while_session_is_active() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn switching_from_system_exe_to_private_exe_auto_mapping() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api
+        .create_box("os-test-exe-switch", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let sys_spec = StartSpec::new(r"C:\Windows\System32\cmd.exe")
+        .args(r#"/C echo one> "%USERPROFILE%\one.txt""#);
+    api.start_session(&rec.id, &sys_spec).unwrap().wait();
+    assert!(profile.join("one.txt").is_file());
+
+    let app_dir = tmp.0.join("app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let app_exe = app_dir.join("mycmd.exe");
+    std::fs::copy(r"C:\Windows\System32\cmd.exe", &app_exe).unwrap();
+    let app_spec = StartSpec::new(&app_exe).args(r#"/C echo two> "%USERPROFILE%\two.txt""#);
+    api.start_session(&rec.id, &app_spec).unwrap().wait();
+    assert!(profile.join("two.txt").is_file());
+
+    let grants = api.store().mapping_grants(&rec.id).unwrap();
+    assert!(
+        grants
+            .iter()
+            .any(|g| g.host_path.as_path() == app_dir.as_path()),
+        "private exe dir must be granted: {grants:?}"
+    );
+    assert!(
+        !grants
+            .iter()
+            .any(|g| g.host_path.as_path() == Path::new(r"C:\Windows\System32")),
+        "stale System32 auto mapping must be dropped: {grants:?}"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

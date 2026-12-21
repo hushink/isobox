@@ -62,6 +62,22 @@ fn grant_succeeds_when_users_already_have_read_access() {
 }
 
 #[test]
+fn revoke_without_explicit_ace_is_noop_on_protected_path() {
+    let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+    if cmd.is_file() {
+        // No explicit ACE for the fake SID; revocation must not attempt to
+        // rewrite a protected DACL and must succeed as a no-op.
+        acl_revoke_sid(cmd, FAKE_SID).unwrap();
+    }
+}
+
+#[test]
+fn revoke_missing_path_is_noop() {
+    let missing = Path::new(r"C:\definitely-missing-isobox-test\file.txt");
+    acl_revoke_sid(missing, FAKE_SID).unwrap();
+}
+
+#[test]
 fn network_policy_allow_all_is_noop_and_others_report_unimplemented() {
     let id = BoxId::parse("ibx_0123456789ab").unwrap();
     let ok = HelperCommand::ApplyNetworkPolicy {

@@ -34,6 +34,7 @@ struct FakeState {
     commands: Vec<HelperCommand>,
     fail_provision: bool,
     fail_network: bool,
+    fail_revoke: bool,
 }
 
 impl FakeHelper {
@@ -56,6 +57,10 @@ impl FakeHelper {
     fn set_fail_network(&self, v: bool) {
         self.state.lock().unwrap().fail_network = v;
     }
+
+    fn set_fail_revoke(&self, v: bool) {
+        self.state.lock().unwrap().fail_revoke = v;
+    }
 }
 
 impl HelperClient for FakeHelper {
@@ -64,6 +69,7 @@ impl HelperClient for FakeHelper {
         let fail = match &command {
             HelperCommand::ProvisionBox { .. } => state.fail_provision,
             HelperCommand::ApplyNetworkPolicy { .. } => state.fail_network,
+            HelperCommand::RevokeMapping { .. } => state.fail_revoke,
             _ => false,
         };
         state.commands.push(command);
@@ -604,6 +610,55 @@ fn start_session_records_grants_and_revokes_stale_ones() {
             .iter()
             .any(|m| m.host_path.as_path() == Path::new(r"D:\Other"))
     );
+}
+
+#[test]
+fn start_session_fails_when_stale_mapping_revocation_fails() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let old_path = PathBuf::from(r"C:\Data\Input");
+    let new_path = PathBuf::from(r"D:\Other");
+    let policy = Policy {
+        mappings: vec![Mapping {
+            host_path: old_path.clone(),
+            access: MappingAccess::ReadOnly,
+        }],
+        ..Policy::default()
+    };
+    let rec = api.create_box("A", &policy).unwrap();
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+    assert!(api.start_session(&rec.id, &spec).is_err());
+
+    let new_policy = Policy {
+        mappings: vec![Mapping {
+            host_path: new_path.clone(),
+            access: MappingAccess::ReadWrite,
+        }],
+        ..Policy::default()
+    };
+    api.save_policy(&rec.id, &new_policy).unwrap();
+    fake.clear();
+    fake.set_fail_revoke(true);
+
+    let err = api.start_session(&rec.id, &spec).unwrap_err();
+    assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
+    let grants = api.store().mapping_grants(&rec.id).unwrap();
+    assert!(
+        grants.iter().any(|g| g.host_path == old_path),
+        "failed revocation must keep the stale grant recorded for retry: {grants:?}"
+    );
+    assert!(
+        !grants.iter().any(|g| g.host_path == new_path),
+        "must not grant new mappings after a stale revocation failure: {grants:?}"
+    );
+
+    fake.set_fail_revoke(false);
+    fake.clear();
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    let grants = api.store().mapping_grants(&rec.id).unwrap();
+    assert!(!grants.iter().any(|g| g.host_path == old_path));
+    assert!(grants.iter().any(|g| g.host_path == new_path));
 }
 
 #[test]

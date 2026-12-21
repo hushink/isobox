@@ -8,7 +8,9 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, HLOCAL, LocalFree,
+};
 use windows::Win32::NetworkManagement::NetManagement::{
     LOCALGROUP_MEMBERS_INFO_3, NERR_Success, NERR_UserExists, NERR_UserNotFound,
     NetLocalGroupAddMembers, NetUserAdd, NetUserDel, NetUserSetInfo, UF_DONT_EXPIRE_PASSWD,
@@ -747,7 +749,68 @@ fn sid_allow_masks(path: &Path, sid: &str) -> Result<Vec<u32>, String> {
 }
 
 pub fn acl_revoke_sid(path: &Path, sid: &str) -> Result<(), String> {
-    apply_explicit_access(path, sid, REVOKE_ACCESS, 0, NO_INHERITANCE)
+    let target = OwnedSid::parse(sid)?;
+    match explicit_ace_present(path, &target)? {
+        Some(true) => apply_explicit_access(path, sid, REVOKE_ACCESS, 0, NO_INHERITANCE),
+        // Missing path or no explicit ACE means there is nothing to revoke;
+        // avoid rewriting protected DACLs for inherited-only access.
+        _ => Ok(()),
+    }
+}
+
+/// Whether the DACL has an explicit (non-inherited) allow/deny ACE for
+/// `target`; `None` when the path does not exist.
+fn explicit_ace_present(path: &Path, target: &OwnedSid) -> Result<Option<bool>, String> {
+    let path_w = to_wide(&path.to_string_lossy());
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        let err = GetNamedSecurityInfoW(
+            PCWSTR(path_w.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if err.is_err() {
+            return Err(format!(
+                "GetNamedSecurityInfoW({}): {}",
+                path.display(),
+                err.0
+            ));
+        }
+    }
+    let found = (|| -> Result<bool, String> {
+        if dacl.is_null() {
+            return Ok(false);
+        }
+        let ace_count = unsafe { (*dacl).AceCount } as u32;
+        for index in 0..ace_count {
+            let mut ace: *mut c_void = ptr::null_mut();
+            unsafe { GetAce(dacl, index, &mut ace) }.map_err(|e| format!("GetAce: {e}"))?;
+            let bytes = ace as *const u8;
+            let ace_type = unsafe { *bytes };
+            let ace_flags = unsafe { *bytes.add(1) };
+            // ACCESS_ALLOWED_ACE (0) / ACCESS_DENIED_ACE (1), explicit only.
+            if matches!(ace_type, 0 | 1) && ace_flags & 0x10 == 0 {
+                let ace_sid = unsafe { PSID(bytes.add(8) as *mut c_void) };
+                if unsafe { EqualSid(ace_sid, target.0) }.is_ok() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })();
+    unsafe {
+        LocalFree(Some(HLOCAL(sd.0)));
+    }
+    found.map(Some)
 }
 
 fn apply_explicit_access(

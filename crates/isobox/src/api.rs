@@ -327,10 +327,10 @@ impl Isobox {
                 .iter()
                 .any(|m| same_host_path(&m.host_path, &stale.host_path))
             {
-                let _ = self.helper.execute(HelperCommand::RevokeMapping {
+                self.helper.execute(HelperCommand::RevokeMapping {
                     box_id: id.clone(),
                     host_path: stale.host_path.clone(),
-                });
+                })?;
             }
         }
         let mut active: Vec<Mapping> = previous
