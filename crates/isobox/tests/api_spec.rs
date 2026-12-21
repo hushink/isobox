@@ -407,7 +407,7 @@ fn export_through_api() {
 }
 
 #[test]
-fn export_requires_no_active_session() {
+fn export_is_allowed_while_box_is_locked() {
     let tmp = TempRoot::new();
     let fake = FakeHelper::new();
     let api = Isobox::with_helper(&tmp.0, Arc::new(fake));
@@ -420,15 +420,9 @@ fn export_requires_no_active_session() {
     let dest = tmp.0.join("out.txt");
 
     let lock = BoxLock::acquire(api.store().layout(), &rec.id).unwrap();
-    assert!(matches!(
-        api.export(&rec.id, Path::new("a.txt"), &dest),
-        Err(IsoboxError::SessionActive(_))
-    ));
-    assert!(!dest.exists());
-    drop(lock);
-
     api.export(&rec.id, Path::new("a.txt"), &dest).unwrap();
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hello");
+    drop(lock);
 }
 
 #[test]

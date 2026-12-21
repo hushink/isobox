@@ -3,14 +3,21 @@
 
 use std::fmt;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
+use std::io;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
 
 use crate::id::BoxId;
 use crate::layout::{Layout, SnapshotNameError};
 use crate::mapping::validate_host_path;
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Copy the box data directory into a new named snapshot.
 pub fn create(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotError> {
@@ -105,7 +112,11 @@ pub(crate) fn ensure_profile_seeded(profile_dir: &Path) -> Result<bool, Snapshot
 }
 
 /// Copy a file or directory (relative to the box data directory) to an
-/// explicit host path. Read-write mappings are not involved.
+/// explicit host path. Read-write mappings are not involved. Export is
+/// allowed during an active session: every component is opened without
+/// following reparse points and the opened handle's final path is verified to
+/// stay inside the box profile, so a concurrent junction swap by the sandbox
+/// cannot read files outside the box.
 pub fn export(
     layout: &Layout,
     id: &BoxId,
@@ -119,34 +130,136 @@ pub fn export(
     let profile = layout.profile_dir(id);
     ensure_no_reparse_components(&profile, rel_path)?;
     let source = profile.join(rel_path);
-    let meta = match fs::symlink_metadata(&source) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SnapshotError::NotFound(source));
-        }
-        Err(e) => return Err(e.into()),
-    };
     if host_dest.exists() {
         return Err(SnapshotError::AlreadyExists(host_dest.to_path_buf()));
     }
+    let root = match open_no_follow(&profile) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(SnapshotError::NotFound(profile));
+        }
+        Err(e) => return Err(io_at(&profile, e)),
+    };
+    let root_meta = root.metadata().map_err(|e| io_at(&profile, e))?;
+    if is_reparse(&root_meta) || !root_meta.is_dir() {
+        return Err(SnapshotError::ReparsePointNotAllowed(profile));
+    }
+    let root_final = final_path(&root).map_err(|e| io_at(&profile, e))?;
+    let opened = open_verified(&root_final, &source)?;
     if let Some(parent) = host_dest.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let is_dir = meta.is_dir();
-    let result = if is_dir {
-        let root = canonical_or_self(&source);
-        copy_dir_all(&source, host_dest, &root)
+    let meta = opened.metadata().map_err(|e| io_at(&source, e))?;
+    let result = if meta.is_dir() {
+        copy_dir_verified(&root_final, &source, host_dest)
     } else {
-        fs::copy(&source, host_dest)
-            .map(|_| ())
-            .map_err(SnapshotError::from)
+        copy_opened_file(opened, host_dest)
     };
     if result.is_err() {
         let _ = remove_entry(host_dest);
     }
     result
+}
+
+fn open_no_follow(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+fn final_path(file: &fs::File) -> io::Result<PathBuf> {
+    let mut buf = vec![0u16; 512];
+    loop {
+        let len = unsafe {
+            GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, FILE_NAME_NORMALIZED)
+        };
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = len as usize;
+        if len >= buf.len() {
+            buf.resize(len + 1, 0);
+            continue;
+        }
+        return Ok(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+    }
+}
+
+fn path_within(path: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_lowercase()
+    };
+    let p = norm(path);
+    let r = norm(root);
+    let r = r.trim_end_matches('\\');
+    p == r || p.strip_prefix(r).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+fn open_verified(root_final: &Path, path: &Path) -> Result<fs::File, SnapshotError> {
+    let file = match open_no_follow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(SnapshotError::NotFound(path.to_path_buf()));
+        }
+        Err(e) => return Err(io_at(path, e)),
+    };
+    let meta = file.metadata().map_err(|e| io_at(path, e))?;
+    if is_reparse(&meta) {
+        return Err(SnapshotError::ReparsePointNotAllowed(path.to_path_buf()));
+    }
+    let real = final_path(&file).map_err(|e| io_at(path, e))?;
+    if !path_within(&real, root_final) {
+        return Err(SnapshotError::ReparsePointNotAllowed(path.to_path_buf()));
+    }
+    Ok(file)
+}
+
+fn copy_opened_file(mut src: fs::File, host_dest: &Path) -> Result<(), SnapshotError> {
+    let mut dst = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(host_dest)
+    {
+        Ok(dst) => dst,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(SnapshotError::AlreadyExists(host_dest.to_path_buf()));
+        }
+        Err(e) => return Err(io_at(host_dest, e)),
+    };
+    io::copy(&mut src, &mut dst).map_err(|e| io_at(host_dest, e))?;
+    Ok(())
+}
+
+fn copy_dir_verified(
+    root_final: &Path,
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> Result<(), SnapshotError> {
+    fs::create_dir_all(dst_dir).map_err(|e| io_at(dst_dir, e))?;
+    let entries = fs::read_dir(src_dir).map_err(|e| io_at(src_dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io_at(src_dir, e))?;
+        let src = src_dir.join(entry.file_name());
+        let dst = dst_dir.join(entry.file_name());
+        let opened = match open_verified(root_final, &src) {
+            Ok(opened) => opened,
+            // The sandbox may remove temporary files while we walk a live box.
+            Err(SnapshotError::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        let meta = opened.metadata().map_err(|e| io_at(&src, e))?;
+        if meta.is_dir() {
+            copy_dir_verified(root_final, &src, &dst)?;
+        } else {
+            copy_opened_file(opened, &dst)?;
+        }
+    }
+    Ok(())
 }
 
 fn ensure_box(layout: &Layout, id: &BoxId) -> Result<(), SnapshotError> {

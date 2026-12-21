@@ -1267,3 +1267,51 @@ fn sandbox_junction_in_profile_is_rejected_by_snapshot_and_safe_on_reset() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn export_works_while_session_is_active() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api
+        .create_box("os-test-live-export", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let data = profile.join("live.txt");
+    let ready = profile.join("ready.txt");
+    let trigger = profile.join("trigger.txt");
+    let script = format!(
+        "Set-Content -Path '{}' -Value 'live-content'; \
+         Set-Content -Path '{}' -Value 'ready'; \
+         $deadline=(Get-Date).AddSeconds(30); \
+         while((-not (Test-Path '{}')) -and ((Get-Date) -lt $deadline)){{Start-Sleep -Milliseconds 50}}",
+        data.display(),
+        ready.display(),
+        trigger.display()
+    );
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let spec = StartSpec::new(ps).args(format!("-NoProfile -NonInteractive -Command \"{script}\""));
+    let session = api.start_session(&rec.id, &spec).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready.is_file(), "session did not become ready");
+
+    let out = tmp.0.join("live-out.txt");
+    api.export(&rec.id, Path::new("live.txt"), &out).unwrap();
+    assert!(
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .contains("live-content"),
+        "export during an active session must read current profile data"
+    );
+
+    std::fs::write(&trigger, "go").unwrap();
+    session.wait();
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
