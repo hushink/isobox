@@ -202,7 +202,6 @@ impl Isobox {
                 }
             }
         }
-        let revoke_paths = revoke_paths;
         self.helper.execute(HelperCommand::DeleteBox {
             box_id: id.clone(),
             box_dir: layout.box_dir(id),

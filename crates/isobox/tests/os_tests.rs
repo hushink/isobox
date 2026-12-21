@@ -1357,3 +1357,64 @@ fn switching_from_system_exe_to_private_exe_auto_mapping() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn network_policy_blocks_and_allows_udp_loopback() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api.create_box("os-test-udp", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+
+    let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    socket.set_nonblocking(true).unwrap();
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let script = format!(
+        "try{{$b=[Text.Encoding]::ASCII.GetBytes('udp-probe'); \
+         $ep=New-Object Net.IPEndPoint -ArgumentList ([Net.IPAddress]::Parse('127.0.0.1')),{port}; \
+         $u=New-Object Net.Sockets.UdpClient; \
+         $u.Send($b,$b.Length,$ep)|Out-Null; $u.Close()}}catch{{}}"
+    );
+    let spec = StartSpec::new(ps).args(format!("-NoProfile -NonInteractive -Command \"{script}\""));
+    let probe = |api: &Isobox, id: &BoxId| -> bool {
+        api.start_session(id, &spec).unwrap().wait();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut buf = [0u8; 64];
+        loop {
+            match socket.recv_from(&mut buf) {
+                Ok(_) => return true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return false,
+            }
+        }
+    };
+
+    assert!(
+        probe(&api, &rec.id),
+        "allow-all should permit a loopback UDP datagram"
+    );
+    api.save_policy(
+        &rec.id,
+        &Policy {
+            network: NetworkPolicy {
+                mode: NetworkMode::DenyAll,
+                cidrs: Vec::new(),
+            },
+            ..Policy::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !probe(&api, &rec.id),
+        "deny-all must block loopback UDP datagrams"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
