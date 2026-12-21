@@ -2,16 +2,17 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::io::RawHandle;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE, WIN32_ERROR};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL,
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT,
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT, JOB_OBJECT_UILIMIT_HANDLES,
     JOB_OBJECT_UILIMIT_NONE, JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_UI_RESTRICTIONS,
-    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOBOBJECTINFOCLASS, JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectBasicUIRestrictions, JobObjectCpuRateControlInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject,
@@ -158,6 +159,45 @@ impl Job {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         self.query_info(JobObjectBasicAccountingInformation, &mut info)?;
         Ok(info.ActiveProcesses)
+    }
+
+    /// Current process IDs assigned to this job.
+    pub fn process_ids(&self) -> Result<Vec<u32>, PlatformError> {
+        let mut capacity = 64usize;
+        loop {
+            // Header is two u32 (8 bytes = one usize on x64) followed by IDs.
+            let mut words = vec![0usize; capacity + 1];
+            let byte_len = (words.len() * size_of::<usize>()) as u32;
+            let result = unsafe {
+                QueryInformationJobObject(
+                    Some(self.handle),
+                    JobObjectBasicProcessIdList,
+                    words.as_mut_ptr() as *mut c_void,
+                    byte_len,
+                    None,
+                )
+            };
+            match result {
+                Ok(()) => {
+                    let header = words.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
+                    let count = unsafe { (*header).NumberOfProcessIdsInList as usize };
+                    let list_ptr =
+                        unsafe { std::ptr::addr_of!((*header).ProcessIdList) as *const usize };
+                    let count = count.min(capacity);
+                    let ids = unsafe { std::slice::from_raw_parts(list_ptr, count) }
+                        .iter()
+                        .map(|&v| v as u32)
+                        .collect();
+                    return Ok(ids);
+                }
+                Err(e)
+                    if WIN32_ERROR::from_error(&e) == Some(ERROR_MORE_DATA) && capacity < 4096 =>
+                {
+                    capacity *= 2;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     pub fn terminate(&self) -> Result<(), PlatformError> {

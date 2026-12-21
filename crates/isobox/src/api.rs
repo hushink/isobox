@@ -1,33 +1,105 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::box_lock::{BoxLock, BoxLockError};
 use crate::event::{Event, EventHub, EventKind};
 use crate::helper::{HelperClient, HelperCommand, HelperError};
 use crate::id::BoxId;
 use crate::layout::Layout;
-use crate::platform::PlatformError;
-use crate::platform::crypto;
+use crate::mapping::effective_mappings;
+use crate::platform::env::{encode_env_block, host_env, merge_env, sandbox_profile_env};
+use crate::platform::job::{Job, JobLimits};
+use crate::platform::session::{SpawnSpec, spawn_with_logon};
+use crate::platform::{PlatformError, crypto, process};
 use crate::policy::Policy;
 use crate::snapshot::{self, SnapshotError};
 use crate::store::{BoxRecord, Store, StoreError};
+
+/// What to launch inside a box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartSpec {
+    pub exe_path: PathBuf,
+    pub args: String,
+    pub cwd: Option<PathBuf>,
+}
+
+impl StartSpec {
+    pub fn new(exe_path: impl Into<PathBuf>) -> Self {
+        StartSpec {
+            exe_path: exe_path.into(),
+            args: String::new(),
+            cwd: None,
+        }
+    }
+
+    pub fn args(mut self, args: impl Into<String>) -> Self {
+        self.args = args.into();
+        self
+    }
+
+    pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+}
+
+/// Handle of a running session. Dropping the handle keeps the session (and
+/// its box lock) alive in the monitor thread until the process tree exits;
+/// call `stop` to terminate the tree or `wait` to block until it ends.
+pub struct SessionHandle {
+    job: Arc<Job>,
+    pid: u32,
+    monitor: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionHandle")
+            .field("pid", &self.pid)
+            .finish()
+    }
+}
+
+impl SessionHandle {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Terminate every process in the session's job.
+    pub fn stop(&self) -> Result<(), IsoboxError> {
+        Ok(self.job.terminate()?)
+    }
+
+    /// Block until the whole process tree has exited.
+    pub fn wait(mut self) {
+        if let Some(handle) = self.monitor.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// UI-agnostic facade wiring the store, event hub, snapshots and the
 /// privileged helper together.
 pub struct Isobox {
     store: Store,
-    hub: EventHub,
+    hub: Arc<EventHub>,
     helper: Arc<dyn HelperClient>,
+    next_session_id: AtomicU64,
 }
 
 impl Isobox {
     pub fn with_helper(root: impl Into<PathBuf>, helper: Arc<dyn HelperClient>) -> Self {
         Isobox {
             store: Store::new(root),
-            hub: EventHub::new(),
+            hub: Arc::new(EventHub::new()),
             helper,
+            next_session_id: AtomicU64::new(0),
         }
     }
 
@@ -175,6 +247,145 @@ impl Isobox {
             host_dest,
         )?)
     }
+
+    /// Start a session: freeze the box policy, grant its mappings, apply its
+    /// network policy, then launch `spec` as the sandbox account inside a Job.
+    pub fn start_session(
+        &self,
+        id: &BoxId,
+        spec: &StartSpec,
+    ) -> Result<SessionHandle, IsoboxError> {
+        if !spec.exe_path.is_absolute() {
+            return Err(IsoboxError::InvalidStart(
+                "executable path must be absolute".to_string(),
+            ));
+        }
+        let rec = self.store.get(id)?;
+        let layout = self.store.layout();
+        let lock = acquire_exclusive(layout, id)?;
+
+        let blob = self
+            .store
+            .credential(id)?
+            .ok_or_else(|| IsoboxError::MissingCredential(id.clone()))?;
+        let password = String::from_utf8(crypto::unprotect_secret(&blob)?)
+            .map_err(|_| IsoboxError::MissingCredential(id.clone()))?;
+
+        // Policy is frozen for the lifetime of this session.
+        let policy = rec.policy.clone();
+        let mappings = effective_mappings(&policy, &spec.exe_path)?;
+        for mapping in &mappings {
+            self.helper.execute(HelperCommand::GrantMapping {
+                box_id: id.clone(),
+                host_path: mapping.host_path.clone(),
+                access: mapping.access,
+            })?;
+        }
+        // Re-applies the network policy in case it changed while a previous
+        // session held the box lock.
+        self.helper.execute(HelperCommand::ApplyNetworkPolicy {
+            box_id: id.clone(),
+            policy: policy.network.clone(),
+        })?;
+
+        let env = merge_env(&[
+            host_env(),
+            sandbox_profile_env(&layout.profile_dir(id)),
+            policy.env.clone(),
+        ]);
+        let env_block = encode_env_block(&env);
+
+        let job = Arc::new(Job::new()?);
+        job.apply_limits(&JobLimits::from_policy(&policy))?;
+
+        let process = spawn_with_logon(&SpawnSpec {
+            username: id.as_str().to_owned(),
+            password,
+            exe_path: spec.exe_path.clone(),
+            args: spec.args.clone(),
+            cwd: spec.cwd.clone(),
+            env_block: Some(env_block),
+        })?;
+        // shortcut: the process runs briefly before joining the job; children
+        // spawned inside that window are not tracked by the job.
+        job.assign_process(process.raw_handle())?;
+
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let pid = process.pid();
+        self.hub.publish(EventKind::SessionStarted {
+            box_id: id.clone(),
+            session_id,
+        });
+        self.hub.publish(EventKind::ProcessSpawned {
+            box_id: id.clone(),
+            pid,
+            ppid: std::process::id(),
+            exe_path: spec.exe_path.clone(),
+        });
+
+        let hub = Arc::clone(&self.hub);
+        let job_thread = Arc::clone(&job);
+        let box_id = id.clone();
+        let monitor = std::thread::spawn(move || {
+            // The box lock stays held until the whole process tree is gone.
+            let _lock = lock;
+            let mut children: HashMap<u32, Option<windows::Win32::Foundation::HANDLE>> =
+                HashMap::new();
+            loop {
+                let active = job_thread.active_processes().unwrap_or(0);
+                if let Ok(ids) = job_thread.process_ids() {
+                    for p in &ids {
+                        if *p != pid && !children.contains_key(p) {
+                            children.insert(*p, process::open(*p).ok());
+                            hub.publish(EventKind::ProcessSpawned {
+                                box_id: box_id.clone(),
+                                pid: *p,
+                                ppid: 0,
+                                exe_path: process::exe_path(*p).unwrap_or_default(),
+                            });
+                        }
+                    }
+                    let gone: Vec<u32> = children
+                        .keys()
+                        .filter(|p| !ids.contains(p))
+                        .copied()
+                        .collect();
+                    for p in gone {
+                        let exit_code = match children.remove(&p).flatten() {
+                            Some(handle) => {
+                                let code = process::exit_code(handle).unwrap_or(0);
+                                process::close(handle);
+                                code
+                            }
+                            None => 0,
+                        };
+                        hub.publish(EventKind::ProcessExited {
+                            box_id: box_id.clone(),
+                            pid: p,
+                            exit_code,
+                        });
+                    }
+                }
+                if active == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let exit_code = process.exit_code().unwrap_or(0);
+            hub.publish(EventKind::ProcessExited {
+                box_id: box_id.clone(),
+                pid,
+                exit_code,
+            });
+            hub.publish(EventKind::SessionEnded { box_id, session_id });
+        });
+
+        Ok(SessionHandle {
+            job,
+            pid,
+            monitor: Some(monitor),
+        })
+    }
 }
 
 fn acquire_exclusive(layout: &Layout, id: &BoxId) -> Result<BoxLock, IsoboxError> {
@@ -192,7 +403,10 @@ pub enum IsoboxError {
     Lock(BoxLockError),
     Helper(HelperError),
     Platform(PlatformError),
+    Mapping(crate::mapping::MappingError),
     SessionActive(BoxId),
+    MissingCredential(BoxId),
+    InvalidStart(String),
 }
 
 impl fmt::Display for IsoboxError {
@@ -203,9 +417,14 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Lock(e) => write!(f, "{e}"),
             IsoboxError::Helper(e) => write!(f, "{e}"),
             IsoboxError::Platform(e) => write!(f, "{e}"),
+            IsoboxError::Mapping(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
                 write!(f, "box has an active session: {id}")
             }
+            IsoboxError::MissingCredential(id) => {
+                write!(f, "box has no stored credential: {id}")
+            }
+            IsoboxError::InvalidStart(msg) => write!(f, "invalid start request: {msg}"),
         }
     }
 }
@@ -239,5 +458,11 @@ impl From<HelperError> for IsoboxError {
 impl From<PlatformError> for IsoboxError {
     fn from(e: PlatformError) -> Self {
         IsoboxError::Platform(e)
+    }
+}
+
+impl From<crate::mapping::MappingError> for IsoboxError {
+    fn from(e: crate::mapping::MappingError) -> Self {
+        IsoboxError::Mapping(e)
     }
 }

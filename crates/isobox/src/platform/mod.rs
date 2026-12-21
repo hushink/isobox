@@ -1,8 +1,11 @@
 //! Windows platform primitives (v1 is Windows-only).
 
 pub mod crypto;
+pub mod env;
 pub mod job;
 pub mod pipe;
+pub mod process;
+pub mod session;
 
 use std::fmt;
 

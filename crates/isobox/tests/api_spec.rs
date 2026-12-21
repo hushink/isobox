@@ -1,4 +1,4 @@
-use isobox::api::{Isobox, IsoboxError};
+use isobox::api::{Isobox, IsoboxError, StartSpec};
 use isobox::box_lock::BoxLock;
 use isobox::helper::{HelperClient, HelperCommand, HelperError};
 use isobox::platform::crypto::unprotect_secret;
@@ -385,4 +385,84 @@ fn export_through_api() {
         .export(&rec.id, Path::new("missing.txt"), &tmp.0.join("x.txt"))
         .unwrap_err();
     assert!(matches!(err, IsoboxError::Snapshot(_)), "{err:?}");
+}
+
+#[test]
+fn start_session_rejects_relative_exe_and_missing_box() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+
+    let missing = BoxId::parse("ibx_0123456789ab").unwrap();
+    let abs = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+    assert!(matches!(
+        api.start_session(&missing, &abs),
+        Err(IsoboxError::Store(_))
+    ));
+
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    fake.clear();
+    let events = api.subscribe();
+    let rel = StartSpec::new(r"cmd.exe");
+    assert!(matches!(
+        api.start_session(&rec.id, &rel),
+        Err(IsoboxError::InvalidStart(_))
+    ));
+    assert!(fake.commands().is_empty());
+    assert!(BoxLock::acquire(api.store().layout(), &rec.id).is_ok());
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn start_session_grants_mappings_then_fails_cleanly_on_logon() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let policy = Policy {
+        mappings: vec![Mapping {
+            host_path: PathBuf::from(r"C:\Data\Input"),
+            access: MappingAccess::ReadOnly,
+        }],
+        ..Policy::default()
+    };
+    let rec = api.create_box("A", &policy).unwrap();
+    fake.clear();
+
+    // The fake box has no real Windows account, so the logon must fail and
+    // release the box lock.
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+    let err = api.start_session(&rec.id, &spec).unwrap_err();
+    assert!(matches!(err, IsoboxError::Platform(_)), "{err:?}");
+
+    let cmds = fake.commands();
+    assert_eq!(cmds.len(), 3, "{cmds:?}");
+    assert!(matches!(
+        &cmds[0],
+        HelperCommand::GrantMapping { host_path, .. }
+            if host_path == &PathBuf::from(r"C:\Data\Input")
+    ));
+    assert!(matches!(
+        &cmds[1],
+        HelperCommand::GrantMapping { host_path, .. }
+            if host_path == &PathBuf::from(r"C:\Windows\System32")
+    ));
+    assert!(matches!(&cmds[2], HelperCommand::ApplyNetworkPolicy { .. }));
+    let lock = BoxLock::acquire(api.store().layout(), &rec.id).unwrap();
+    drop(lock);
+}
+
+#[test]
+fn start_session_blocked_when_locked() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+
+    let lock = BoxLock::acquire(api.store().layout(), &rec.id).unwrap();
+    assert!(matches!(
+        api.start_session(&rec.id, &spec),
+        Err(IsoboxError::SessionActive(_))
+    ));
+    drop(lock);
 }

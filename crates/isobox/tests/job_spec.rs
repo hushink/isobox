@@ -136,3 +136,22 @@ fn max_processes_is_enforced() {
     job.terminate().unwrap();
     wait_exit(&mut child1, Duration::from_secs(5));
 }
+
+#[test]
+fn process_ids_lists_assigned_processes() {
+    let job = Job::new().unwrap();
+    job.apply_limits(&kill_on_close()).unwrap();
+    let mut child = spawn_sleeper();
+    job.assign_process(child.as_raw_handle()).unwrap();
+    let ids = job.process_ids().unwrap();
+    assert!(ids.contains(&child.id()), "{ids:?}");
+    assert_eq!(ids.len(), 1);
+
+    job.terminate().unwrap();
+    wait_exit(&mut child, Duration::from_secs(5));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while job.active_processes().unwrap() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(job.process_ids().unwrap().is_empty());
+}
