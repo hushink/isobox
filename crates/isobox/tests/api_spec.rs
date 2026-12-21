@@ -473,3 +473,109 @@ fn new_constructor_uses_host_exe_directory() {
     let api = Isobox::new(&tmp.0).unwrap();
     assert!(api.store().list().unwrap().is_empty());
 }
+
+#[test]
+fn open_default_uses_local_appdata_root() {
+    let api = Isobox::open_default().unwrap();
+    assert_eq!(
+        api.store().layout().root(),
+        isobox::Layout::default_root().unwrap()
+    );
+}
+
+#[test]
+fn start_session_records_grants_and_revokes_stale_ones() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let policy = Policy {
+        mappings: vec![Mapping {
+            host_path: PathBuf::from(r"C:\Data\Input"),
+            access: MappingAccess::ReadOnly,
+        }],
+        ..Policy::default()
+    };
+    let rec = api.create_box("A", &policy).unwrap();
+    fake.clear();
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    let grants = api.store().mapping_grants(&rec.id).unwrap();
+    assert_eq!(grants.len(), 2, "{grants:?}");
+
+    let new_policy = Policy {
+        mappings: vec![Mapping {
+            host_path: PathBuf::from(r"D:\Other"),
+            access: MappingAccess::ReadWrite,
+        }],
+        ..Policy::default()
+    };
+    api.save_policy(&rec.id, &new_policy).unwrap();
+    fake.clear();
+
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    let cmds = fake.commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            HelperCommand::RevokeMapping { host_path, .. }
+                if host_path == &PathBuf::from(r"C:\Data\Input")
+        )),
+        "{cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            HelperCommand::GrantMapping { host_path, .. }
+                if host_path == &PathBuf::from(r"D:\Other")
+        )),
+        "{cmds:?}"
+    );
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            HelperCommand::RevokeMapping { host_path, .. }
+                if host_path == &PathBuf::from(r"C:\Windows\System32")
+        )),
+        "{cmds:?}"
+    );
+    let grants = api.store().mapping_grants(&rec.id).unwrap();
+    assert_eq!(grants.len(), 2, "{grants:?}");
+    assert!(
+        grants
+            .iter()
+            .any(|m| m.host_path == PathBuf::from(r"C:\Windows\System32"))
+    );
+    assert!(
+        grants
+            .iter()
+            .any(|m| m.host_path == PathBuf::from(r"D:\Other"))
+    );
+}
+
+#[test]
+fn delete_box_revokes_recorded_auto_mapping_grants() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    fake.clear();
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    fake.clear();
+
+    api.delete_box(&rec.id).unwrap();
+    let cmds = fake.commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            HelperCommand::RevokeMapping { host_path, .. }
+                if host_path == &PathBuf::from(r"C:\Windows\System32")
+        )),
+        "{cmds:?}"
+    );
+    assert!(
+        matches!(cmds.last(), Some(HelperCommand::DeleteBox { .. })),
+        "{cmds:?}"
+    );
+}

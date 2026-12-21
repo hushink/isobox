@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::BoxId;
 use crate::layout::Layout;
-use crate::policy::{Policy, PolicyError};
+use crate::policy::{Mapping, Policy, PolicyError};
 
 /// A box definition as stored on disk (metadata + policy).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +129,26 @@ impl Store {
                 .map(Some)
                 .map_err(|e| StoreError::Credential(e.to_string())),
         }
+    }
+
+    /// Mapping ACLs currently granted for this box (tracked for revocation).
+    pub fn mapping_grants(&self, id: &BoxId) -> Result<Vec<Mapping>, StoreError> {
+        let path = self.layout.grants_path(id);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_str(&fs::read_to_string(&path)?)?)
+    }
+
+    pub fn save_mapping_grants(&self, id: &BoxId, grants: &[Mapping]) -> Result<(), StoreError> {
+        if !self.layout.meta_path(id).is_file() {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        fs::write(
+            self.layout.grants_path(id),
+            serde_json::to_string_pretty(grants)?,
+        )?;
+        Ok(())
     }
 
     fn read_meta(&self, id: &BoxId) -> Result<MetaFile, StoreError> {

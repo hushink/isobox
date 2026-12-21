@@ -14,6 +14,13 @@ impl Layout {
         Layout { root: root.into() }
     }
 
+    /// Default box store root: `%LOCALAPPDATA%\isobox`.
+    pub fn default_root() -> Option<PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("isobox"))
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -36,6 +43,10 @@ impl Layout {
 
     pub fn meta_path(&self, id: &BoxId) -> PathBuf {
         self.box_dir(id).join("meta.json")
+    }
+
+    pub fn grants_path(&self, id: &BoxId) -> PathBuf {
+        self.box_dir(id).join("grants.json")
     }
 
     pub fn profile_dir(&self, id: &BoxId) -> PathBuf {

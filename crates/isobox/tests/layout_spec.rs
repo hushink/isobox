@@ -26,6 +26,17 @@ fn box_layout_paths() {
 }
 
 #[test]
+fn grants_path_and_default_root() {
+    let (layout, id) = layout();
+    assert_eq!(
+        layout.grants_path(&id),
+        layout.box_dir(&id).join("grants.json")
+    );
+    let expected = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("isobox");
+    assert_eq!(Layout::default_root().unwrap(), expected);
+}
+
+#[test]
 fn snapshot_names_are_validated() {
     let (layout, id) = layout();
     assert!(layout.snapshot_dir(&id, "s1").is_ok());

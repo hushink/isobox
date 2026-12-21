@@ -4,10 +4,12 @@
 //!   cargo test -p isobox --features os-tests --test os_tests -- --test-threads=1
 
 use isobox::elevated_helper::{ElevatedHelper, LaunchMode, is_process_elevated};
-use isobox::helper_ops::lookup_account_sid;
+use isobox::helper_ops::{lookup_account_sid, sid_has_ace};
 use isobox::{
-    BoxId, EventKind, Isobox, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, StartSpec,
+    BoxId, EventKind, Isobox, IsoboxError, Mapping, MappingAccess, NetworkMode, NetworkPolicy,
+    Policy, StartSpec,
 };
+use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -333,4 +335,133 @@ fn network_policy_blocks_and_allows_loopback() {
 
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
+}
+
+#[test]
+fn read_write_mapping_env_injection_and_acl_revocation() {
+    require_admin();
+    let tmp = TempRoot::in_dir(PathBuf::from(r"C:\ProgramData"));
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let shared = tmp.0.join("shared-rw");
+    std::fs::create_dir_all(&shared).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("ISOBOX_TEST_ENV".to_string(), "hello-env".to_string());
+    let policy = Policy {
+        mappings: vec![Mapping {
+            host_path: shared.clone(),
+            access: MappingAccess::ReadWrite,
+        }],
+        env,
+        ..Policy::default()
+    };
+    let rec = api.create_box("os-test-rw", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(format!(
+        r#"/C echo rw> "{}\out.txt" && echo %ISOBOX_TEST_ENV%> "%USERPROFILE%\env.txt""#,
+        shared.display()
+    ));
+    api.start_session(&rec.id, &spec).unwrap().wait();
+
+    let written = shared.join("out.txt");
+    assert!(
+        written.is_file(),
+        "read-write mapping must write straight to the host directory"
+    );
+    assert!(std::fs::read_to_string(&written).unwrap().contains("rw"));
+
+    let env_out = api.store().layout().profile_dir(&rec.id).join("env.txt");
+    let env_text = std::fs::read_to_string(&env_out).unwrap_or_default();
+    assert!(
+        env_text.contains("hello-env"),
+        "policy env must be injected: {env_text:?}"
+    );
+
+    // Read-write mappings are host-side writes, outside snapshot/rollback.
+    api.create_snapshot(&rec.id, "s1").unwrap();
+    std::fs::write(&written, "host-changed").unwrap();
+    api.restore_snapshot(&rec.id, "s1").unwrap();
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "host-changed");
+
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    assert!(sid_has_ace(&shared, &sid).unwrap());
+    api.delete_box(&rec.id).unwrap();
+    assert!(
+        !sid_has_ace(&shared, &sid).unwrap(),
+        "mapping ACL must be revoked on box delete"
+    );
+    assert!(lookup_account_sid(rec.id.as_str()).is_err());
+    guard.disarm();
+}
+
+#[test]
+fn process_tree_events_and_concurrent_boxes() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+
+    let a = api.create_box("os-test-a", &Policy::default()).unwrap();
+    let mut guard_a = BoxGuard::new(&api, a.id.clone());
+    let b = api.create_box("os-test-b", &Policy::default()).unwrap();
+    let mut guard_b = BoxGuard::new(&api, b.id.clone());
+    let events = api.subscribe();
+
+    // A session with a child process: the session ends when the tree empties.
+    let tree_spec = StartSpec::new(r"C:\Windows\System32\cmd.exe")
+        .args(r#"/C ping -n 2 127.0.0.1 >nul & exit 0"#);
+    api.start_session(&a.id, &tree_spec).unwrap().wait();
+
+    let mut kinds = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        kinds.push(ev.kind);
+    }
+    let spawns: Vec<_> = kinds
+        .iter()
+        .filter_map(|k| match k {
+            EventKind::ProcessSpawned { exe_path, .. } => Some(exe_path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(spawns.len() >= 2, "{spawns:?}");
+    assert!(
+        spawns
+            .iter()
+            .any(|p| p.to_string_lossy().to_lowercase().ends_with("ping.exe")),
+        "{spawns:?}"
+    );
+    let exits = kinds
+        .iter()
+        .filter(|k| matches!(k, EventKind::ProcessExited { .. }))
+        .count();
+    assert!(exits >= 2, "{kinds:?}");
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::SessionEnded { .. }))
+    );
+
+    // Two boxes run concurrently; a locked box rejects another session.
+    let sleeper =
+        StartSpec::new(r"C:\Windows\System32\cmd.exe").args(r#"/C ping -n 30 127.0.0.1 >nul"#);
+    let sa = api.start_session(&a.id, &sleeper).unwrap();
+    let sb = api.start_session(&b.id, &sleeper).unwrap();
+    assert!(matches!(
+        api.start_session(&a.id, &sleeper),
+        Err(IsoboxError::SessionActive(_))
+    ));
+    assert!(matches!(
+        api.create_snapshot(&a.id, "busy"),
+        Err(IsoboxError::SessionActive(_))
+    ));
+    sa.stop().unwrap();
+    sb.stop().unwrap();
+    sa.wait();
+    sb.wait();
+    api.create_snapshot(&a.id, "idle").unwrap();
+
+    api.delete_box(&a.id).unwrap();
+    api.delete_box(&b.id).unwrap();
+    guard_a.disarm();
+    guard_b.disarm();
 }

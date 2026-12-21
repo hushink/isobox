@@ -1,0 +1,78 @@
+# isobox
+
+UI 无关的 Windows 高隔离沙盒库（v1）。思路参考 Sandboxie-Plus，但隔离边界完全建立在 Windows 原生安全机制上：每个沙盒对应一个独立的本地标准用户账户，配合 Job Object、WFP 网络过滤、NTFS ACL 与 DPAPI 凭据保护实现强制隔离。库本身不包含任何 UI，未来界面项目可直接依赖本项目。
+
+## 特性
+
+- **每盒独立账户**：`ibx_<12位hex>` 标准用户账户，随机 32 位密码由 DPAPI（CurrentUser）加密存入盒元数据；盒内 profile 目录随盒存储、可快照/回滚。
+- **会话**：`CreateProcessWithLogonW(LOGON_WITH_PROFILE)` 启动；Job Object 托管整棵进程树（kill-on-close、内存/CPU/进程数限制、UI 限制默认阻断剪贴板读写与跨进程窗口句柄）；每盒同时仅允许一个活动会话（OS 文件锁）。
+- **文件映射**：显式只读/读写映射（按账户授 ACL；只读映射用显式 DENY 保证不可写）；支持"自动只读映射 exe 所在目录"；已授予映射记录在 `grants.json`，下次会话与删盒时差量回收。
+- **网络策略**：默认放行、`deny-all`、IPv4/IPv6 CIDR 白名单（WFP `ALE_AUTH_CONNECT` 层按账户 SID 过滤，仅出站）。
+- **快照与导出**：命名快照 / 恢复 / 重置 / 导出到显式宿主路径；不跟随 reparse point（Windows profile 遗留 junction 安全跳过）。
+- **事件流**：内存多订阅者事件（序列号 + 时间戳）：盒/快照生命周期、会话、进程 spawn/exit、策略变更。
+- **提权辅助程序**：`isobox-helper.exe` 以 UAC 按需启动，固定命令集，命名管道 + nonce + 同用户调用方校验；拒绝从当前普通用户可写路径提权。
+
+## 仓库结构
+
+```
+crates/isobox/          主库（lib）+ src/bin/isobox-helper.rs
+  src/policy.rs         策略模型（TOML 序列化、校验）
+  src/mapping.rs        映射校验与有效映射计算
+  src/store.rs          盒定义/凭据/映射授权记录持久化
+  src/api.rs            Isobox 门面编排
+  src/snapshot.rs       快照/恢复/重置/导出
+  src/event.rs          事件模型与 EventHub
+  src/helper.rs         helper 协议与 HelperClient trait
+  src/elevated_helper.rs 真实 UAC 提权客户端
+  src/helper_ops.rs     特权操作（账户/ACL/WFP/删除/引导登录迁移 profile）
+  src/platform/         Windows 原语（加密/DPAPI、命名管道、Job、会话、环境块、进程）
+docs/design.md          设计共识
+```
+
+## 构建与测试
+
+```powershell
+cargo build --workspace
+cargo test -p isobox                        # 纯逻辑单元测试（无需管理员）
+```
+
+真实 OS 集成测试需要管理员终端（会创建并清理真实账户/目录，非管理员直接报错不跳过）：
+
+```powershell
+cargo test -p isobox --features os-tests --test os_tests -- --test-threads=1
+```
+
+## 快速使用
+
+```rust
+use isobox::{Isobox, Policy, StartSpec};
+
+fn main() -> Result<(), isobox::IsoboxError> {
+    // 生产：helper 位于宿主 exe 同级目录或 ISOBOX_HELPER 指定路径，
+    // 且该路径必须对当前普通用户不可写（如 Program Files）。
+    let api = Isobox::new(r"D:\sandboxes")?; // 或 Isobox::open_default()（%LOCALAPPDATA%\isobox）
+    let events = api.subscribe();
+
+    let rec = api.create_box("浏览器沙盒", &Policy::default())?;
+    let session = api.start_session(
+        &rec.id,
+        &StartSpec::new(r"C:\Windows\System32\notepad.exe"),
+    )?;
+    session.wait();
+
+    api.create_snapshot(&rec.id, "clean")?;
+    api.export(&rec.id, std::path::Path::new("Documents"), std::path::Path::new(r"D:\out"))?;
+    api.delete_box(&rec.id)?;
+    let _ = events;
+    Ok(())
+}
+```
+
+部署要求：`isobox-helper.exe` 需与宿主可执行文件放在同一目录（或通过 `ISOBOX_HELPER` 指定绝对路径）。库在提权前会校验 helper 文件及其目录不可被当前普通用户写入，否则拒绝启动提权。
+
+## v1 范围与限制
+
+- 仅 Windows（开发验证于 Windows 11 x64；目标 Win10 1809+ x64）。
+- GUI 程序直接显示在当前交互桌面；同桌面下无法阻断截屏（文档告知）。
+- 不透明重定向（文件系统/注册表虚拟化）、Windows 服务/驱动沙盒、C ABI 绑定、磁盘配额、域名白名单等推迟到后续版本，详见 [docs/design.md](docs/design.md)。
+- 已实现且经管理员 os-tests 验证：账户 provision/删除与清理、profile 盒内迁移、读写/只读映射、WFP 回环探测（allow-all / deny-all / CIDR 白名单 / 恢复 allow-all）、快照恢复、并发盒与进程树事件。真实 UAC 提权路径（`LaunchMode::Elevate`）由手动验证为主。

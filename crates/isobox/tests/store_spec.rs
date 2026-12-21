@@ -181,3 +181,31 @@ fn remove_deletes_box_and_is_not_found_afterwards() {
         Err(StoreError::NotFound(_))
     ));
 }
+
+#[test]
+fn mapping_grants_roundtrip_and_persist() {
+    let tmp = TempRoot::new();
+    let store = tmp.store();
+    let rec = store.create("A", &Policy::default()).unwrap();
+    assert!(store.mapping_grants(&rec.id).unwrap().is_empty());
+
+    let grants = vec![
+        Mapping {
+            host_path: PathBuf::from(r"C:\Data\In"),
+            access: MappingAccess::ReadOnly,
+        },
+        Mapping {
+            host_path: PathBuf::from(r"D:\Out"),
+            access: MappingAccess::ReadWrite,
+        },
+    ];
+    store.save_mapping_grants(&rec.id, &grants).unwrap();
+    assert_eq!(store.mapping_grants(&rec.id).unwrap(), grants);
+    assert_eq!(Store::new(&tmp.0).mapping_grants(&rec.id).unwrap(), grants);
+
+    let missing = BoxId::parse("ibx_0123456789ab").unwrap();
+    assert!(matches!(
+        store.save_mapping_grants(&missing, &grants),
+        Err(StoreError::NotFound(_))
+    ));
+}

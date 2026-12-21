@@ -88,6 +88,10 @@ fn path_key(p: &Path) -> String {
         .to_owned()
 }
 
+pub(crate) fn same_host_path(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
+}
+
 fn is_same_or_ancestor(ancestor: &Path, path: &Path) -> bool {
     let a = path_key(ancestor);
     let p = path_key(path);

@@ -12,12 +12,12 @@ use crate::event::{Event, EventHub, EventKind};
 use crate::helper::{HelperClient, HelperCommand, HelperError};
 use crate::id::BoxId;
 use crate::layout::Layout;
-use crate::mapping::effective_mappings;
+use crate::mapping::{effective_mappings, same_host_path};
 use crate::platform::env::{encode_env_block, host_env, merge_env, sandbox_profile_env};
 use crate::platform::job::{Job, JobLimits};
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
-use crate::policy::Policy;
+use crate::policy::{Mapping, Policy};
 use crate::snapshot::{self, SnapshotError};
 use crate::store::{BoxRecord, Store, StoreError};
 
@@ -106,6 +106,13 @@ impl Isobox {
         Ok(Isobox::with_helper(root, Arc::new(helper)))
     }
 
+    /// Production constructor using the default store root
+    /// `%LOCALAPPDATA%\isobox`.
+    pub fn open_default() -> Result<Self, IsoboxError> {
+        let root = Layout::default_root().ok_or(IsoboxError::DefaultRootUnavailable)?;
+        Isobox::new(root)
+    }
+
     pub fn with_helper(root: impl Into<PathBuf>, helper: Arc<dyn HelperClient>) -> Self {
         Isobox {
             store: Store::new(root),
@@ -164,10 +171,28 @@ impl Isobox {
         let rec = self.store.get(id)?;
         let layout = self.store.layout();
         let _lock = acquire_exclusive(layout, id)?;
-        for mapping in &rec.policy.mappings {
+        // Revoke every mapping ACL we know about: recorded grants (includes
+        // auto exe-directory mappings) plus explicit policy mappings.
+        let mut revoke_paths: Vec<PathBuf> = rec
+            .policy
+            .mappings
+            .iter()
+            .map(|m| m.host_path.clone())
+            .collect();
+        if let Ok(grants) = self.store.mapping_grants(id) {
+            for grant in grants {
+                if !revoke_paths
+                    .iter()
+                    .any(|p| same_host_path(p, &grant.host_path))
+                {
+                    revoke_paths.push(grant.host_path);
+                }
+            }
+        }
+        for path in revoke_paths {
             let _ = self.helper.execute(HelperCommand::RevokeMapping {
                 box_id: id.clone(),
-                host_path: mapping.host_path.clone(),
+                host_path: path,
             });
         }
         self.helper.execute(HelperCommand::DeleteBox {
@@ -286,13 +311,45 @@ impl Isobox {
         // Policy is frozen for the lifetime of this session.
         let policy = rec.policy.clone();
         let mappings = effective_mappings(&policy, &spec.exe_path)?;
+        let previous = self.store.mapping_grants(id)?;
+        // Revoke ACLs granted for mappings that are no longer part of the
+        // effective mapping set (policy or executable directory changed).
+        for stale in &previous {
+            if !mappings
+                .iter()
+                .any(|m| same_host_path(&m.host_path, &stale.host_path))
+            {
+                let _ = self.helper.execute(HelperCommand::RevokeMapping {
+                    box_id: id.clone(),
+                    host_path: stale.host_path.clone(),
+                });
+            }
+        }
+        let mut active: Vec<Mapping> = previous
+            .into_iter()
+            .filter(|old| {
+                mappings
+                    .iter()
+                    .any(|m| same_host_path(&m.host_path, &old.host_path))
+            })
+            .collect();
         for mapping in &mappings {
-            self.helper.execute(HelperCommand::GrantMapping {
+            if let Err(e) = self.helper.execute(HelperCommand::GrantMapping {
                 box_id: id.clone(),
                 host_path: mapping.host_path.clone(),
                 access: mapping.access,
-            })?;
+            }) {
+                let _ = self.store.save_mapping_grants(id, &active);
+                return Err(e.into());
+            }
+            if !active
+                .iter()
+                .any(|a| same_host_path(&a.host_path, &mapping.host_path))
+            {
+                active.push(mapping.clone());
+            }
         }
+        self.store.save_mapping_grants(id, &active)?;
         // Re-applies the network policy in case it changed while a previous
         // session held the box lock.
         self.helper.execute(HelperCommand::ApplyNetworkPolicy {
@@ -419,6 +476,7 @@ pub enum IsoboxError {
     SessionActive(BoxId),
     MissingCredential(BoxId),
     InvalidStart(String),
+    DefaultRootUnavailable,
 }
 
 impl fmt::Display for IsoboxError {
@@ -437,6 +495,9 @@ impl fmt::Display for IsoboxError {
                 write!(f, "box has no stored credential: {id}")
             }
             IsoboxError::InvalidStart(msg) => write!(f, "invalid start request: {msg}"),
+            IsoboxError::DefaultRootUnavailable => {
+                f.write_str("LOCALAPPDATA is not set; pass an explicit root to Isobox::new")
+            }
         }
     }
 }
