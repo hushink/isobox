@@ -7,6 +7,7 @@ UI 无关的 Windows 高隔离沙盒库（v1）。思路参考 Sandboxie-Plus，
 - **每盒独立账户**：`ibx_<12位hex>` 标准用户账户，随机 32 位密码由 DPAPI（CurrentUser）加密存入盒元数据；盒内 profile 目录随盒存储、可快照/回滚。
 - **会话**：`CreateProcessWithLogonW(LOGON_WITH_PROFILE)` 启动；Job Object 托管整棵进程树（kill-on-close、内存/CPU/进程数限制、UI 限制默认阻断剪贴板读写与跨进程窗口句柄）；每盒同时仅允许一个活动会话（OS 文件锁）；宿主环境仅按白名单透传系统级变量，沙盒身份/家目录变量指向盒账户与盒 profile，策略 `env` 可覆盖。
 - **文件映射**：显式只读/读写映射（按账户授 ACL；只读映射用显式 DENY 保证不可写）；支持"自动只读映射 exe 所在目录"；已授予映射记录在 `grants.json`，下次会话与删盒时差量回收。
+- **注册表映射**：显式 `HKLM` 键只读/读写映射（按沙盒账户 SID 修改键 DACL；只读在组/继承权限可写时加显式 DENY 覆盖；授权记录在 `registry_grants.json`，下次会话差量回收，删盒时回收）。
 - **网络策略**：出站默认放行、`deny-all`、IPv4/IPv6 CIDR 与精确域名白名单（域名在应用策略/会话启动时解析为 A/AAAA 地址并落实为 WFP `ALE_AUTH_CONNECT` 按账户 SID 过滤；解析失败 fail-closed，需重新应用以刷新 IP）。入站通过 `network.inbound` 配置：默认 `allow-all`，支持 `deny-all` 与 IPv4/IPv6 CIDR 白名单（按远端地址在 `ALE_AUTH_RECV_ACCEPT` 过滤沙盒监听进程的连接）。
 - **快照与导出**：命名快照 / 恢复 / 重置 / 导出到显式宿主路径；不跟随 reparse point（Windows profile 遗留 junction 安全跳过）；恢复先复制到 staging 并保留原 profile DACL 后再原子交换，失败保留现有数据；元数据/策略/授权记录原子写；创建/删除/恢复/重置要求无活动会话，导出支持会话运行中执行（逐级句柄校验最终路径仍在盒 profile 内）。
 - **事件流**：内存多订阅者事件（序列号 + 时间戳）：盒/快照生命周期、会话、进程 spawn/exit、策略变更。
@@ -18,6 +19,7 @@ UI 无关的 Windows 高隔离沙盒库（v1）。思路参考 Sandboxie-Plus，
 crates/isobox/          主库（lib）+ src/bin/isobox-helper.rs
   src/policy.rs         策略模型（TOML 序列化、校验）
   src/mapping.rs        映射校验与有效映射计算
+  src/registry.rs       注册表映射键校验与去重
   src/store.rs          盒定义/凭据/映射授权记录持久化
   src/api.rs            Isobox 门面编排
   src/snapshot.rs       快照/恢复/重置/导出
@@ -82,8 +84,9 @@ fn main() -> Result<(), isobox::IsoboxError> {
 - 仅 Windows（开发验证于 Windows 11 x64；目标 Win10 1809+ x64）。
 - GUI 程序直接显示在当前交互桌面；同桌面下无法阻断截屏（文档告知）。
 - WFP 网络策略按沙盒账户 SID 过滤出站套接字流量（TCP/UDP 等），入站按远端地址在 `ALE_AUTH_RECV_ACCEPT` 过滤沙盒监听进程；两者都不单独过滤 ICMP，且系统 ICMP API（`IcmpSendEcho`，经内核 NSI/nsiproxy 事务发送）在 `ALE_AUTH_CONNECT` 层归因为 SYSTEM 而非调用方账户 SID，静态 WFP 过滤器无法按沙盒归属；要阻断需内核 callout 驱动，留待后续版本。
+- 注册表映射仅支持显式 `HKLM`/`HKEY_LOCAL_MACHINE` 键的 ACL 授权，不支持 HKCU（沙盒内属于沙盒账户自己的 hive）或注册表虚拟化/重定向；未映射键仍遵循系统默认 ACL（例如 `HKLM\SOFTWARE` 下 Users 默认只读）。映射在每次会话启动时按冻结策略落实/回收。
 - 不透明重定向（文件系统/注册表虚拟化）、Windows 服务/驱动沙盒、C ABI 绑定、磁盘配额等推迟到后续版本，详见 [docs/design.md](docs/design.md)。
-- 已实现且经管理员 os-tests 验证：账户 provision/删除与清理、profile 盒内迁移（含跨卷根目录）、读写/只读映射与 ACL 回收（含宿主私有目录显式映射及读写/只读切换）、自动只读映射 exe 目录（私有宿主目录可读、只读强制、下次会话差量回收 ACL）、策略 env 注入、沙盒身份环境变量（USERNAME/HOME/LOGONSERVER 指向盒账户与盒 profile）、WFP IPv4/IPv6 回环探测（TCP 与 UDP；allow-all / deny-all / CIDR 白名单 / 域名白名单 / 恢复 allow-all）、入站过滤（默认 allow-all / deny-all / 含与不含回环的 CIDR 白名单，宿主连入沙盒监听端口）、多盒网络策略互不影响且删盒只清自身规则、会话级内存限制与剪贴板 UI 限制、活动会话策略冻结（运行中 `save_policy` 仅持久化、下次会话生效）、快照恢复（含恢复后 profile ACL 仍可用于新会话）、真实 profile 快照/恢复/导出/删除闭环、会话运行中导出、盒内 junction 快照拒绝与重置安全清理、`StartSpec.cwd` 工作目录、重置后重新登录（profile 重新播种且 ProfileList 保持不变）、并发盒与进程树事件（含子进程 ppid 父子关系）、宿主进程崩溃后 Job kill-on-close 终止沙盒进程树、`max_processes` 限制、Job UI 句柄限制阻断跨进程窗口标题访问、`LaunchMode::Elevate`（`ShellExecuteEx runas`）路径；真实 UAC 提权路径已在受保护 Program Files helper 下由非提权宿主手工验证完整建盒/起会话/删盒（每次高层操作一次批量 helper 调用），`examples/elevate_smoke.rs` 保留单命令冒烟。
+- 已实现且经管理员 os-tests 验证：账户 provision/删除与清理、profile 盒内迁移（含跨卷根目录）、读写/只读映射与 ACL 回收（含宿主私有目录显式映射及读写/只读切换）、显式 HKLM 注册表映射（读写/只读切换、覆盖组写权限的只读拒绝、去映射回收与删盒回收）、自动只读映射 exe 目录（私有宿主目录可读、只读强制、下次会话差量回收 ACL）、策略 env 注入、沙盒身份环境变量（USERNAME/HOME/LOGONSERVER 指向盒账户与盒 profile）、WFP IPv4/IPv6 回环探测（TCP 与 UDP；allow-all / deny-all / CIDR 白名单 / 域名白名单 / 恢复 allow-all）、入站过滤（默认 allow-all / deny-all / 含与不含回环的 CIDR 白名单，宿主连入沙盒监听端口）、多盒网络策略互不影响且删盒只清自身规则、会话级内存限制与剪贴板 UI 限制、活动会话策略冻结（运行中 `save_policy` 仅持久化、下次会话生效）、快照恢复（含恢复后 profile ACL 仍可用于新会话）、真实 profile 快照/恢复/导出/删除闭环、会话运行中导出、盒内 junction 快照拒绝与重置安全清理、`StartSpec.cwd` 工作目录、重置后重新登录（profile 重新播种且 ProfileList 保持不变）、并发盒与进程树事件（含子进程 ppid 父子关系）、宿主进程崩溃后 Job kill-on-close 终止沙盒进程树、`max_processes` 限制、Job UI 句柄限制阻断跨进程窗口标题访问、`LaunchMode::Elevate`（`ShellExecuteEx runas`）路径；真实 UAC 提权路径已在受保护 Program Files helper 下由非提权宿主手工验证完整建盒/起会话/删盒（每次高层操作一次批量 helper 调用），`examples/elevate_smoke.rs` 保留单命令冒烟。
 
 ## 许可证
 

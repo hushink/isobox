@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::BoxId;
 use crate::layout::Layout;
-use crate::policy::{Mapping, Policy, PolicyError};
+use crate::policy::{Mapping, Policy, PolicyError, RegistryMapping};
 
 /// A box definition as stored on disk (metadata + policy).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +146,28 @@ impl Store {
         }
         let json = serde_json::to_string_pretty(grants)?;
         write_atomic(&self.layout.grants_path(id), json.as_bytes())?;
+        Ok(())
+    }
+
+    /// Registry ACLs currently granted for this box (tracked for revocation).
+    pub fn registry_grants(&self, id: &BoxId) -> Result<Vec<RegistryMapping>, StoreError> {
+        let path = self.layout.registry_grants_path(id);
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_str(&fs::read_to_string(&path)?)?)
+    }
+
+    pub fn save_registry_grants(
+        &self,
+        id: &BoxId,
+        grants: &[RegistryMapping],
+    ) -> Result<(), StoreError> {
+        if !self.layout.meta_path(id).is_file() {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        let json = serde_json::to_string_pretty(grants)?;
+        write_atomic(&self.layout.registry_grants_path(id), json.as_bytes())?;
         Ok(())
     }
 

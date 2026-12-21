@@ -4,10 +4,12 @@
 //!   cargo test -p isobox --features os-tests --test os_tests -- --test-threads=1
 
 use isobox::elevated_helper::{ElevatedHelper, LaunchMode, is_process_elevated};
-use isobox::helper_ops::{lookup_account_sid, sid_has_ace};
+use isobox::helper_ops::{
+    lookup_account_sid, registry_acl_grant_sid, registry_sid_has_ace, sid_has_ace,
+};
 use isobox::{
     BoxId, EventKind, InboundPolicy, Isobox, IsoboxError, Mapping, MappingAccess, NetworkMode,
-    NetworkPolicy, Policy, ResourceLimits, StartSpec, UiRestrictions,
+    NetworkPolicy, Policy, RegistryMapping, ResourceLimits, StartSpec, UiRestrictions,
 };
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -1772,6 +1774,274 @@ fn network_inbound_policy_blocks_and_allows_host_connection() {
         !probe(&api, &rec.id),
         "inbound allow-list without loopback must block host connection"
     );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+struct RegKeyGuard(String);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("reg.exe")
+            .args(["delete", &self.0, "/f"])
+            .output();
+    }
+}
+
+fn reg_query_value(key: &str) -> String {
+    let out = std::process::Command::new("reg.exe")
+        .args(["query", key, "/v", "data"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn registry_mapping_enforces_access_switch_and_revocation() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let key = format!(r"HKLM\SOFTWARE\isobox-os-test-reg-{}", BoxId::generate());
+    let _reg_guard = RegKeyGuard(key.clone());
+    for args in [
+        vec!["add", key.as_str(), "/f"],
+        vec![
+            "add",
+            key.as_str(),
+            "/v",
+            "data",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "initial",
+            "/f",
+        ],
+    ] {
+        let out = std::process::Command::new("reg.exe")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "setup reg.exe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let policy = |access: Option<MappingAccess>| Policy {
+        registry_mappings: access
+            .map(|access| {
+                vec![RegistryMapping {
+                    key: key.clone(),
+                    access,
+                }]
+            })
+            .unwrap_or_default(),
+        ..Policy::default()
+    };
+    let rec = api
+        .create_box("os-test-registry", &policy(Some(MappingAccess::ReadWrite)))
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    assert!(
+        !registry_sid_has_ace(&key, &sid).unwrap(),
+        "ACE must not exist before a session grants the mapping"
+    );
+
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let registry_path = format!(
+        "Registry::HKEY_LOCAL_MACHINE\\{}",
+        key.strip_prefix("HKLM\\").unwrap()
+    );
+    let run_probe = |value: &str| -> (String, String) {
+        for name in ["read.txt", "write.txt"] {
+            let _ = std::fs::remove_file(profile.join(name));
+        }
+        let script = format!(
+            "try {{ Set-ItemProperty -Path '{registry_path}' -Name data -Value '{value}' -ErrorAction Stop; \
+             Set-Content (Join-Path $env:USERPROFILE 'write.txt') 'OK' }} \
+             catch {{ Set-Content (Join-Path $env:USERPROFILE 'write.txt') 'DENIED' }}; \
+             try {{ $v = (Get-ItemProperty -Path '{registry_path}' -Name data -ErrorAction Stop).data; \
+             Set-Content (Join-Path $env:USERPROFILE 'read.txt') $v }} \
+             catch {{ Set-Content (Join-Path $env:USERPROFILE 'read.txt') 'DENIED' }}"
+        );
+        let spec =
+            StartSpec::new(ps).args(format!("-NoProfile -NonInteractive -Command \"{script}\""));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        (
+            std::fs::read_to_string(profile.join("read.txt"))
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            std::fs::read_to_string(profile.join("write.txt"))
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        )
+    };
+
+    let (read, write) = run_probe("rw-value");
+    assert_eq!(write, "OK", "read-write registry mapping must allow writes");
+    assert_eq!(read, "rw-value", "read-write mapping must allow reads");
+    assert!(
+        reg_query_value(&key).contains("rw-value"),
+        "host value must reflect the sandbox write"
+    );
+    assert!(registry_sid_has_ace(&key, &sid).unwrap());
+
+    api.save_policy(&rec.id, &policy(Some(MappingAccess::ReadOnly)))
+        .unwrap();
+    let (read, write) = run_probe("ro-bad");
+    assert_eq!(
+        write, "DENIED",
+        "read-only registry mapping must deny writes"
+    );
+    assert_eq!(read, "rw-value", "read-only mapping must still allow reads");
+    let host_value = reg_query_value(&key);
+    assert!(
+        host_value.contains("rw-value") && !host_value.contains("ro-bad"),
+        "denied sandbox write must not change the host value: {host_value}"
+    );
+
+    api.save_policy(&rec.id, &policy(None)).unwrap();
+    let (_read, write) = run_probe("none-bad");
+    assert_eq!(
+        write, "DENIED",
+        "unmapped registry keys must deny the sandbox writes"
+    );
+    assert!(
+        !registry_sid_has_ace(&key, &sid).unwrap(),
+        "removing the mapping must revoke the explicit ACE on next session"
+    );
+    assert!(reg_query_value(&key).contains("rw-value"));
+
+    api.save_policy(&rec.id, &policy(Some(MappingAccess::ReadOnly)))
+        .unwrap();
+    let (read, write) = run_probe("ro-bad-2");
+    assert_eq!(read, "rw-value");
+    assert_eq!(write, "DENIED");
+
+    api.save_policy(&rec.id, &policy(Some(MappingAccess::ReadWrite)))
+        .unwrap();
+    let (read, write) = run_probe("rw-final");
+    assert_eq!(read, "rw-final");
+    assert_eq!(write, "OK");
+    assert!(registry_sid_has_ace(&key, &sid).unwrap());
+
+    api.delete_box(&rec.id).unwrap();
+    assert!(
+        !registry_sid_has_ace(&key, &sid).unwrap(),
+        "deleting the box must revoke its registry ACE"
+    );
+    guard.disarm();
+}
+
+#[test]
+fn registry_read_only_denies_inherited_group_write() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let key = format!(
+        r"HKLM\SOFTWARE\isobox-os-test-reg-group-{}",
+        BoxId::generate()
+    );
+    let _reg_guard = RegKeyGuard(key.clone());
+    for args in [
+        vec!["add", key.as_str(), "/f"],
+        vec![
+            "add",
+            key.as_str(),
+            "/v",
+            "data",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "initial",
+            "/f",
+        ],
+    ] {
+        let out = std::process::Command::new("reg.exe")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "setup reg.exe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Give the built-in Users group write access, as some HKLM keys do.
+    // The sandbox account is a member, so read-only must install an explicit
+    // deny ACE for the sandbox SID to override the group allowance.
+    registry_acl_grant_sid(&key, "S-1-5-32-545", MappingAccess::ReadWrite).unwrap();
+
+    let policy = Policy {
+        registry_mappings: vec![RegistryMapping {
+            key: key.clone(),
+            access: MappingAccess::ReadOnly,
+        }],
+        ..Policy::default()
+    };
+    let rec = api.create_box("os-test-registry-group", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let registry_path = format!(
+        "Registry::HKEY_LOCAL_MACHINE\\{}",
+        key.strip_prefix("HKLM\\").unwrap()
+    );
+    let run_probe = |value: &str| -> (String, String) {
+        for name in ["read.txt", "write.txt"] {
+            let _ = std::fs::remove_file(profile.join(name));
+        }
+        let script = format!(
+            "try {{ Set-ItemProperty -Path '{registry_path}' -Name data -Value '{value}' -ErrorAction Stop; \
+             Set-Content (Join-Path $env:USERPROFILE 'write.txt') 'OK' }} \
+             catch {{ Set-Content (Join-Path $env:USERPROFILE 'write.txt') 'DENIED' }}; \
+             try {{ $v = (Get-ItemProperty -Path '{registry_path}' -Name data -ErrorAction Stop).data; \
+             Set-Content (Join-Path $env:USERPROFILE 'read.txt') $v }} \
+             catch {{ Set-Content (Join-Path $env:USERPROFILE 'read.txt') 'DENIED' }}"
+        );
+        let spec =
+            StartSpec::new(ps).args(format!("-NoProfile -NonInteractive -Command \"{script}\""));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        (
+            std::fs::read_to_string(profile.join("read.txt"))
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            std::fs::read_to_string(profile.join("write.txt"))
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        )
+    };
+
+    let (read, write) = run_probe("ro-group-bad");
+    assert_eq!(read, "initial");
+    assert_eq!(
+        write, "DENIED",
+        "read-only mapping must override inherited group write access"
+    );
+    assert!(
+        registry_sid_has_ace(&key, &sid).unwrap(),
+        "read-only must install an explicit deny ACE when groups grant write"
+    );
+    assert!(reg_query_value(&key).contains("initial"));
+
+    api.save_policy(&rec.id, &Policy::default()).unwrap();
+    let (read, write) = run_probe("baseline-ok");
+    assert_eq!(
+        write, "OK",
+        "revoking the mapping must restore the host's baseline group access"
+    );
+    assert_eq!(read, "baseline-ok");
+    assert!(!registry_sid_has_ace(&key, &sid).unwrap());
+    assert!(reg_query_value(&key).contains("baseline-ok"));
 
     api.delete_box(&rec.id).unwrap();
     guard.disarm();

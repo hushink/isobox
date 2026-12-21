@@ -89,6 +89,15 @@ pub enum HelperCommand {
         box_id: BoxId,
         host_path: PathBuf,
     },
+    GrantRegistryMapping {
+        box_id: BoxId,
+        key: String,
+        access: MappingAccess,
+    },
+    RevokeRegistryMapping {
+        box_id: BoxId,
+        key: String,
+    },
     ApplyNetworkPolicy {
         box_id: BoxId,
         policy: NetworkPolicy,
@@ -101,6 +110,8 @@ pub enum HelperCommand {
         /// delete operation).
         #[serde(default)]
         revoke_paths: Vec<PathBuf>,
+        #[serde(default)]
+        revoke_registry_keys: Vec<String>,
     },
     /// Execute several primitive commands in one elevated helper invocation
     /// so a high-level operation triggers at most one UAC prompt. Stops at the
@@ -139,6 +150,21 @@ impl fmt::Debug for HelperCommand {
                 .field("box_id", box_id)
                 .field("host_path", host_path)
                 .finish(),
+            HelperCommand::GrantRegistryMapping {
+                box_id,
+                key,
+                access,
+            } => f
+                .debug_struct("GrantRegistryMapping")
+                .field("box_id", box_id)
+                .field("key", key)
+                .field("access", access)
+                .finish(),
+            HelperCommand::RevokeRegistryMapping { box_id, key } => f
+                .debug_struct("RevokeRegistryMapping")
+                .field("box_id", box_id)
+                .field("key", key)
+                .finish(),
             HelperCommand::ApplyNetworkPolicy { box_id, policy } => f
                 .debug_struct("ApplyNetworkPolicy")
                 .field("box_id", box_id)
@@ -148,11 +174,13 @@ impl fmt::Debug for HelperCommand {
                 box_id,
                 box_dir,
                 revoke_paths,
+                revoke_registry_keys,
             } => f
                 .debug_struct("DeleteBox")
                 .field("box_id", box_id)
                 .field("box_dir", box_dir)
                 .field("revoke_paths", revoke_paths)
+                .field("revoke_registry_keys", revoke_registry_keys)
                 .finish(),
             HelperCommand::Batch { commands } => {
                 f.debug_struct("Batch").field("commands", commands).finish()

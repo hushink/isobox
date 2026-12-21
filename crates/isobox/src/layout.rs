@@ -49,6 +49,10 @@ impl Layout {
         self.box_dir(id).join("grants.json")
     }
 
+    pub fn registry_grants_path(&self, id: &BoxId) -> PathBuf {
+        self.box_dir(id).join("registry_grants.json")
+    }
+
     pub fn profile_dir(&self, id: &BoxId) -> PathBuf {
         self.box_dir(id).join("profile")
     }

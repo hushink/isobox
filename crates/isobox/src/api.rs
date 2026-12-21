@@ -20,6 +20,7 @@ use crate::platform::job::{Job, JobLimits};
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
 use crate::policy::Policy;
+use crate::registry::same_registry_key;
 use crate::snapshot::{self, SnapshotError};
 use crate::store::{BoxRecord, Store, StoreError};
 
@@ -199,10 +200,27 @@ impl Isobox {
                 }
             }
         }
+        let mut revoke_registry_keys: Vec<String> = rec
+            .policy
+            .registry_mappings
+            .iter()
+            .map(|m| m.key.clone())
+            .collect();
+        if let Ok(grants) = self.store.registry_grants(id) {
+            for grant in grants {
+                if !revoke_registry_keys
+                    .iter()
+                    .any(|k| same_registry_key(k, &grant.key))
+                {
+                    revoke_registry_keys.push(grant.key);
+                }
+            }
+        }
         self.helper.execute(HelperCommand::DeleteBox {
             box_id: id.clone(),
             box_dir: layout.box_dir(id),
             revoke_paths,
+            revoke_registry_keys,
         })?;
         if layout.meta_path(id).is_file() {
             self.store.remove(id)?;
@@ -315,6 +333,8 @@ impl Isobox {
         let policy = rec.policy.clone();
         let mappings = effective_mappings(&policy, &spec.exe_path)?;
         let previous = self.store.mapping_grants(id)?;
+        let registry_mappings = policy.registry_mappings.clone();
+        let previous_registry = self.store.registry_grants(id)?;
         // One elevated helper invocation (one UAC prompt): revoke ACLs for
         // stale mappings, grant the effective mappings, and re-apply the
         // network policy in case it changed while a previous session held
@@ -331,10 +351,28 @@ impl Isobox {
                 });
             }
         }
+        for stale in &previous_registry {
+            if !registry_mappings
+                .iter()
+                .any(|m| same_registry_key(&m.key, &stale.key))
+            {
+                commands.push(HelperCommand::RevokeRegistryMapping {
+                    box_id: id.clone(),
+                    key: stale.key.clone(),
+                });
+            }
+        }
         for mapping in &mappings {
             commands.push(HelperCommand::GrantMapping {
                 box_id: id.clone(),
                 host_path: mapping.host_path.clone(),
+                access: mapping.access,
+            });
+        }
+        for mapping in &registry_mappings {
+            commands.push(HelperCommand::GrantRegistryMapping {
+                box_id: id.clone(),
+                key: mapping.key.clone(),
                 access: mapping.access,
             });
         }
@@ -356,9 +394,20 @@ impl Isobox {
                 }
             }
             let _ = self.store.save_mapping_grants(id, &tracked);
+            let mut tracked_registry = previous_registry;
+            for mapping in &registry_mappings {
+                if !tracked_registry
+                    .iter()
+                    .any(|g| same_registry_key(&g.key, &mapping.key))
+                {
+                    tracked_registry.push(mapping.clone());
+                }
+            }
+            let _ = self.store.save_registry_grants(id, &tracked_registry);
             return Err(e);
         }
         self.store.save_mapping_grants(id, &mappings)?;
+        self.store.save_registry_grants(id, &registry_mappings)?;
 
         let profile_dir = layout.profile_dir(id);
         let env = merge_env(&[

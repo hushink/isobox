@@ -8,11 +8,13 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::mapping::{MappingError, validate_mappings};
+use crate::registry::{RegistryMappingError, validate_registry_mappings};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub mappings: Vec<Mapping>,
+    pub registry_mappings: Vec<RegistryMapping>,
     pub auto_read_only_exe_dir: bool,
     pub network: NetworkPolicy,
     pub limits: ResourceLimits,
@@ -24,6 +26,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             mappings: Vec::new(),
+            registry_mappings: Vec::new(),
             auto_read_only_exe_dir: true,
             network: NetworkPolicy::default(),
             limits: ResourceLimits::default(),
@@ -36,6 +39,7 @@ impl Default for Policy {
 impl Policy {
     pub fn validate(&self) -> Result<(), PolicyError> {
         validate_mappings(&self.mappings).map_err(PolicyError::Mapping)?;
+        validate_registry_mappings(&self.registry_mappings).map_err(PolicyError::Registry)?;
         match self.network.mode {
             NetworkMode::AllowList => {
                 if self.network.cidrs.is_empty() && self.network.domains.is_empty() {
@@ -74,6 +78,7 @@ impl Policy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyError {
     Mapping(MappingError),
+    Registry(RegistryMappingError),
     Network(String),
     Limits(String),
 }
@@ -82,6 +87,7 @@ impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PolicyError::Mapping(e) => write!(f, "invalid mapping: {e}"),
+            PolicyError::Registry(e) => write!(f, "invalid registry mapping: {e}"),
             PolicyError::Network(msg) => write!(f, "invalid network policy: {msg}"),
             PolicyError::Limits(msg) => write!(f, "invalid resource limit: {msg}"),
         }
@@ -94,6 +100,13 @@ impl std::error::Error for PolicyError {}
 #[serde(deny_unknown_fields)]
 pub struct Mapping {
     pub host_path: PathBuf,
+    pub access: MappingAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryMapping {
+    pub key: String,
     pub access: MappingAccess,
 }
 

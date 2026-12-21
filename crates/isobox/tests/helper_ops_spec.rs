@@ -1,6 +1,9 @@
 use isobox::MappingAccess;
 use isobox::helper::HelperCommand;
-use isobox::helper_ops::{acl_grant_sid, acl_revoke_sid, execute, sid_has_ace};
+use isobox::helper_ops::{
+    acl_grant_sid, acl_revoke_sid, execute, registry_acl_grant_sid, registry_acl_revoke_sid,
+    registry_sid_has_ace, sid_has_ace,
+};
 use isobox::{BoxId, NetworkMode, NetworkPolicy};
 use std::path::{Path, PathBuf};
 
@@ -75,6 +78,18 @@ fn revoke_without_explicit_ace_is_noop_on_protected_path() {
 fn revoke_missing_path_is_noop() {
     let missing = Path::new(r"C:\definitely-missing-isobox-test\file.txt");
     acl_revoke_sid(missing, FAKE_SID).unwrap();
+}
+
+#[test]
+fn registry_acl_rejects_invalid_keys_and_sids() {
+    let missing = r"HKLM\SOFTWARE\isobox-definitely-missing-registry-key-test";
+    assert!(registry_acl_grant_sid(missing, FAKE_SID, MappingAccess::ReadOnly).is_err());
+    assert!(registry_acl_grant_sid(r"HKCU\Software\A", FAKE_SID, MappingAccess::ReadOnly).is_err());
+    assert!(registry_acl_grant_sid(missing, "not-a-sid", MappingAccess::ReadOnly).is_err());
+    assert!(registry_acl_revoke_sid(r"HKCU\Software\A", FAKE_SID).is_err());
+    assert!(registry_acl_revoke_sid(missing, FAKE_SID).is_ok());
+    assert!(registry_sid_has_ace(r"HKCU\Software\A", FAKE_SID).is_err());
+    assert!(!registry_sid_has_ace(missing, FAKE_SID).unwrap());
 }
 
 #[test]

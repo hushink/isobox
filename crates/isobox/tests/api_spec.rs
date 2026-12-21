@@ -3,7 +3,8 @@ use isobox::box_lock::BoxLock;
 use isobox::helper::{HelperClient, HelperCommand, HelperError};
 use isobox::platform::crypto::unprotect_secret;
 use isobox::{
-    BoxId, EventKind, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, StoreError,
+    BoxId, EventKind, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, RegistryMapping,
+    StoreError,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -80,8 +81,12 @@ fn should_fail(state: &FakeState, command: &HelperCommand) -> bool {
     match command {
         HelperCommand::ProvisionBox { .. } => state.fail_provision,
         HelperCommand::ApplyNetworkPolicy { .. } => state.fail_network,
-        HelperCommand::RevokeMapping { .. } => state.fail_revoke,
-        HelperCommand::GrantMapping { .. } | HelperCommand::DeleteBox { .. } => false,
+        HelperCommand::RevokeMapping { .. } | HelperCommand::RevokeRegistryMapping { .. } => {
+            state.fail_revoke
+        }
+        HelperCommand::GrantMapping { .. }
+        | HelperCommand::GrantRegistryMapping { .. }
+        | HelperCommand::DeleteBox { .. } => false,
         HelperCommand::Batch { commands } => commands.iter().any(|c| should_fail(state, c)),
     }
 }
@@ -756,5 +761,196 @@ fn delete_box_revokes_recorded_auto_mapping_grants() {
                 if revoke_paths.iter().any(|p| p == Path::new(r"C:\Windows\System32"))
         ),
         "{cmds:?}"
+    );
+}
+
+#[test]
+fn start_session_grants_registry_mappings_and_revokes_stale_ones() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let key_a = r"HKLM\SOFTWARE\IsBoxTest\A";
+    let key_b = r"HKLM\SOFTWARE\IsBoxTest\B";
+    let registry_policy = |entries: Vec<(&str, MappingAccess)>| Policy {
+        registry_mappings: entries
+            .into_iter()
+            .map(|(key, access)| RegistryMapping {
+                key: key.to_string(),
+                access,
+            })
+            .collect(),
+        ..Policy::default()
+    };
+    let rec = api
+        .create_box(
+            "A",
+            &registry_policy(vec![(key_a, MappingAccess::ReadWrite)]),
+        )
+        .unwrap();
+    fake.clear();
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+    assert!(api.start_session(&rec.id, &spec).is_err());
+
+    let cmds = fake.commands();
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
+    let flat = flatten_commands(&cmds);
+    assert!(
+        flat.iter().any(|c| matches!(
+            c,
+            HelperCommand::GrantRegistryMapping { key, access, .. }
+                if key == key_a && *access == MappingAccess::ReadWrite
+        )),
+        "{flat:?}"
+    );
+    assert!(
+        flat.iter()
+            .any(|c| matches!(c, HelperCommand::ApplyNetworkPolicy { .. })),
+        "{flat:?}"
+    );
+    assert_eq!(
+        api.store().registry_grants(&rec.id).unwrap(),
+        vec![RegistryMapping {
+            key: key_a.to_string(),
+            access: MappingAccess::ReadWrite,
+        }]
+    );
+
+    api.save_policy(
+        &rec.id,
+        &registry_policy(vec![(key_b, MappingAccess::ReadOnly)]),
+    )
+    .unwrap();
+    fake.clear();
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    let flat = flatten_commands(&fake.commands());
+    let revoke_idx = flat
+        .iter()
+        .position(|c| matches!(c, HelperCommand::RevokeRegistryMapping { key, .. } if key == key_a))
+        .unwrap_or_else(|| panic!("missing stale registry revoke: {flat:?}"));
+    let grant_idx = flat
+        .iter()
+        .position(|c| {
+            matches!(
+                c,
+                HelperCommand::GrantRegistryMapping { key, access, .. }
+                    if key == key_b && *access == MappingAccess::ReadOnly
+            )
+        })
+        .unwrap_or_else(|| panic!("missing registry grant: {flat:?}"));
+    assert!(
+        revoke_idx < grant_idx,
+        "stale registry revoke must precede new grant: {flat:?}"
+    );
+    assert_eq!(
+        api.store().registry_grants(&rec.id).unwrap(),
+        vec![RegistryMapping {
+            key: key_b.to_string(),
+            access: MappingAccess::ReadOnly,
+        }]
+    );
+}
+
+#[test]
+fn start_session_tracks_registry_grants_after_failed_batch() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let key = r"HKLM\SOFTWARE\IsBoxTest\Tracked";
+    let policy = Policy {
+        registry_mappings: vec![RegistryMapping {
+            key: key.to_string(),
+            access: MappingAccess::ReadOnly,
+        }],
+        ..Policy::default()
+    };
+    let rec = api.create_box("A", &policy).unwrap();
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+
+    fake.set_fail_network(true);
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    assert_eq!(
+        api.store().registry_grants(&rec.id).unwrap(),
+        vec![RegistryMapping {
+            key: key.to_string(),
+            access: MappingAccess::ReadOnly,
+        }],
+        "a partially applied batch must keep registry grants recorded for cleanup"
+    );
+
+    fake.set_fail_network(false);
+    fake.clear();
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    let flat = flatten_commands(&fake.commands());
+    assert!(
+        flat.iter().any(|c| matches!(
+            c,
+            HelperCommand::GrantRegistryMapping { key: k, .. } if k == key
+        )),
+        "{flat:?}"
+    );
+}
+
+#[test]
+fn delete_box_revokes_policy_and_recorded_registry_mappings() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let recorded_key = r"HKLM\SOFTWARE\IsBoxTest\Recorded";
+    let alias_key = r"HKEY_LOCAL_MACHINE\software\isboxtest\recorded";
+    let other_key = r"HKLM\SOFTWARE\IsBoxTest\Other";
+    let policy = Policy {
+        registry_mappings: vec![RegistryMapping {
+            key: recorded_key.to_string(),
+            access: MappingAccess::ReadOnly,
+        }],
+        ..Policy::default()
+    };
+    let rec = api.create_box("A", &policy).unwrap();
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+    assert!(api.start_session(&rec.id, &spec).is_err());
+
+    api.save_policy(
+        &rec.id,
+        &Policy {
+            registry_mappings: vec![
+                RegistryMapping {
+                    key: alias_key.to_string(),
+                    access: MappingAccess::ReadOnly,
+                },
+                RegistryMapping {
+                    key: other_key.to_string(),
+                    access: MappingAccess::ReadWrite,
+                },
+            ],
+            ..Policy::default()
+        },
+    )
+    .unwrap();
+    fake.clear();
+
+    api.delete_box(&rec.id).unwrap();
+    let cmds = fake.commands();
+    assert_eq!(cmds.len(), 1, "{cmds:?}");
+    let HelperCommand::DeleteBox {
+        revoke_registry_keys,
+        ..
+    } = &cmds[0]
+    else {
+        panic!("expected DeleteBox, got {:?}", cmds[0]);
+    };
+    assert_eq!(
+        revoke_registry_keys.len(),
+        2,
+        "alias/case duplicate must be collapsed: {revoke_registry_keys:?}"
+    );
+    assert!(
+        revoke_registry_keys
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(alias_key)),
+        "{revoke_registry_keys:?}"
+    );
+    assert!(
+        revoke_registry_keys.iter().any(|k| k == other_key),
+        "{revoke_registry_keys:?}"
     );
 }

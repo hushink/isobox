@@ -37,6 +37,15 @@ fn grants_path_and_default_root() {
 }
 
 #[test]
+fn registry_grants_path_is_per_box() {
+    let (layout, id) = layout();
+    assert_eq!(
+        layout.registry_grants_path(&id),
+        layout.box_dir(&id).join("registry_grants.json")
+    );
+}
+
+#[test]
 fn snapshot_names_are_validated() {
     let (layout, id) = layout();
     assert!(layout.snapshot_dir(&id, "s1").is_ok());

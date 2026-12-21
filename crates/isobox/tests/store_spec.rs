@@ -1,6 +1,6 @@
 use isobox::{
-    BoxId, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, Store, StoreError,
-    UiRestrictions,
+    BoxId, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, RegistryMapping, Store,
+    StoreError, UiRestrictions,
 };
 use std::path::PathBuf;
 
@@ -235,4 +235,36 @@ fn writes_replace_files_without_leaving_temp_files() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(!name.contains(".tmp-"), "temp file left behind: {name}");
     }
+}
+
+#[test]
+fn registry_grants_roundtrip_and_persist() {
+    let tmp = TempRoot::new();
+    let store = tmp.store();
+    let rec = store.create("A", &Policy::default()).unwrap();
+    assert!(store.registry_grants(&rec.id).unwrap().is_empty());
+
+    let grants = vec![
+        RegistryMapping {
+            key: r"HKLM\SOFTWARE\IsBoxTest\One".to_string(),
+            access: MappingAccess::ReadOnly,
+        },
+        RegistryMapping {
+            key: r"HKLM\SOFTWARE\IsBoxTest\Two".to_string(),
+            access: MappingAccess::ReadWrite,
+        },
+    ];
+    store.save_registry_grants(&rec.id, &grants).unwrap();
+    assert_eq!(store.registry_grants(&rec.id).unwrap(), grants);
+    assert_eq!(Store::new(&tmp.0).registry_grants(&rec.id).unwrap(), grants);
+    for entry in std::fs::read_dir(store.layout().box_dir(&rec.id)).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".tmp-"), "temp file left behind: {name}");
+    }
+
+    let missing = BoxId::parse("ibx_0123456789ab").unwrap();
+    assert!(matches!(
+        store.save_registry_grants(&missing, &grants),
+        Err(StoreError::NotFound(_))
+    ));
 }

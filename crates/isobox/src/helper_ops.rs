@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE, HLOCAL, LocalFree,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_PATH_NOT_FOUND, HANDLE,
+    HLOCAL, LocalFree,
 };
 use windows::Win32::NetworkManagement::NetManagement::{
     LOCALGROUP_MEMBERS_INFO_3, NERR_Success, NERR_UserExists, NERR_UserNotFound,
@@ -35,16 +36,19 @@ use windows::Win32::Security::Authorization::{
     TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows::Win32::Security::{
-    ACE_FLAGS, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorLength,
-    LookupAccountNameW, LookupAccountSidW, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID,
-    SID_NAME_USE, SUB_CONTAINERS_AND_OBJECTS_INHERIT, TOKEN_QUERY,
+    ACE_FLAGS, ACE_REVISION, ACL, ACL_REVISION, AddAccessAllowedAceEx, AddAccessDeniedAceEx,
+    AddAce, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorLength, InitializeAcl, InitializeSecurityDescriptor, LookupAccountNameW,
+    LookupAccountSidW, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR,
+    SID_NAME_USE, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SetSecurityDescriptorDacl, TOKEN_QUERY,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetKeySecurity, RegOpenKeyExW,
+    RegSetKeySecurity, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -111,6 +115,18 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             let sid = lookup_account_sid(box_id.as_str())?;
             acl_revoke_sid(host_path, &sid)
         }
+        HelperCommand::GrantRegistryMapping {
+            box_id,
+            key,
+            access,
+        } => {
+            let sid = lookup_account_sid(box_id.as_str())?;
+            registry_acl_grant_sid(key, &sid, *access)
+        }
+        HelperCommand::RevokeRegistryMapping { box_id, key } => {
+            let sid = lookup_account_sid(box_id.as_str())?;
+            registry_acl_revoke_sid(key, &sid)
+        }
         HelperCommand::ApplyNetworkPolicy { box_id, policy } => {
             apply_network_policy(box_id, policy)
         }
@@ -118,6 +134,7 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             box_id,
             box_dir,
             revoke_paths,
+            revoke_registry_keys,
         } => {
             // All mapping ACLs must be revoked before the box and account are
             // removed; otherwise the SID ACEs would be orphaned with no way
@@ -127,6 +144,11 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
                 for path in revoke_paths {
                     if let Err(e) = acl_revoke_sid(path, &sid) {
                         errors.push(format!("revoke {}: {e}", path.display()));
+                    }
+                }
+                for key in revoke_registry_keys {
+                    if let Err(e) = registry_acl_revoke_sid(key, &sid) {
+                        errors.push(format!("revoke {}: {e}", key));
                     }
                 }
                 if !errors.is_empty() {
@@ -1086,6 +1108,328 @@ pub fn sid_has_ace(path: &Path, sid: &str) -> Result<bool, String> {
         LocalFree(Some(HLOCAL(sd.0)));
     }
     found
+}
+
+// ---- Registry ACL manipulation ----
+
+const REG_KEY_READ: u32 = 0x0002_0019; // KEY_READ
+const REG_WRITE_MASK: u32 = 0x0000_0002 // KEY_SET_VALUE
+    | 0x0000_0004 // KEY_CREATE_SUB_KEY
+    | 0x0000_0020 // KEY_CREATE_LINK
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000; // WRITE_OWNER
+const REG_WRITE_DETECT_MASK: u32 = REG_WRITE_MASK | 0x4000_0000 | 0x1000_0000;
+const REG_WRITE_DAC_RIGHT: u32 = 0x0004_0000;
+
+struct OwnedHkey(HKEY);
+
+impl Drop for OwnedHkey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn try_open_hklm_key(key: &str, write_dac: bool) -> Result<Option<OwnedHkey>, String> {
+    let subkey = crate::registry::parse_hklm_subkey(key).map_err(|e| e.to_string())?;
+    let subkey_w = to_wide(subkey);
+    let mut hkey = HKEY::default();
+    let mut access = REG_KEY_READ;
+    if write_dac {
+        access |= REG_WRITE_DAC_RIGHT;
+    }
+    let err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            None,
+            REG_SAM_FLAGS(access),
+            &mut hkey,
+        )
+    };
+    if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+        return Ok(None);
+    }
+    if err.is_err() {
+        return Err(format!("RegOpenKeyExW({key}) failed: {}", err.0));
+    }
+    Ok(Some(OwnedHkey(hkey)))
+}
+
+fn open_hklm_key(key: &str, write_dac: bool) -> Result<OwnedHkey, String> {
+    try_open_hklm_key(key, write_dac)?.ok_or_else(|| format!("registry key not found: {key}"))
+}
+
+struct KeySecurity {
+    _buf: Vec<u64>,
+    present: bool,
+    dacl: *mut ACL,
+}
+
+impl KeySecurity {
+    fn read(hkey: HKEY, key: &str) -> Result<Self, String> {
+        let mut size = 0u32;
+        unsafe {
+            let err = RegGetKeySecurity(hkey, DACL_SECURITY_INFORMATION, None, &mut size);
+            if err != ERROR_INSUFFICIENT_BUFFER {
+                return Err(format!(
+                    "RegGetKeySecurity({key}) size query failed: {}",
+                    err.0
+                ));
+            }
+        }
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let mut got = size;
+        let err = unsafe {
+            RegGetKeySecurity(
+                hkey,
+                DACL_SECURITY_INFORMATION,
+                Some(PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as *mut c_void)),
+                &mut got,
+            )
+        };
+        if err.is_err() {
+            return Err(format!("RegGetKeySecurity({key}) failed: {}", err.0));
+        }
+        let mut present = windows::core::BOOL(0);
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut defaulted = windows::core::BOOL(0);
+        let sd = PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as *mut c_void);
+        unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) }
+            .map_err(|e| format!("GetSecurityDescriptorDacl({key}) failed: {e}"))?;
+        Ok(KeySecurity {
+            _buf: buf,
+            present: present.as_bool(),
+            dacl,
+        })
+    }
+
+    fn dacl(&self) -> Option<*const ACL> {
+        if self.present && !self.dacl.is_null() {
+            Some(self.dacl as *const ACL)
+        } else {
+            None
+        }
+    }
+}
+
+fn registry_sid_allow_masks(hkey: HKEY, key: &str, sid: &str) -> Result<Vec<u32>, String> {
+    let mut candidates = vec![OwnedSid::parse(sid)?];
+    for extra in WELL_KNOWN_ACCOUNT_SIDS {
+        if let Ok(known) = OwnedSid::parse(extra) {
+            candidates.push(known);
+        }
+    }
+    let security = KeySecurity::read(hkey, key)?;
+    let Some(dacl) = security.dacl() else {
+        return Ok(Vec::new());
+    };
+    let mut masks = Vec::new();
+    let ace_count = unsafe { (*dacl).AceCount } as u32;
+    for index in 0..ace_count {
+        let mut ace: *mut c_void = ptr::null_mut();
+        unsafe { GetAce(dacl, index, &mut ace) }.map_err(|e| format!("GetAce: {e}"))?;
+        let bytes = ace as *const u8;
+        if unsafe { *bytes } != 0 {
+            continue;
+        }
+        let ace_flags = unsafe { *bytes.add(1) };
+        let ace_sid = unsafe { PSID(bytes.add(8) as *mut c_void) };
+        // Explicit ACEs for the sandbox SID are replaced on every apply; only
+        // baseline rights from groups/inheritance matter for deciding what
+        // explicit grants or denies are still needed.
+        if ace_flags & 0x10 == 0 && unsafe { EqualSid(ace_sid, candidates[0].0) }.is_ok() {
+            continue;
+        }
+        if candidates
+            .iter()
+            .any(|c| unsafe { EqualSid(ace_sid, c.0) }.is_ok())
+        {
+            let mask = u32::from_le_bytes(unsafe {
+                [*bytes.add(4), *bytes.add(5), *bytes.add(6), *bytes.add(7)]
+            });
+            masks.push(mask);
+        }
+    }
+    Ok(masks)
+}
+
+fn registry_explicit_ace_present(hkey: HKEY, key: &str, target: &OwnedSid) -> Result<bool, String> {
+    let security = KeySecurity::read(hkey, key)?;
+    let Some(dacl) = security.dacl() else {
+        return Ok(false);
+    };
+    let ace_count = unsafe { (*dacl).AceCount } as u32;
+    for index in 0..ace_count {
+        let mut ace: *mut c_void = ptr::null_mut();
+        unsafe { GetAce(dacl, index, &mut ace) }.map_err(|e| format!("GetAce: {e}"))?;
+        let bytes = ace as *const u8;
+        let ace_type = unsafe { *bytes };
+        let ace_flags = unsafe { *bytes.add(1) };
+        if matches!(ace_type, 0 | 1) && ace_flags & 0x10 == 0 {
+            let ace_sid = unsafe { PSID(bytes.add(8) as *mut c_void) };
+            if unsafe { EqualSid(ace_sid, target.0) }.is_ok() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn registry_rewrite_dacl(
+    hkey: &OwnedHkey,
+    key: &str,
+    sid: &str,
+    deny: Option<(u32, ACE_FLAGS)>,
+    allow: Option<(u32, ACE_FLAGS)>,
+) -> Result<(), String> {
+    let target = OwnedSid::parse(sid)?;
+    let security = KeySecurity::read(hkey.0, key)?;
+    // Build the updated DACL explicitly: SetEntriesInAclW's REVOKE_ACCESS
+    // drops allow ACEs but can leave an explicit deny ACE for the same
+    // trustee behind, which would survive revocation.
+    let old_dacl = security.dacl();
+    let old_size = old_dacl
+        .map(|d| unsafe { (*d).AclSize } as usize)
+        .unwrap_or(0);
+    let sid_len = unsafe { GetLengthSid(target.0) } as usize;
+    let added = deny.iter().count() + allow.iter().count();
+    let max_size = (old_size + added * (8 + sid_len) + 8 + 3) & !3;
+    let mut buf = vec![0u32; max_size.div_ceil(4)];
+    let acl = buf.as_mut_ptr() as *mut ACL;
+    let revision = old_dacl
+        .map(|d| ACE_REVISION(unsafe { (*d).AclRevision } as u32))
+        .filter(|r| *r == ACL_REVISION || *r == ACE_REVISION(4))
+        .unwrap_or(ACL_REVISION);
+    unsafe {
+        InitializeAcl(acl, max_size as u32, revision)
+            .map_err(|e| format!("InitializeAcl({key}): {e}"))?;
+        if let Some((mask, inheritance)) = deny {
+            AddAccessDeniedAceEx(acl, revision, inheritance, mask, target.0)
+                .map_err(|e| format!("AddAccessDeniedAceEx({key}): {e}"))?;
+        }
+        if let Some((mask, inheritance)) = allow {
+            AddAccessAllowedAceEx(acl, revision, inheritance, mask, target.0)
+                .map_err(|e| format!("AddAccessAllowedAceEx({key}): {e}"))?;
+        }
+        if let Some(dacl) = old_dacl {
+            let ace_count = (*dacl).AceCount as u32;
+            for index in 0..ace_count {
+                let mut ace: *mut c_void = ptr::null_mut();
+                GetAce(dacl, index, &mut ace).map_err(|e| format!("GetAce: {e}"))?;
+                let bytes = ace as *const u8;
+                let ace_type = *bytes;
+                let ace_flags = *bytes.add(1);
+                let ace_size = u16::from_le_bytes([*bytes.add(2), *bytes.add(3)]) as u32;
+                let is_target_explicit = matches!(ace_type, 0 | 1)
+                    && (ace_flags & 0x10 == 0)
+                    && EqualSid(PSID(bytes.add(8) as *mut c_void), target.0).is_ok();
+                if is_target_explicit {
+                    continue;
+                }
+                AddAce(acl, revision, u32::MAX, ace, ace_size)
+                    .map_err(|e| format!("AddAce({key}): {e}"))?;
+            }
+        }
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let sd_ptr = PSECURITY_DESCRIPTOR(&mut sd as *mut SECURITY_DESCRIPTOR as *mut c_void);
+        InitializeSecurityDescriptor(sd_ptr, 1)
+            .map_err(|e| format!("InitializeSecurityDescriptor({key}): {e}"))?;
+        SetSecurityDescriptorDacl(sd_ptr, true, Some(acl as *const ACL), false)
+            .map_err(|e| format!("SetSecurityDescriptorDacl({key}): {e}"))?;
+        let err = RegSetKeySecurity(hkey.0, DACL_SECURITY_INFORMATION, sd_ptr);
+        if err.is_err() {
+            return Err(format!("RegSetKeySecurity({key}) failed: {}", err.0));
+        }
+    }
+    Ok(())
+}
+
+pub fn registry_acl_grant_sid(key: &str, sid: &str, access: MappingAccess) -> Result<(), String> {
+    crate::registry::validate_registry_key(key).map_err(|e| e.to_string())?;
+    let _ = OwnedSid::parse(sid)?;
+    match access {
+        MappingAccess::ReadOnly => {
+            let hkey = open_hklm_key(key, false)?;
+            let masks = registry_sid_allow_masks(hkey.0, key, sid)?;
+            let has_read = masks.iter().any(|m| m & REG_KEY_READ == REG_KEY_READ);
+            let writable = masks.iter().any(|m| m & REG_WRITE_DETECT_MASK != 0);
+            let deny = writable.then_some((REG_WRITE_MASK, SUB_CONTAINERS_AND_OBJECTS_INHERIT));
+            let allow = (!has_read).then_some((REG_KEY_READ, SUB_CONTAINERS_AND_OBJECTS_INHERIT));
+            if deny.is_none()
+                && allow.is_none()
+                && !registry_explicit_ace_present_hkey(&hkey, key, sid)?
+            {
+                return Ok(());
+            }
+            let write_key = open_hklm_key(key, true)?;
+            registry_rewrite_dacl(&write_key, key, sid, deny, allow)
+        }
+        MappingAccess::ReadWrite => {
+            let result = (|| -> Result<(), String> {
+                let write_key = open_hklm_key(key, true)?;
+                registry_rewrite_dacl(
+                    &write_key,
+                    key,
+                    sid,
+                    None,
+                    Some((
+                        REG_KEY_READ | REG_WRITE_MASK,
+                        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                    )),
+                )
+            })();
+            match result {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let hkey = open_hklm_key(key, false)?;
+                    let masks = registry_sid_allow_masks(hkey.0, key, sid)?;
+                    let full = REG_KEY_READ | REG_WRITE_MASK;
+                    if masks.iter().any(|m| m & full == full) {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn registry_explicit_ace_present_hkey(
+    hkey: &OwnedHkey,
+    key: &str,
+    sid: &str,
+) -> Result<bool, String> {
+    let target = OwnedSid::parse(sid)?;
+    registry_explicit_ace_present(hkey.0, key, &target)
+}
+
+pub fn registry_acl_revoke_sid(key: &str, sid: &str) -> Result<(), String> {
+    crate::registry::validate_registry_key(key).map_err(|e| e.to_string())?;
+    let target = OwnedSid::parse(sid)?;
+    let Some(hkey) = try_open_hklm_key(key, false)? else {
+        return Ok(());
+    };
+    if !registry_explicit_ace_present(hkey.0, key, &target)? {
+        return Ok(());
+    }
+    drop(hkey);
+    let write_key = open_hklm_key(key, true)?;
+    registry_rewrite_dacl(&write_key, key, sid, None, None)
+}
+
+pub fn registry_sid_has_ace(key: &str, sid: &str) -> Result<bool, String> {
+    crate::registry::validate_registry_key(key).map_err(|e| e.to_string())?;
+    let target = OwnedSid::parse(sid)?;
+    let Some(hkey) = try_open_hklm_key(key, false)? else {
+        return Ok(false);
+    };
+    registry_explicit_ace_present(hkey.0, key, &target)
 }
 
 // ---- WFP network filtering ----

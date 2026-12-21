@@ -1,6 +1,6 @@
 use isobox::{
     Cidr, InboundPolicy, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, PolicyError,
-    ResourceLimits, UiRestrictions,
+    RegistryMapping, ResourceLimits, UiRestrictions,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -109,6 +109,7 @@ fn full_policy_toml_roundtrip() {
             host_path: PathBuf::from(r"C:\Data\Input"),
             access: MappingAccess::ReadOnly,
         }],
+        registry_mappings: Vec::new(),
         auto_read_only_exe_dir: false,
         network: isobox::NetworkPolicy {
             mode: NetworkMode::AllowList,
@@ -408,4 +409,97 @@ cidrs = ["192.168.0.0/16"]
     assert!(p.validate().is_ok());
     let roundtrip: Policy = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
     assert_eq!(roundtrip, p);
+}
+
+#[test]
+fn registry_mappings_validate_and_roundtrip() {
+    assert!(Policy::default().registry_mappings.is_empty());
+
+    let valid = Policy {
+        registry_mappings: vec![
+            RegistryMapping {
+                key: r"HKLM\SOFTWARE\IsBoxTest\One".to_string(),
+                access: MappingAccess::ReadOnly,
+            },
+            RegistryMapping {
+                key: r"HKEY_LOCAL_MACHINE\SOFTWARE\IsBoxTest\Two".to_string(),
+                access: MappingAccess::ReadWrite,
+            },
+            RegistryMapping {
+                key: r"HKLM\SOFTWARE\My Key\.NETFramework".to_string(),
+                access: MappingAccess::ReadOnly,
+            },
+        ],
+        ..Policy::default()
+    };
+    assert!(valid.validate().is_ok(), "{:?}", valid.validate());
+
+    let text = r#"
+[[registry_mappings]]
+key = 'HKLM\SOFTWARE\IsBoxTest\One'
+access = "read-only"
+
+[[registry_mappings]]
+key = 'HKLM\SOFTWARE\IsBoxTest\Two'
+access = "read-write"
+"#;
+    let p: Policy = toml::from_str(text).unwrap();
+    assert_eq!(
+        p.registry_mappings,
+        vec![
+            RegistryMapping {
+                key: r"HKLM\SOFTWARE\IsBoxTest\One".to_string(),
+                access: MappingAccess::ReadOnly,
+            },
+            RegistryMapping {
+                key: r"HKLM\SOFTWARE\IsBoxTest\Two".to_string(),
+                access: MappingAccess::ReadWrite,
+            },
+        ]
+    );
+    assert!(p.validate().is_ok());
+    let roundtrip: Policy = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+    assert_eq!(roundtrip, p);
+
+    for bad in [
+        "",
+        "HKLM",
+        r"HKLM\",
+        r"HKLM\\SOFTWARE",
+        r"HKLM\SOFTWARE\",
+        r"HKLM\\SOFTWARE\\A",
+        r"HKCU\Software\A",
+        r"HKCR\Software\A",
+        "HKLM\\SOFTWARE\\bad\nkey",
+        "HKLM\\SOFTWARE\\bad\0key",
+        r"\HKLM\SOFTWARE\A",
+        r"SOFTWARE\A",
+    ] {
+        let p = Policy {
+            registry_mappings: vec![RegistryMapping {
+                key: bad.to_string(),
+                access: MappingAccess::ReadOnly,
+            }],
+            ..Policy::default()
+        };
+        assert!(
+            matches!(p.validate(), Err(PolicyError::Registry(_))),
+            "should reject registry key {bad:?}"
+        );
+    }
+
+    let dup = Policy {
+        registry_mappings: vec![
+            RegistryMapping {
+                key: r"HKLM\SOFTWARE\IsBoxTest\Dup".to_string(),
+                access: MappingAccess::ReadOnly,
+            },
+            RegistryMapping {
+                key: r"HKEY_LOCAL_MACHINE\software\isboxtest\dup".to_string(),
+                access: MappingAccess::ReadWrite,
+            },
+        ],
+        ..Policy::default()
+    };
+    assert!(matches!(dup.validate(), Err(PolicyError::Registry(_))));
 }

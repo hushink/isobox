@@ -12,6 +12,7 @@ pub mod mapping;
 pub mod netplan;
 pub mod platform;
 pub mod policy;
+pub mod registry;
 pub mod snapshot;
 pub mod store;
 
@@ -22,6 +23,10 @@ pub use layout::{Layout, SnapshotNameError};
 pub use mapping::{MappingError, effective_mappings, validate_host_path, validate_mappings};
 pub use policy::{
     Cidr, CidrParseError, InboundPolicy, Mapping, MappingAccess, NetworkMode, NetworkPolicy,
-    Policy, PolicyError, ResourceLimits, UiRestrictions,
+    Policy, PolicyError, RegistryMapping, ResourceLimits, UiRestrictions,
+};
+pub use registry::{
+    RegistryMappingError, parse_hklm_subkey, same_registry_key, validate_registry_key,
+    validate_registry_mappings,
 };
 pub use store::{BoxRecord, Store, StoreError};

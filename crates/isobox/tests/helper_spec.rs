@@ -106,6 +106,7 @@ fn all_commands_roundtrip() {
             box_id: box_id(),
             box_dir: PathBuf::from(r"C:\isobox-root\boxes\ibx_0123456789ab"),
             revoke_paths: vec![PathBuf::from(r"C:\Data\Input")],
+            revoke_registry_keys: vec![r"HKLM\SOFTWARE\IsBoxTest\One".to_string()],
         },
         HelperCommand::Batch {
             commands: vec![
@@ -193,4 +194,30 @@ fn batch_debug_redacts_nested_password() {
     let dbg = format!("{cmd:?}");
     assert!(!dbg.contains("nested-secret"), "{dbg}");
     assert!(dbg.contains("redacted"), "{dbg}");
+}
+
+#[test]
+fn registry_mapping_commands_roundtrip() {
+    let commands = vec![
+        HelperCommand::GrantRegistryMapping {
+            box_id: box_id(),
+            key: r"HKLM\SOFTWARE\IsBoxTest\One".to_string(),
+            access: MappingAccess::ReadWrite,
+        },
+        HelperCommand::RevokeRegistryMapping {
+            box_id: box_id(),
+            key: r"HKLM\SOFTWARE\IsBoxTest\One".to_string(),
+        },
+        HelperCommand::DeleteBox {
+            box_id: box_id(),
+            box_dir: PathBuf::from(r"C:\isobox-root\boxes\ibx_0123456789ab"),
+            revoke_paths: Vec::new(),
+            revoke_registry_keys: vec![r"HKLM\SOFTWARE\IsBoxTest\One".to_string()],
+        },
+    ];
+    for command in commands {
+        let req = HelperRequest::new(NONCE.to_string(), command);
+        let line = req.to_line().unwrap();
+        assert_eq!(HelperRequest::from_line(&line).unwrap(), req);
+    }
 }
