@@ -941,3 +941,71 @@ fn session_policy_applies_memory_limit_and_clipboard_ui_restrictions() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn active_session_policy_is_frozen_and_applied_next_session() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api
+        .create_box("os-test-freeze", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ready = profile.join("ready.txt");
+    let trigger = profile.join("trigger.txt");
+    let result = profile.join("result.txt");
+    let script = format!(
+        "Set-Content -Path '{}' -Value 'ready'; $deadline=(Get-Date).AddSeconds(30); \
+         while((-not (Test-Path '{}')) -and ((Get-Date) -lt $deadline)){{Start-Sleep -Milliseconds 50}}; \
+         $c=New-Object Net.Sockets.TcpClient; \
+         try{{$c.Connect('127.0.0.1',{}); 'allowed'|Set-Content -Path '{}'}} \
+         catch{{'blocked'|Set-Content -Path '{}'}}",
+        ready.display(),
+        trigger.display(),
+        port,
+        result.display(),
+        result.display()
+    );
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let spec = StartSpec::new(ps).args(format!("-NoProfile -NonInteractive -Command \"{script}\""));
+    let session = api.start_session(&rec.id, &spec).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready.is_file(), "session script did not become ready");
+
+    let deny = Policy {
+        network: NetworkPolicy {
+            mode: NetworkMode::DenyAll,
+            cidrs: Vec::new(),
+        },
+        ..Policy::default()
+    };
+    api.save_policy(&rec.id, &deny).unwrap();
+    assert_eq!(
+        api.get_box(&rec.id).unwrap().policy.network.mode,
+        NetworkMode::DenyAll
+    );
+
+    std::fs::write(&trigger, "go").unwrap();
+    session.wait();
+    let outcome = std::fs::read_to_string(&result).unwrap_or_default();
+    assert!(
+        outcome.contains("allowed"),
+        "active session must keep the frozen allow-all policy: {outcome:?}"
+    );
+
+    assert!(
+        !probe_loopback(&api, &rec.id),
+        "deny-all saved during the previous session must apply to the next session"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
