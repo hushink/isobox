@@ -130,6 +130,24 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
         HelperCommand::ApplyNetworkPolicy { box_id, policy } => {
             apply_network_policy(box_id, policy)
         }
+        HelperCommand::ApplyVirtualizationPolicy {
+            box_id,
+            box_dir,
+            profile_dir,
+            policy,
+            mappings,
+        } => {
+            let sid = lookup_account_sid(box_id.as_str())?;
+            crate::driver::apply_virtualization_policy(
+                &crate::driver::KernelDriverClient,
+                box_id,
+                &sid,
+                box_dir,
+                profile_dir,
+                policy,
+                mappings,
+            )
+        }
         HelperCommand::DeleteBox {
             box_id,
             box_dir,
@@ -150,6 +168,11 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
                     if let Err(e) = registry_acl_revoke_sid(key, &sid) {
                         errors.push(format!("revoke {}: {e}", key));
                     }
+                }
+                if let Err(e) =
+                    crate::driver::remove_box(&crate::driver::KernelDriverClient, box_id)
+                {
+                    errors.push(format!("remove driver policy: {e}"));
                 }
                 if !errors.is_empty() {
                     return Err(errors.join("; "));

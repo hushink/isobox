@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::BoxId;
 use crate::platform::PlatformError;
-use crate::policy::{MappingAccess, NetworkPolicy};
+use crate::policy::{Mapping, MappingAccess, NetworkPolicy, VirtualizationPolicy};
 
 pub const HELPER_PROTOCOL_VERSION: u32 = 1;
 pub const HELPER_FILE_NAME: &str = "isobox-helper.exe";
@@ -102,6 +102,13 @@ pub enum HelperCommand {
         box_id: BoxId,
         policy: NetworkPolicy,
     },
+    ApplyVirtualizationPolicy {
+        box_id: BoxId,
+        box_dir: PathBuf,
+        profile_dir: PathBuf,
+        policy: VirtualizationPolicy,
+        mappings: Vec<Mapping>,
+    },
     DeleteBox {
         box_id: BoxId,
         box_dir: PathBuf,
@@ -169,6 +176,20 @@ impl fmt::Debug for HelperCommand {
                 .debug_struct("ApplyNetworkPolicy")
                 .field("box_id", box_id)
                 .field("policy", policy)
+                .finish(),
+            HelperCommand::ApplyVirtualizationPolicy {
+                box_id,
+                box_dir,
+                profile_dir,
+                policy,
+                mappings,
+            } => f
+                .debug_struct("ApplyVirtualizationPolicy")
+                .field("box_id", box_id)
+                .field("box_dir", box_dir)
+                .field("profile_dir", profile_dir)
+                .field("policy", policy)
+                .field("mappings", mappings)
                 .finish(),
             HelperCommand::DeleteBox {
                 box_id,

@@ -3,6 +3,7 @@
 pub mod api;
 pub mod box_lock;
 pub mod c_abi;
+pub mod driver;
 pub mod elevated_helper;
 pub mod event;
 pub mod helper;
@@ -24,7 +25,7 @@ pub use layout::{Layout, SnapshotNameError};
 pub use mapping::{MappingError, effective_mappings, validate_host_path, validate_mappings};
 pub use policy::{
     Cidr, CidrParseError, InboundPolicy, Mapping, MappingAccess, NetworkMode, NetworkPolicy,
-    Policy, PolicyError, RegistryMapping, ResourceLimits, UiRestrictions,
+    Policy, PolicyError, RegistryMapping, ResourceLimits, UiRestrictions, VirtualizationPolicy,
 };
 pub use registry::{
     RegistryMappingError, parse_hklm_subkey, same_registry_key, validate_registry_key,

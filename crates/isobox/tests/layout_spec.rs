@@ -46,6 +46,15 @@ fn registry_grants_path_is_per_box() {
 }
 
 #[test]
+fn virtualization_state_path_is_per_box() {
+    let (layout, id) = layout();
+    assert_eq!(
+        layout.virtualization_state_path(&id),
+        layout.box_dir(&id).join("virtualization.json")
+    );
+}
+
+#[test]
 fn snapshot_names_are_validated() {
     let (layout, id) = layout();
     assert!(layout.snapshot_dir(&id, "s1").is_ok());

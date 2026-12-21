@@ -335,6 +335,8 @@ impl Isobox {
         let previous = self.store.mapping_grants(id)?;
         let registry_mappings = policy.registry_mappings.clone();
         let previous_registry = self.store.registry_grants(id)?;
+        let previous_virtualization = self.store.virtualization_active(id)?;
+        let apply_virtualization = policy.virtualization.files || previous_virtualization;
         // One elevated helper invocation (one UAC prompt): revoke ACLs for
         // stale mappings, grant the effective mappings, and re-apply the
         // network policy in case it changed while a previous session held
@@ -380,6 +382,15 @@ impl Isobox {
             box_id: id.clone(),
             policy: policy.network.clone(),
         });
+        if apply_virtualization {
+            commands.push(HelperCommand::ApplyVirtualizationPolicy {
+                box_id: id.clone(),
+                box_dir: layout.box_dir(id),
+                profile_dir: layout.profile_dir(id),
+                policy: policy.virtualization.clone(),
+                mappings: mappings.clone(),
+            });
+        }
         if let Err(e) = self.execute_batch(commands) {
             // A failed batch may have applied some grants before stopping;
             // record the union of previous and attempted mappings so any
@@ -404,10 +415,17 @@ impl Isobox {
                 }
             }
             let _ = self.store.save_registry_grants(id, &tracked_registry);
+            if apply_virtualization {
+                let _ = self.store.set_virtualization_active(id, true);
+            }
             return Err(e);
         }
         self.store.save_mapping_grants(id, &mappings)?;
         self.store.save_registry_grants(id, &registry_mappings)?;
+        if apply_virtualization {
+            self.store
+                .set_virtualization_active(id, policy.virtualization.files)?;
+        }
 
         let profile_dir = layout.profile_dir(id);
         let env = merge_env(&[

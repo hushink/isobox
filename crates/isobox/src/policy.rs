@@ -17,6 +17,7 @@ pub struct Policy {
     pub registry_mappings: Vec<RegistryMapping>,
     pub auto_read_only_exe_dir: bool,
     pub network: NetworkPolicy,
+    pub virtualization: VirtualizationPolicy,
     pub limits: ResourceLimits,
     pub env: BTreeMap<String, String>,
     pub ui_restrictions: UiRestrictions,
@@ -29,6 +30,7 @@ impl Default for Policy {
             registry_mappings: Vec::new(),
             auto_read_only_exe_dir: true,
             network: NetworkPolicy::default(),
+            virtualization: VirtualizationPolicy::default(),
             limits: ResourceLimits::default(),
             env: BTreeMap::new(),
             ui_restrictions: UiRestrictions::default(),
@@ -108,6 +110,14 @@ pub struct Mapping {
 pub struct RegistryMapping {
     pub key: String,
     pub access: MappingAccess,
+}
+
+/// Optional kernel-driver backed capabilities. Disabled by default; enabling
+/// file virtualization requires the optional isobox driver to be installed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VirtualizationPolicy {
+    pub files: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

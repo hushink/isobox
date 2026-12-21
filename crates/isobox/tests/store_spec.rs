@@ -268,3 +268,27 @@ fn registry_grants_roundtrip_and_persist() {
         Err(StoreError::NotFound(_))
     ));
 }
+
+#[test]
+fn virtualization_active_defaults_false_and_persists() {
+    let tmp = TempRoot::new();
+    let store = tmp.store();
+    let rec = store.create("A", &Policy::default()).unwrap();
+    assert!(!store.virtualization_active(&rec.id).unwrap());
+
+    store.set_virtualization_active(&rec.id, true).unwrap();
+    assert!(store.virtualization_active(&rec.id).unwrap());
+    assert!(Store::new(&tmp.0).virtualization_active(&rec.id).unwrap());
+    store.set_virtualization_active(&rec.id, false).unwrap();
+    assert!(!store.virtualization_active(&rec.id).unwrap());
+
+    let missing = BoxId::parse("ibx_0123456789ab").unwrap();
+    assert!(matches!(
+        store.set_virtualization_active(&missing, true),
+        Err(StoreError::NotFound(_))
+    ));
+    for entry in std::fs::read_dir(store.layout().box_dir(&rec.id)).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".tmp-"), "temp file left behind: {name}");
+    }
+}

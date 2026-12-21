@@ -1,0 +1,345 @@
+//! Optional kernel-driver control protocol (v2). The driver is an optional
+//! component: when it is missing, policies that do not require it keep working
+//! with v1 semantics, while policies requesting virtualization fail closed.
+
+use std::ffi::c_void;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE, HANDLE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::core::PCWSTR;
+
+use crate::id::BoxId;
+use crate::policy::{Mapping, MappingAccess, VirtualizationPolicy};
+
+pub const DRIVER_PROTOCOL_VERSION: u32 = 1;
+pub const DRIVER_DEVICE_PATH: &str = r"\\.\IsoboxControl";
+
+const FILE_DEVICE_UNKNOWN: u32 = 0x22;
+const FILE_WRITE_DATA_ACCESS: u32 = 0x2;
+const METHOD_BUFFERED: u32 = 0;
+
+const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
+    (device_type << 16) | (access << 14) | (function << 2) | method
+}
+
+pub const IOCTL_ISOBOX_SET_BOX_POLICY: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x801,
+    METHOD_BUFFERED,
+    FILE_WRITE_DATA_ACCESS,
+);
+pub const IOCTL_ISOBOX_REMOVE_BOX: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x802,
+    METHOD_BUFFERED,
+    FILE_WRITE_DATA_ACCESS,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverError {
+    Unavailable(String),
+    Rejected(String),
+    Protocol(String),
+}
+
+impl fmt::Display for DriverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DriverError::Unavailable(msg) => write!(f, "kernel driver unavailable: {msg}"),
+            DriverError::Rejected(msg) => write!(f, "kernel driver rejected request: {msg}"),
+            DriverError::Protocol(msg) => write!(f, "kernel driver protocol error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DriverError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverBoxPolicy {
+    pub box_id: BoxId,
+    pub sid: String,
+    pub box_dir: PathBuf,
+    pub profile_dir: PathBuf,
+    pub files_enabled: bool,
+    pub mappings: Vec<Mapping>,
+}
+
+pub trait DriverClient {
+    fn set_box_policy(&self, policy: &DriverBoxPolicy) -> Result<(), DriverError>;
+    fn remove_box(&self, box_id: &BoxId) -> Result<(), DriverError>;
+}
+
+fn write_u32(buf: &mut Vec<u8>, value: u32) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_utf16_string(buf: &mut Vec<u8>, value: &str) {
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let byte_len = (units.len() * 2) as u32;
+    write_u32(buf, byte_len);
+    for unit in units {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+}
+
+fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32, DriverError> {
+    let end = pos
+        .checked_add(4)
+        .ok_or_else(|| DriverError::Protocol("offset overflow".to_string()))?;
+    if end > buf.len() {
+        return Err(DriverError::Protocol("truncated u32".to_string()));
+    }
+    let value = u32::from_le_bytes(buf[*pos..end].try_into().expect("four bytes"));
+    *pos = end;
+    Ok(value)
+}
+
+fn read_utf16_string(buf: &[u8], pos: &mut usize) -> Result<String, DriverError> {
+    let byte_len = read_u32(buf, pos)? as usize;
+    if !byte_len.is_multiple_of(2) {
+        return Err(DriverError::Protocol(
+            "UTF-16 string byte length must be even".to_string(),
+        ));
+    }
+    let end = pos
+        .checked_add(byte_len)
+        .ok_or_else(|| DriverError::Protocol("offset overflow".to_string()))?;
+    if end > buf.len() {
+        return Err(DriverError::Protocol("truncated string".to_string()));
+    }
+    let units: Vec<u16> = buf[*pos..end]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    *pos = end;
+    String::from_utf16(&units)
+        .map_err(|_| DriverError::Protocol("invalid UTF-16 string".to_string()))
+}
+
+pub fn encode_box_policy(policy: &DriverBoxPolicy) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, DRIVER_PROTOCOL_VERSION);
+    write_u32(&mut buf, u32::from(policy.files_enabled));
+    write_utf16_string(&mut buf, &policy.sid);
+    write_utf16_string(&mut buf, policy.box_id.as_str());
+    write_utf16_string(&mut buf, &policy.box_dir.to_string_lossy());
+    write_utf16_string(&mut buf, &policy.profile_dir.to_string_lossy());
+    write_u32(&mut buf, policy.mappings.len() as u32);
+    for mapping in &policy.mappings {
+        write_u32(&mut buf, matching_access_code(mapping.access));
+        write_utf16_string(&mut buf, &mapping.host_path.to_string_lossy());
+    }
+    buf
+}
+
+pub fn decode_box_policy(buf: &[u8]) -> Result<DriverBoxPolicy, DriverError> {
+    let mut pos = 0;
+    let version = read_u32(buf, &mut pos)?;
+    if version != DRIVER_PROTOCOL_VERSION {
+        return Err(DriverError::Protocol(format!(
+            "unsupported version {version}"
+        )));
+    }
+    let flags = read_u32(buf, &mut pos)?;
+    if flags & !1 != 0 {
+        return Err(DriverError::Protocol(format!("unknown flags 0x{flags:x}")));
+    }
+    let sid = read_utf16_string(buf, &mut pos)?;
+    let box_id_raw = read_utf16_string(buf, &mut pos)?;
+    let box_id = BoxId::parse(&box_id_raw)
+        .map_err(|e| DriverError::Protocol(format!("invalid box_id: {e}")))?;
+    let box_dir = PathBuf::from(read_utf16_string(buf, &mut pos)?);
+    let profile_dir = PathBuf::from(read_utf16_string(buf, &mut pos)?);
+    let mapping_count = read_u32(buf, &mut pos)?;
+    if mapping_count > 1_000_000 {
+        return Err(DriverError::Protocol(format!(
+            "unreasonable mapping count {mapping_count}"
+        )));
+    }
+    let mut mappings = Vec::with_capacity(mapping_count as usize);
+    for _ in 0..mapping_count {
+        let access = decode_matching_access(read_u32(buf, &mut pos)?)?;
+        let host_path = PathBuf::from(read_utf16_string(buf, &mut pos)?);
+        mappings.push(Mapping { host_path, access });
+    }
+    if pos != buf.len() {
+        return Err(DriverError::Protocol("trailing bytes".to_string()));
+    }
+    Ok(DriverBoxPolicy {
+        box_id,
+        sid,
+        box_dir,
+        profile_dir,
+        files_enabled: flags & 1 != 0,
+        mappings,
+    })
+}
+
+fn matching_access_code(access: MappingAccess) -> u32 {
+    match access {
+        MappingAccess::ReadOnly => 0,
+        MappingAccess::ReadWrite => 1,
+    }
+}
+
+fn decode_matching_access(code: u32) -> Result<MappingAccess, DriverError> {
+    match code {
+        0 => Ok(MappingAccess::ReadOnly),
+        1 => Ok(MappingAccess::ReadWrite),
+        other => Err(DriverError::Protocol(format!(
+            "invalid mapping access {other}"
+        ))),
+    }
+}
+
+pub fn encode_remove_box(box_id: &BoxId) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, DRIVER_PROTOCOL_VERSION);
+    write_utf16_string(&mut buf, box_id.as_str());
+    buf
+}
+
+pub fn decode_remove_box(buf: &[u8]) -> Result<BoxId, DriverError> {
+    let mut pos = 0;
+    let version = read_u32(buf, &mut pos)?;
+    if version != DRIVER_PROTOCOL_VERSION {
+        return Err(DriverError::Protocol(format!(
+            "unsupported version {version}"
+        )));
+    }
+    let raw = read_utf16_string(buf, &mut pos)?;
+    let box_id =
+        BoxId::parse(&raw).map_err(|e| DriverError::Protocol(format!("invalid box_id: {e}")))?;
+    if pos != buf.len() {
+        return Err(DriverError::Protocol("trailing bytes".to_string()));
+    }
+    Ok(box_id)
+}
+
+/// Apply the optional driver policy for a session. Disabling is a no-op when
+/// the driver is not installed; enabling fails closed so a policy requesting
+/// virtualization can never silently run with weaker v1 semantics.
+pub fn apply_virtualization_policy(
+    client: &dyn DriverClient,
+    box_id: &BoxId,
+    sid: &str,
+    box_dir: &Path,
+    profile_dir: &Path,
+    policy: &VirtualizationPolicy,
+    mappings: &[Mapping],
+) -> Result<(), String> {
+    if policy.files {
+        let request = DriverBoxPolicy {
+            box_id: box_id.clone(),
+            sid: sid.to_owned(),
+            box_dir: box_dir.to_path_buf(),
+            profile_dir: profile_dir.to_path_buf(),
+            files_enabled: true,
+            mappings: mappings.to_vec(),
+        };
+        client.set_box_policy(&request).map_err(|e| e.to_string())
+    } else {
+        match client.remove_box(box_id) {
+            Ok(()) | Err(DriverError::Unavailable(_)) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Best-effort cleanup on box deletion; a missing driver has nothing to clean.
+pub fn remove_box(client: &dyn DriverClient, box_id: &BoxId) -> Result<(), String> {
+    match client.remove_box(box_id) {
+        Ok(()) | Err(DriverError::Unavailable(_)) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+struct DriverHandle(HANDLE);
+
+impl Drop for DriverHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn win32_code(err: &windows::core::Error) -> u32 {
+    let code = err.code().0 as u32;
+    if code & 0xFFFF_0000 == 0x8007_0000 {
+        code & 0xFFFF
+    } else {
+        code
+    }
+}
+
+fn open_driver() -> Result<DriverHandle, DriverError> {
+    let wide: Vec<u16> = DRIVER_DEVICE_PATH
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| {
+        let code = win32_code(&e);
+        if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 {
+            DriverError::Unavailable(format!("{DRIVER_DEVICE_PATH} not found"))
+        } else {
+            DriverError::Rejected(format!("open {DRIVER_DEVICE_PATH}: {e}"))
+        }
+    })?;
+    Ok(DriverHandle(handle))
+}
+
+fn send_ioctl(ioctl: u32, payload: &[u8]) -> Result<(), DriverError> {
+    let handle = open_driver()?;
+    let mut returned = 0u32;
+    let ptr = if payload.is_empty() {
+        None
+    } else {
+        Some(payload.as_ptr() as *const c_void)
+    };
+    unsafe {
+        DeviceIoControl(
+            handle.0,
+            ioctl,
+            ptr,
+            payload.len() as u32,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .map_err(|e| DriverError::Rejected(format!("DeviceIoControl(0x{ioctl:08x}): {e}")))
+}
+
+pub struct KernelDriverClient;
+
+impl DriverClient for KernelDriverClient {
+    fn set_box_policy(&self, policy: &DriverBoxPolicy) -> Result<(), DriverError> {
+        send_ioctl(IOCTL_ISOBOX_SET_BOX_POLICY, &encode_box_policy(policy))
+    }
+
+    fn remove_box(&self, box_id: &BoxId) -> Result<(), DriverError> {
+        send_ioctl(IOCTL_ISOBOX_REMOVE_BOX, &encode_remove_box(box_id))
+    }
+}

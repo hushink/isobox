@@ -1,5 +1,5 @@
 use isobox::{
-    BoxId, MappingAccess, NetworkMode, NetworkPolicy,
+    BoxId, Mapping, MappingAccess, NetworkMode, NetworkPolicy, VirtualizationPolicy,
     helper::{
         HELPER_FILE_NAME, HELPER_PROTOCOL_VERSION, HelperCommand, HelperPathError,
         HelperProtocolError, HelperRequest, HelperResponse, is_valid_nonce, resolve_helper_path,
@@ -220,4 +220,21 @@ fn registry_mapping_commands_roundtrip() {
         let line = req.to_line().unwrap();
         assert_eq!(HelperRequest::from_line(&line).unwrap(), req);
     }
+}
+
+#[test]
+fn virtualization_policy_command_roundtrip() {
+    let command = HelperCommand::ApplyVirtualizationPolicy {
+        box_id: box_id(),
+        box_dir: PathBuf::from(r"C:\isobox-root\boxes\ibx_0123456789ab"),
+        profile_dir: PathBuf::from(r"C:\isobox-root\boxes\ibx_0123456789ab\profile"),
+        policy: VirtualizationPolicy { files: true },
+        mappings: vec![Mapping {
+            host_path: PathBuf::from(r"C:\Data\Input"),
+            access: MappingAccess::ReadOnly,
+        }],
+    };
+    let req = HelperRequest::new(NONCE.to_string(), command);
+    let line = req.to_line().unwrap();
+    assert_eq!(HelperRequest::from_line(&line).unwrap(), req);
 }

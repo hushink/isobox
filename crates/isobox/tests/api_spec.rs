@@ -4,7 +4,7 @@ use isobox::helper::{HelperClient, HelperCommand, HelperError};
 use isobox::platform::crypto::unprotect_secret;
 use isobox::{
     BoxId, EventKind, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, RegistryMapping,
-    StoreError,
+    StoreError, VirtualizationPolicy,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,6 +36,7 @@ struct FakeState {
     fail_provision: bool,
     fail_network: bool,
     fail_revoke: bool,
+    fail_virtualization: bool,
 }
 
 impl FakeHelper {
@@ -62,6 +63,10 @@ impl FakeHelper {
     fn set_fail_revoke(&self, v: bool) {
         self.state.lock().unwrap().fail_revoke = v;
     }
+
+    fn set_fail_virtualization(&self, v: bool) {
+        self.state.lock().unwrap().fail_virtualization = v;
+    }
 }
 
 impl HelperClient for FakeHelper {
@@ -84,6 +89,7 @@ fn should_fail(state: &FakeState, command: &HelperCommand) -> bool {
         HelperCommand::RevokeMapping { .. } | HelperCommand::RevokeRegistryMapping { .. } => {
             state.fail_revoke
         }
+        HelperCommand::ApplyVirtualizationPolicy { .. } => state.fail_virtualization,
         HelperCommand::GrantMapping { .. }
         | HelperCommand::GrantRegistryMapping { .. }
         | HelperCommand::DeleteBox { .. } => false,
@@ -953,4 +959,118 @@ fn delete_box_revokes_policy_and_recorded_registry_mappings() {
         revoke_registry_keys.iter().any(|k| k == other_key),
         "{revoke_registry_keys:?}"
     );
+}
+
+#[test]
+fn start_session_applies_and_clears_virtualization_policy() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let policy = Policy {
+        mappings: vec![Mapping {
+            host_path: PathBuf::from(r"C:\Data\Input"),
+            access: MappingAccess::ReadOnly,
+        }],
+        virtualization: VirtualizationPolicy { files: true },
+        ..Policy::default()
+    };
+    let rec = api.create_box("V", &policy).unwrap();
+    let layout = api.store().layout();
+    fake.clear();
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    let flat = flatten_commands(&fake.commands());
+    let applied = flat
+        .iter()
+        .find_map(|c| match c {
+            HelperCommand::ApplyVirtualizationPolicy {
+                box_dir,
+                profile_dir,
+                policy,
+                mappings,
+                ..
+            } => Some((box_dir, profile_dir, policy, mappings)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("virtualization command missing: {flat:?}"));
+    assert_eq!(applied.0, &layout.box_dir(&rec.id));
+    assert_eq!(applied.1, &layout.profile_dir(&rec.id));
+    assert!(applied.2.files);
+    assert!(
+        applied
+            .3
+            .iter()
+            .any(|m| m.host_path == Path::new(r"C:\Data\Input")),
+        "{:?}",
+        applied.3
+    );
+    assert!(
+        applied
+            .3
+            .iter()
+            .any(|m| m.host_path == Path::new(r"C:\Windows\System32")),
+        "{:?}",
+        applied.3
+    );
+    assert!(api.store().virtualization_active(&rec.id).unwrap());
+
+    api.save_policy(&rec.id, &Policy::default()).unwrap();
+    fake.clear();
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    let flat = flatten_commands(&fake.commands());
+    assert!(
+        flat.iter().any(|c| matches!(
+            c,
+            HelperCommand::ApplyVirtualizationPolicy { policy, .. } if !policy.files
+        )),
+        "{flat:?}"
+    );
+    assert!(!api.store().virtualization_active(&rec.id).unwrap());
+
+    fake.clear();
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    let flat = flatten_commands(&fake.commands());
+    assert!(
+        !flat
+            .iter()
+            .any(|c| matches!(c, HelperCommand::ApplyVirtualizationPolicy { .. })),
+        "default boxes must not send virtualization commands: {flat:?}"
+    );
+}
+
+#[test]
+fn start_session_fails_closed_when_virtualization_apply_fails() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let policy = Policy {
+        virtualization: VirtualizationPolicy { files: true },
+        ..Policy::default()
+    };
+    let rec = api.create_box("V", &policy).unwrap();
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe");
+
+    fake.set_fail_virtualization(true);
+    fake.clear();
+    let err = api.start_session(&rec.id, &spec).unwrap_err();
+    assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
+    assert!(
+        api.store().virtualization_active(&rec.id).unwrap(),
+        "failed apply must be tracked conservatively for cleanup"
+    );
+
+    api.save_policy(&rec.id, &Policy::default()).unwrap();
+    fake.clear();
+    let err = api.start_session(&rec.id, &spec).unwrap_err();
+    assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
+    assert!(
+        api.store().virtualization_active(&rec.id).unwrap(),
+        "failed disable must keep virtualization tracked as possibly active"
+    );
+
+    fake.set_fail_virtualization(false);
+    fake.clear();
+    assert!(api.start_session(&rec.id, &spec).is_err());
+    assert!(!api.store().virtualization_active(&rec.id).unwrap());
 }

@@ -53,6 +53,10 @@ impl Layout {
         self.box_dir(id).join("registry_grants.json")
     }
 
+    pub fn virtualization_state_path(&self, id: &BoxId) -> PathBuf {
+        self.box_dir(id).join("virtualization.json")
+    }
+
     pub fn profile_dir(&self, id: &BoxId) -> PathBuf {
         self.box_dir(id).join("profile")
     }

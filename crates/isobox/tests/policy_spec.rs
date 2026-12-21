@@ -1,6 +1,6 @@
 use isobox::{
     Cidr, InboundPolicy, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, PolicyError,
-    RegistryMapping, ResourceLimits, UiRestrictions,
+    RegistryMapping, ResourceLimits, UiRestrictions, VirtualizationPolicy,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -128,6 +128,7 @@ fn full_policy_toml_roundtrip() {
             block_clipboard_write: false,
             block_handles: true,
         },
+        virtualization: VirtualizationPolicy { files: true },
     };
     let text = toml::to_string(&p).unwrap();
     let back: Policy = toml::from_str(&text).unwrap();
@@ -502,4 +503,24 @@ access = "read-write"
         ..Policy::default()
     };
     assert!(matches!(dup.validate(), Err(PolicyError::Registry(_))));
+}
+
+#[test]
+fn virtualization_policy_defaults_and_roundtrips() {
+    assert!(!Policy::default().virtualization.files);
+    assert!(!VirtualizationPolicy::default().files);
+
+    let policy = Policy {
+        virtualization: VirtualizationPolicy { files: true },
+        ..Policy::default()
+    };
+    let text = toml::to_string(&policy).unwrap();
+    let back: Policy = toml::from_str(&text).unwrap();
+    assert_eq!(back, policy);
+
+    let parsed: Policy = toml::from_str("[virtualization]\nfiles = true\n").unwrap();
+    assert!(parsed.virtualization.files);
+    assert!(parsed.validate().is_ok());
+    assert!(toml::from_str::<Policy>("[virtualization]\nbogus = true\n").is_err());
+    assert!(toml::from_str::<Policy>("[virtualization]\nfiles = \"yes\"\n").is_err());
 }

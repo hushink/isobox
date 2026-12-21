@@ -29,6 +29,12 @@ struct MetaFile {
     password_dpapi: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VirtualizationStateFile {
+    active: bool,
+}
+
 /// File-level box definition store. OS provisioning (account, ACLs) and box
 /// removal side effects are orchestrated by higher layers.
 pub struct Store {
@@ -168,6 +174,26 @@ impl Store {
         }
         let json = serde_json::to_string_pretty(grants)?;
         write_atomic(&self.layout.registry_grants_path(id), json.as_bytes())?;
+        Ok(())
+    }
+
+    /// Whether the optional kernel driver may currently hold virtualization
+    /// state for this box (tracked so later sessions can disable it).
+    pub fn virtualization_active(&self, id: &BoxId) -> Result<bool, StoreError> {
+        let path = self.layout.virtualization_state_path(id);
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let state: VirtualizationStateFile = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        Ok(state.active)
+    }
+
+    pub fn set_virtualization_active(&self, id: &BoxId, active: bool) -> Result<(), StoreError> {
+        if !self.layout.meta_path(id).is_file() {
+            return Err(StoreError::NotFound(id.clone()));
+        }
+        let json = serde_json::to_string_pretty(&VirtualizationStateFile { active })?;
+        write_atomic(&self.layout.virtualization_state_path(id), json.as_bytes())?;
         Ok(())
     }
 
