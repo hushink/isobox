@@ -1,6 +1,6 @@
 # v2 设计评审：不透明虚拟化、服务隔离与 ICMP
 
-状态：设计已评审确认，进入实现阶段（P1 用户态部分已完成，内核态待 WDK/VM）。v1 已交付显式文件/注册表 ACL 映射、按 SID 的 WFP TCP/UDP 出入站过滤与 Job/ACL 隔离；本文件评估剩余三项需要内核态能力的隔离缺口，并给出分阶段原型计划。结论是：**文件虚拟化与 ICMP 需要自研内核驱动；注册表透明重定向没有可依赖的公开内核重定向接口，需要先做原型验证；Windows 服务在当前标准用户模型下已被系统边界阻断**。
+状态：设计已评审确认，进入实现阶段（P1 驱动骨架已编译；P2-P5 路由/策略纯 C 核心已实现并有宿主机测试；内核回调/WFP callout 与 VM 运行时验证待完成）。v1 已交付显式文件/注册表 ACL 映射、按 SID 的 WFP TCP/UDP 出入站过滤与 Job/ACL 隔离；本文件评估剩余三项需要内核态能力的隔离缺口，并给出分阶段原型计划。结论是：**文件虚拟化与 ICMP 需要自研内核驱动；注册表透明重定向需通过 `CmRegisterCallbackEx` + `STATUS_CALLBACK_BYPASS` 内核回调实现；Windows 服务在当前标准用户模型下已被系统边界阻断**。
 
 评审确认（2026-12-22 更新）：
 1. 注册表透明重定向为 v2 必做项（P4 必须交付，不以“显式 ACL 映射 + 拒绝未映射写”替代）。
@@ -50,11 +50,9 @@
 
 关键事实与风险：
 
-- 注册表没有文件系统 minifilter 那样的公开“透明路径重写/合并”内核接口。`CmRegisterCallbackEx` 可用于观察与拒绝（例如阻止写）但在回调里安全地改写目标键并不可靠/非文档化；`RegOverridePredefKey` 是进程级、需在目标进程内调用，回到注入路线，拒绝作为隔离边界。
-- 可行路线需原型二选一（或组合）：
-  1. 内核驱动拦截注册表操作并维护虚拟键存储/句柄映射：工程量与兼容性风险高，必须验证对 `NtOpenKey*`、`NtQueryValueKey`、`NtEnumerateKey`、`NtRenameKey`、事务注册表等路径的覆盖，且不能破坏宿主系统稳定性。
-  2. 只做“阻止未映射写 + 显式键 ACL 映射/盒子隔离的 per-box hive”定位：v1 已支持显式 HKLM 只读/读写映射；透明 HKCU/HKLM 合并暂缓，先在策略层给出可拒绝写的兜底能力（例如对未映射写请求返回拒绝），不承诺透明虚拟化。
-- 建议：先做路线 1 的最小可行原型（单一 HKLM 测试键：写/读/枚举/删除虚拟化）并做 Driver Verifier 压力测试；若无法在不 hook 未公开结构的前提下达到可靠性门槛，则在 v2 文档中明确降级为“拒绝未映射写 + 显式映射”，不发布半成品驱动。
+- 注册表没有文件系统 minifilter 那样的公开“透明路径重写/合并”直接重写接口，但 `CmRegisterCallbackEx` 支持在 pre 回调中自行调用 `Zw*Key` 操作并把结果写入 `REG_*_KEY_INFORMATION`（`ResultObject`/`GrantedAccess`/`Disposition` 或输出结构），返回 `STATUS_CALLBACK_BYPASS` 由回调接管该操作；后续对已映射虚拟键句柄的操作通过 callback object context 标记直通，避免二次重定向。
+- 实现要点：按调用线程/进程令牌 SID 匹配盒策略；虚拟键存储放在该沙盒账户 HKCU hive 内（随盒 profile 快照/重置/删除），通过 `OBJ_FORCE_ACCESS_CHECK`/调用方上下文校验避免 confused deputy；处理 create/open、query/set/delete value、enumerate key/value 合并、delete/rename key、query key info 与事务；输入指针在 `try/except` 下 probe；输出缓冲正确填写长度与状态。
+- 原型范围：先覆盖单一 HKLM 测试键的 create/open/query/set/delete/enumerate，再扩展 HKCR/HKLM 常用路径；完整原型需 Driver Verifier、并发与恶意句柄/缓冲区压力测试，并与显式 `registry_mappings`（只读/读写）优先规则整合。
 
 ## 3. ICMP 与网络驱动
 
@@ -86,8 +84,8 @@ v1 实测结论：`IcmpSendEcho` 经内核 NSI/nsiproxy 事务发出，在 WFP `
 | P1 | 用户态控制协议与 fail-closed 降级已实现（`src/driver.rs`、helper `ApplyVirtualizationPolicy`、`virtualization.files` 策略、`virtualization.json` 状态跟踪）；内核 minifilter 骨架已实现并编译通过（`drivers/isobox-fs/`：minifilter 注册/卸载、控制设备 ACL、IOCTL 策略表、纯 C 线协议解析器 + gcc 宿主机测试）；待测试签名 VM 验证加载/卸载 | VM 上可加载/卸载；控制端口仅 helper 可访问；无签名测试环境可复现构建步骤 |
 | P2 | 文件虚拟化 MVP：单一测试目录树写重定向/读合并/枚举/删除墓碑；路由/作用域核心 `virt_core.c`（纯 C + gcc 宿主机测试：显式映射优先、盒 profile、只读映射拒绝、用户常用路径虚拟化、系统关键路径拒绝、墓碑路径）已完成；驱动 pre/post 回调与 VM 矩阵测试待做（P1 驱动在回调完成前对 `files` 策略返回 `STATUS_NOT_SUPPORTED` 保持 fail-closed） | VM 矩阵测试通过；宿主文件哈希不变；Driver Verifier 无错误；性能基线可接受 |
 | P3 | 文件虚拟化完整策略接入（helper 下发、策略字段、事件、降级） | 真实盒 os-tests 在 VM 通过；驱动缺失时 v1 测试全绿 |
-| P4 | 注册表透明虚拟化（必做）：内核驱动虚拟键存储/句柄映射原型 | 透明重定向可用；不稳定性/兼容性风险测试通过 |
-| P5 | ICMP callout 原型 | 能按 SID 区分沙盒 ICMP echo；TCP/UDP 回归全绿；失败时明确降级报告 |
+| P4 | 注册表透明虚拟化（必做）：路由核心 `reg_virt.c` 已实现（纯 C + 宿主机测试：HKCU 自有 hive、显式映射优先/RO 拒绝、HKLM/HKCR 虚拟键与墓碑路径、其他 hive 拒绝）；内核 `CmRegisterCallbackEx` 回调与 `STATUS_CALLBACK_BYPASS` 重定向实现待 VM 验证 | 透明重定向可用；不稳定性/兼容性风险测试通过 |
+| P5 | ICMP callout 原型：策略判定核心 `icmp_policy.c` 已实现（纯 C + 宿主机测试：allow-all/deny-all/CIDR v4/v6 白名单）；WFP callout 驱动与 ICMP echo 归属验证待 VM 实现 | 能按 SID 区分沙盒 ICMP echo；TCP/UDP 回归全绿；失败时明确降级报告 |
 
 ## 评审结论（已确认）
 

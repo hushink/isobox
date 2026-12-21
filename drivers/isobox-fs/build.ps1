@@ -43,11 +43,12 @@ call "$vcvars" >nul
 cd /d "$driverDir"
 cl /nologo /c /W4 /WX /GS- /Zl /O2 /wd4324 /D_AMD64_ /DAMD64 /D_WIN64 ^
   /I"$incRoot\km" /I"$incRoot\shared" /I"$incRoot\km\crt" ^
-  /Fo"$buildDir\\" policy_wire.c virt_core.c isobox_fs.c
+  /Fo"$buildDir\\" policy_wire.c virt_core.c reg_virt.c icmp_policy.c isobox_fs.c
 if errorlevel 1 exit /b 1
 link /nologo /DRIVER /SUBSYSTEM:NATIVE /OUT:"$out" /ENTRY:DriverEntry /NODEFAULTLIB ^
   /LIBPATH:"$libRoot" ^
-  "$buildDir\policy_wire.obj" "$buildDir\virt_core.obj" "$buildDir\isobox_fs.obj" ^
+  "$buildDir\policy_wire.obj" "$buildDir\virt_core.obj" "$buildDir\reg_virt.obj" ^
+  "$buildDir\icmp_policy.obj" "$buildDir\isobox_fs.obj" ^
   ntoskrnl.lib fltMgr.lib wdmsec.lib BufferOverflowK.lib libcntpr.lib
 exit /b %errorlevel%
 "@
