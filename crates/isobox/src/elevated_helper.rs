@@ -6,10 +6,17 @@ use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::ptr;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::{
+    ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, PSECURITY_DESCRIPTOR,
+    PSID, SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
+    TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenGroups, TokenLinkedToken,
+    TokenUser,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject};
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -58,7 +65,13 @@ impl ElevatedHelper {
 impl HelperClient for ElevatedHelper {
     fn execute(&self, command: HelperCommand) -> Result<(), HelperError> {
         if self.mode == LaunchMode::Elevate {
-            check_helper_path_safe(&self.helper_path)?;
+            if is_process_elevated()? {
+                // Already elevated: writability of the helper path does not
+                // cross a new privilege boundary, but the file must exist.
+                ensure_helper_exists(&self.helper_path)?;
+            } else {
+                check_helper_path_safe(&self.helper_path)?;
+            }
         }
         let nonce = crypto::generate_nonce()?;
         let pipe_name = format!(r"\\.\pipe\isobox-{nonce}");
@@ -147,9 +160,182 @@ fn spawn_elevated(helper: &Path, pipe_name: &str) -> Result<HANDLE, HelperError>
     Ok(info.hProcess)
 }
 
-/// Refuse to elevate a helper that the current (non-elevated) user could
-/// replace: the file and its directory must not be writable.
+/// Refuse to elevate a helper that the current user could replace: the file
+/// and its directory must not be writable. When this process is already
+/// elevated, evaluate the DACL against the linked (non-elevated) token so a
+/// protected system path is not mistaken for user-writable just because the
+/// Administrators group is enabled in the current token.
 pub fn check_helper_path_safe(helper_path: &Path) -> Result<(), HelperError> {
+    ensure_helper_exists(helper_path)?;
+    let parent = helper_path
+        .parent()
+        .ok_or_else(|| HelperError::UnsafePath(helper_path.to_path_buf()))?;
+    let writable = if is_process_elevated()? {
+        non_elevated_writable(parent)? || non_elevated_writable(helper_path)?
+    } else {
+        dir_writable_by_current_user(parent)? || file_writable_by_current_user(helper_path)?
+    };
+    if writable {
+        return Err(HelperError::UnsafePath(helper_path.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn token_info_buffer(
+    token: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+) -> Result<Vec<usize>, PlatformError> {
+    let mut needed = 0u32;
+    unsafe {
+        let _ = GetTokenInformation(token, class, None, 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(windows::core::Error::from_thread().into());
+    }
+    let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )?;
+    }
+    Ok(buf)
+}
+
+/// SIDs that the linked (non-elevated) token matches, with the backing token
+/// information buffers kept alive.
+fn non_elevated_sids() -> Result<(Vec<Vec<usize>>, Vec<PSID>), PlatformError> {
+    let mut own = HANDLE::default();
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut own)?;
+    }
+    let mut linked = TOKEN_LINKED_TOKEN::default();
+    let mut needed = 0u32;
+    let linked_status = unsafe {
+        GetTokenInformation(
+            own,
+            TokenLinkedToken,
+            Some(&mut linked as *mut TOKEN_LINKED_TOKEN as *mut c_void),
+            size_of::<TOKEN_LINKED_TOKEN>() as u32,
+            &mut needed,
+        )
+    };
+    let token = if linked_status.is_ok() && !linked.LinkedToken.is_invalid() {
+        unsafe {
+            let _ = CloseHandle(own);
+        }
+        linked.LinkedToken
+    } else {
+        own
+    };
+    let result = (|| -> Result<(Vec<Vec<usize>>, Vec<PSID>), PlatformError> {
+        let user_buf = token_info_buffer(token, TokenUser)?;
+        let groups_buf = token_info_buffer(token, TokenGroups)?;
+        let mut sids = Vec::new();
+        unsafe {
+            let user = &*(user_buf.as_ptr() as *const TOKEN_USER);
+            sids.push(user.User.Sid);
+            let groups = &*(groups_buf.as_ptr() as *const TOKEN_GROUPS);
+            let count = groups.GroupCount as usize;
+            let entries = ptr::addr_of!(groups.Groups) as *const SID_AND_ATTRIBUTES;
+            for index in 0..count {
+                let entry = &*entries.add(index);
+                // SE_GROUP_USE_FOR_DENY_ONLY = 0x10
+                if entry.Attributes & 0x10 == 0 {
+                    sids.push(entry.Sid);
+                }
+            }
+        }
+        Ok((vec![user_buf, groups_buf], sids))
+    })();
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    result
+}
+
+const WRITE_DANGER_MASK: u32 = 0x0000_0002
+    | 0x0000_0004
+    | 0x0000_0010
+    | 0x0000_0040
+    | 0x0000_0100
+    | 0x0001_0000
+    | 0x0004_0000
+    | 0x0008_0000;
+const GENERIC_WRITE_MASK: u32 = 0x4000_0000;
+const GENERIC_ALL_MASK: u32 = 0x1000_0000;
+
+fn non_elevated_writable(path: &Path) -> Result<bool, PlatformError> {
+    let (_buffers, sids) = non_elevated_sids()?;
+    let path_w = to_wide(&path.to_string_lossy());
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        let err = GetNamedSecurityInfoW(
+            PCWSTR(path_w.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut sd,
+        );
+        if err.is_err() {
+            return Err(PlatformError::Io(std::io::Error::from_raw_os_error(
+                err.0 as i32,
+            )));
+        }
+    }
+    let found = (|| -> Result<bool, PlatformError> {
+        if dacl.is_null() {
+            return Ok(false);
+        }
+        let mut granted = 0u32;
+        let mut denied = 0u32;
+        let count = unsafe { (*dacl).AceCount } as u32;
+        for index in 0..count {
+            let mut ace: *mut c_void = ptr::null_mut();
+            unsafe { GetAce(dacl, index, &mut ace) }?;
+            let bytes = ace as *const u8;
+            let ace_type = unsafe { *bytes };
+            let ace_flags = unsafe { *bytes.add(1) };
+            // Skip inherit-only ACEs; only allow (0) / deny (1) ACEs apply.
+            if ace_flags & 0x08 != 0 || !matches!(ace_type, 0 | 1) {
+                continue;
+            }
+            let ace_sid = unsafe { PSID(bytes.add(8) as *mut c_void) };
+            let matches = sids
+                .iter()
+                .any(|sid| unsafe { EqualSid(ace_sid, *sid) }.is_ok());
+            if !matches {
+                continue;
+            }
+            let mask = u32::from_le_bytes(unsafe {
+                [*bytes.add(4), *bytes.add(5), *bytes.add(6), *bytes.add(7)]
+            });
+            let mut danger = mask & WRITE_DANGER_MASK;
+            if mask & (GENERIC_WRITE_MASK | GENERIC_ALL_MASK) != 0 {
+                danger |= WRITE_DANGER_MASK;
+            }
+            if ace_type == 1 {
+                denied |= danger;
+            } else {
+                granted |= danger;
+            }
+        }
+        Ok((granted & !denied) != 0)
+    })();
+    unsafe {
+        LocalFree(Some(HLOCAL(sd.0)));
+    }
+    found
+}
+
+fn ensure_helper_exists(helper_path: &Path) -> Result<(), HelperError> {
     if !helper_path.is_file() {
         return Err(HelperError::Platform(PlatformError::Io(
             std::io::Error::new(
@@ -157,15 +343,6 @@ pub fn check_helper_path_safe(helper_path: &Path) -> Result<(), HelperError> {
                 format!("helper not found: {}", helper_path.display()),
             ),
         )));
-    }
-    if is_process_elevated()? {
-        return Ok(());
-    }
-    let parent = helper_path
-        .parent()
-        .ok_or_else(|| HelperError::UnsafePath(helper_path.to_path_buf()))?;
-    if dir_writable_by_current_user(parent)? || file_writable_by_current_user(helper_path)? {
-        return Err(HelperError::UnsafePath(helper_path.to_path_buf()));
     }
     Ok(())
 }
