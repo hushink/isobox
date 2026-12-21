@@ -267,3 +267,39 @@ fn memory_limit_blocks_large_allocation() {
         "memory limit should prevent the 256MB allocation: {blocked:?}"
     );
 }
+
+#[test]
+fn cpu_rate_limit_throttles_busy_loop() {
+    let script = r#"$p=[Diagnostics.Process]::GetCurrentProcess();$s=$p.TotalProcessorTime;$sw=[Diagnostics.Stopwatch]::StartNew();$i=0;while($sw.ElapsedMilliseconds -lt 1500){$i++};[int](($p.TotalProcessorTime-$s).TotalMilliseconds)"#;
+    let run = |rate: Option<u8>| -> i64 {
+        let job = Job::new().unwrap();
+        let limits = JobLimits {
+            cpu_rate_percent: rate,
+            ..JobLimits::from_policy(&Policy::default())
+        };
+        job.apply_limits(&limits).unwrap();
+        let child = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        job.assign_process(child.as_raw_handle()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let _ = job.terminate();
+        assert!(output.status.success(), "burner exit: {:?}", output.status);
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(-1)
+    };
+
+    let control_ms = run(None);
+    let throttled_ms = run(Some(1));
+    assert!(control_ms > 500, "control should burn CPU: {control_ms}ms");
+    assert!(
+        throttled_ms * 2 < control_ms,
+        "1% CPU cap should throttle the busy loop: control={control_ms}ms throttled={throttled_ms}ms"
+    );
+}
