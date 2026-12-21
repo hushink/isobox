@@ -12,6 +12,8 @@
 - `virt_core.c/.h`：文件虚拟化路由核心（纯 C，可宿主机测试）：显式映射/盒 profile/盒内部路径优先；`strategy` 默认为虚拟化（未映射写/删全部重定向，读/枚举先虚拟层后宿主），可选拒绝策略（拒绝未映射写/删，读/枚举走宿主）；构造 `<box_dir>\virtual\<Drive>\...` 与墓碑路径；畸形路径（相对路径、`.`/`..`、空组件）fail-closed。
 - `reg_virt.c/.h`：P4 注册表透明虚拟化路由核心（纯 C + 宿主机测试）：HKCU 自有 hive 直通；显式注册表映射优先（只读映射写/删拒绝）；未映射 HKLM/HKCR 读/枚举走虚拟优先合并、写/删重定向到虚拟键/墓碑存储 `<virtual_base>\Keys\<HKLM|HKCR>\...`；其他 hive 写拒绝；畸形路径 fail-closed。
 - `icmp_policy.c/.h`：P5 ICMP echo 策略判定核心（纯 C + 宿主机测试）：allow-all / deny-all / IPv4+IPv6 CIDR 白名单匹配，与 Rust `NetworkPolicy` 语义一致并 fail-closed。
+- `sid_util.c/.h`：SID 字符串到二进制 SID 解析器（纯 C + 宿主机测试），供按调用方 SID 查找盒策略使用。
+- 驱动回调现状：`IRP_MJ_CREATE` pre 回调已实现 **deny 策略**（按调用方 SID 匹配策略、把策略路径经 `FltGetVolumeFromName`/`FltGetVolumeName` 转为 NT 设备路径、拒绝未映射/盒内部/只读映射写与删除；虚拟化策略仍返回 `STATUS_NOT_SUPPORTED` 保持 fail-closed）。该回调已编译通过但尚未在测试签名 VM 运行验证。
 
 ## 构建
 
@@ -45,6 +47,11 @@ gcc -std=c17 -Wall -Wextra -Werror -I drivers/isobox-fs `
   drivers/isobox-fs/tests/icmp_policy_test.c drivers/isobox-fs/icmp_policy.c `
   -o target/icmp_policy_test.exe
 target/icmp_policy_test.exe
+
+gcc -std=c17 -Wall -Wextra -Werror -I drivers/isobox-fs `
+  drivers/isobox-fs/tests/sid_util_test.c drivers/isobox-fs/sid_util.c `
+  -o target/sid_util_test.exe
+target/sid_util_test.exe
 ```
 
 ## 测试签名 VM 中的加载步骤（尚未在当前宿主验证）
