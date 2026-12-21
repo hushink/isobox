@@ -375,6 +375,11 @@ impl Isobox {
         let job = Arc::new(Job::new()?);
         job.apply_limits(&JobLimits::from_policy(&policy))?;
 
+        // After reset or an empty-snapshot restore the profile has no hive;
+        // seed it from the default user template before logging on as the
+        // sandbox account, or Windows would drop the ProfileList entry.
+        snapshot::ensure_profile_seeded(&layout.profile_dir(id))?;
+
         let process = spawn_with_logon(&SpawnSpec {
             username: id.as_str().to_owned(),
             password,

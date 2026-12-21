@@ -660,3 +660,61 @@ fn provision_with_root_on_non_system_volume() {
     assert!(lookup_account_sid(rec.id.as_str()).is_err());
     guard.disarm();
 }
+
+#[test]
+fn reset_data_returns_box_to_working_initial_state() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api.create_box("os-test-reset", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let write = |name: &str| {
+        StartSpec::new(r"C:\Windows\System32\cmd.exe")
+            .args(format!(r#"/C echo {name}> "%USERPROFILE%\{name}.txt""#))
+    };
+    api.start_session(&rec.id, &write("one")).unwrap().wait();
+    assert!(profile.join("one.txt").is_file());
+
+    api.reset_data(&rec.id).unwrap();
+    assert!(
+        !profile.join("one.txt").exists(),
+        "reset must clear sandbox data"
+    );
+
+    api.start_session(&rec.id, &write("two")).unwrap().wait();
+    let entries: Vec<_> = std::fs::read_dir(&profile)
+        .map(|r| r.filter_map(|e| e.ok().map(|e| e.file_name())).collect())
+        .unwrap_or_default();
+    assert!(
+        profile.join("two.txt").is_file(),
+        "session after reset must write into the box profile; entries={entries:?}"
+    );
+    assert!(
+        profile.join("NTUSER.DAT").is_file(),
+        "logon after reset must keep the profile inside the box; entries={entries:?}"
+    );
+    assert!(
+        !PathBuf::from(r"C:\Users").join(rec.id.as_str()).exists(),
+        "logon after reset must not create C:\\Users\\<id>"
+    );
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    let key = format!(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
+    let reg = String::from_utf8_lossy(
+        &std::process::Command::new("reg.exe")
+            .args(["query", &key, "/v", "ProfileImagePath"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_lowercase();
+    let expected = profile.to_string_lossy().to_lowercase();
+    assert!(
+        reg.contains(&expected),
+        "ProfileImagePath must still point into the box after reset; reg output: {reg}"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

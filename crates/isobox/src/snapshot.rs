@@ -85,6 +85,25 @@ pub fn reset(layout: &Layout, id: &BoxId) -> Result<(), SnapshotError> {
     clear_dir(&layout.profile_dir(id))
 }
 
+/// A reset or empty-snapshot restore leaves the profile directory without
+/// `NTUSER.DAT`; logging on in that state makes Windows discard the
+/// ProfileList entry and use a temporary profile. Seed the profile from
+/// Windows' default user template so the next logon loads a valid profile
+/// inside the box again. Callers hold the box lock.
+pub(crate) fn ensure_profile_seeded(profile_dir: &Path) -> Result<bool, SnapshotError> {
+    if profile_dir.join("NTUSER.DAT").is_file() {
+        return Ok(false);
+    }
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let template = PathBuf::from(format!(r"{drive}\Users\Default"));
+    if !template.join("NTUSER.DAT").is_file() {
+        return Err(SnapshotError::NotFound(template));
+    }
+    let root = canonical_or_self(&template);
+    copy_dir_all(&template, profile_dir, &root)?;
+    Ok(true)
+}
+
 /// Copy a file or directory (relative to the box data directory) to an
 /// explicit host path. Read-write mappings are not involved.
 pub fn export(
