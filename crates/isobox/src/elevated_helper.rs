@@ -10,7 +10,9 @@ use std::ptr;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
 use windows::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, PSECURITY_DESCRIPTOR,
     PSID, SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
@@ -243,8 +245,10 @@ fn non_elevated_sids() -> Result<(Vec<Vec<usize>>, Vec<PSID>), PlatformError> {
             let entries = ptr::addr_of!(groups.Groups) as *const SID_AND_ATTRIBUTES;
             for index in 0..count {
                 let entry = &*entries.add(index);
-                // SE_GROUP_USE_FOR_DENY_ONLY = 0x10
-                if entry.Attributes & 0x10 == 0 {
+                // SE_GROUP_USE_FOR_DENY_ONLY = 0x10; also always exclude the
+                // Administrators group (UAC-disabled/CI tokens keep it
+                // enabled, but standard users do not get its write rights).
+                if entry.Attributes & 0x10 == 0 && !is_administrators_sid(entry.Sid) {
                     sids.push(entry.Sid);
                 }
             }
@@ -255,6 +259,20 @@ fn non_elevated_sids() -> Result<(Vec<Vec<usize>>, Vec<PSID>), PlatformError> {
         let _ = CloseHandle(token);
     }
     result
+}
+
+fn is_administrators_sid(sid: PSID) -> bool {
+    let wide = to_wide("S-1-5-32-544");
+    let mut admins = PSID::default();
+    let parsed = unsafe { ConvertStringSidToSidW(PCWSTR(wide.as_ptr()), &mut admins).is_ok() };
+    if !parsed {
+        return false;
+    }
+    let same = unsafe { EqualSid(sid, admins).is_ok() };
+    unsafe {
+        LocalFree(Some(HLOCAL(admins.0)));
+    }
+    same
 }
 
 const WRITE_DANGER_MASK: u32 = 0x0000_0002
