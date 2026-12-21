@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod box_lock;
+pub mod elevated_helper;
 pub mod event;
 pub mod helper;
 pub mod helper_ops;

@@ -265,6 +265,7 @@ pub enum HelperError {
     Rejected(String),
     Protocol(HelperProtocolError),
     Path(HelperPathError),
+    UnsafePath(PathBuf),
     Platform(PlatformError),
 }
 
@@ -274,6 +275,11 @@ impl fmt::Display for HelperError {
             HelperError::Rejected(msg) => write!(f, "helper rejected the request: {msg}"),
             HelperError::Protocol(e) => write!(f, "helper protocol error: {e}"),
             HelperError::Path(e) => write!(f, "helper path error: {e}"),
+            HelperError::UnsafePath(p) => write!(
+                f,
+                "refusing to elevate helper writable by the current user: {}",
+                p.display()
+            ),
             HelperError::Platform(e) => write!(f, "helper platform error: {e}"),
         }
     }
