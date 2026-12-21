@@ -80,7 +80,7 @@ v1 实测结论：`IcmpSendEcho` 经内核 NSI/nsiproxy 事务发出，在 WFP `
 | 阶段 | 交付 | 退出标准 |
 | --- | --- | --- |
 | P0（本次） | 本设计评审、服务边界 OS 测试、v1 降级语义确认 | 评审确认路线与优先级 |
-| P1 | 用户态控制协议与 fail-closed 降级已实现（`src/driver.rs`、helper `ApplyVirtualizationPolicy`、`virtualization.files` 策略、`virtualization.json` 状态跟踪）；`crates/isobox-driver` 内核原型骨架待 WDK/VM | VM 上可加载/卸载；控制端口仅 helper 可访问；无签名测试环境可复现构建步骤 |
+| P1 | 用户态控制协议与 fail-closed 降级已实现（`src/driver.rs`、helper `ApplyVirtualizationPolicy`、`virtualization.files` 策略、`virtualization.json` 状态跟踪）；内核 minifilter 骨架已实现并编译通过（`drivers/isobox-fs/`：minifilter 注册/卸载、控制设备 ACL、IOCTL 策略表、纯 C 线协议解析器 + gcc 宿主机测试）；待测试签名 VM 验证加载/卸载 | VM 上可加载/卸载；控制端口仅 helper 可访问；无签名测试环境可复现构建步骤 |
 | P2 | 文件虚拟化 MVP：单一测试目录树写重定向/读合并/枚举/删除墓碑 | VM 矩阵测试通过；宿主文件哈希不变；Driver Verifier 无错误；性能基线可接受 |
 | P3 | 文件虚拟化完整策略接入（helper 下发、策略字段、事件、降级） | 真实盒 os-tests 在 VM 通过；驱动缺失时 v1 测试全绿 |
 | P4 | 注册表虚拟化/拒绝写原型 | 路线可行性结论（透明虚拟化 or 降级拒绝写）；不稳定性/兼容性风险评审通过 |

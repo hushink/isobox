@@ -1,7 +1,7 @@
 use isobox::driver::{
-    DRIVER_PROTOCOL_VERSION, DriverBoxPolicy, DriverClient, DriverError,
-    apply_virtualization_policy, decode_box_policy, decode_remove_box, encode_box_policy,
-    encode_remove_box, remove_box,
+    DRIVER_PROTOCOL_VERSION, DriverBoxPolicy, DriverClient, DriverError, IOCTL_ISOBOX_REMOVE_BOX,
+    IOCTL_ISOBOX_SET_BOX_POLICY, apply_virtualization_policy, decode_box_policy, decode_remove_box,
+    encode_box_policy, encode_remove_box, remove_box,
 };
 use isobox::{BoxId, Mapping, MappingAccess, VirtualizationPolicy};
 use std::path::PathBuf;
@@ -29,6 +29,13 @@ fn sample_policy(files_enabled: bool) -> DriverBoxPolicy {
             },
         ],
     }
+}
+
+#[test]
+fn driver_protocol_constants_match_kernel_contract() {
+    assert_eq!(DRIVER_PROTOCOL_VERSION, 1);
+    assert_eq!(IOCTL_ISOBOX_SET_BOX_POLICY, 0x0022_A004);
+    assert_eq!(IOCTL_ISOBOX_REMOVE_BOX, 0x0022_A008);
 }
 
 #[test]
