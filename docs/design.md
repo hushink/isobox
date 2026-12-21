@@ -30,7 +30,7 @@
 - 策略字段最小集：映射列表、自动只读映射 exe 目录开关、网络策略、Job 资源限制（内存上限、CPU 速率百分比、最大活动进程数）、注入环境变量、UI 限制开关；磁盘配额/注册表规则/剪贴板细粒度规则放后。
 - 会话启动时冻结策略快照，运行中修改只持久化、下次新会话生效（Job 限制也不热改）。
 - 会话环境变量：`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`TEMP`/`TMP` 指向盒内 profile；`USERNAME` 为沙盒账户名，`USERDOMAIN`/`LOGONSERVER` 固定为本机，`HOMEDRIVE`/`HOMEPATH` 指向盒内 profile，避免宿主身份/家目录路径泄漏进沙盒；策略 `env` 仍可在最上层覆盖。
-- 快照要求无活动会话（创建/恢复/删除与重置均以盒锁判定）。快照 = 对盒数据目录（`profile/` + 盒内存储）的完整独立拷贝，不含元数据/凭据/账户本身；可命名、列出、删除；回滚 = 丢弃当前数据恢复快照点；重置 = 初始空沙盒；提交/导出 = 把盒内指定文件/目录复制到显式宿主目标路径，不自动合并回系统路径；导出相对路径的每一级都拒绝 reparse point（防止盒内 junction 把宿主外部文件带出）。重置或恢复空快照后 profile 缺少 `NTUSER.DAT`，此时 Windows 登录会丢弃 ProfileList 项并回退临时 profile；因此 `start_session` 在登录前检测到缺少该 hive 时，会从系统默认用户模板（`%SystemDrive%\Users\Default`，跳过旧式 junction）重新播种 profile。
+- 快照要求无活动会话（创建/恢复/删除/导出与重置均以盒锁判定；导出持锁可避免活动会话并发改写 profile 造成路径竞态）。快照 = 对盒数据目录（`profile/` + 盒内存储）的完整独立拷贝，不含元数据/凭据/账户本身；可命名、列出、删除；回滚 = 丢弃当前数据恢复快照点；重置 = 初始空沙盒；提交/导出 = 把盒内指定文件/目录复制到显式宿主目标路径，不自动合并回系统路径；导出相对路径的每一级都拒绝 reparse point（防止盒内 junction 把宿主外部文件带出）。重置或恢复空快照后 profile 缺少 `NTUSER.DAT`，此时 Windows 登录会丢弃 ProfileList 项并回退临时 profile；因此 `start_session` 在登录前检测到缺少该 hive 时，会从系统默认用户模板（`%SystemDrive%\Users\Default`，跳过旧式 junction）重新播种 profile。
 
 ## 提权与 helper
 

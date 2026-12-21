@@ -289,12 +289,9 @@ impl Isobox {
     }
 
     pub fn export(&self, id: &BoxId, rel_path: &Path, host_dest: &Path) -> Result<(), IsoboxError> {
-        Ok(snapshot::export(
-            self.store.layout(),
-            id,
-            rel_path,
-            host_dest,
-        )?)
+        let layout = self.store.layout();
+        let _lock = acquire_exclusive(layout, id)?;
+        Ok(snapshot::export(layout, id, rel_path, host_dest)?)
     }
 
     /// Start a session: freeze the box policy, grant its mappings, apply its

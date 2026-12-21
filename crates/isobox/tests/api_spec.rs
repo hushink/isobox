@@ -407,6 +407,31 @@ fn export_through_api() {
 }
 
 #[test]
+fn export_requires_no_active_session() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    std::fs::write(
+        api.store().layout().profile_dir(&rec.id).join("a.txt"),
+        "hello",
+    )
+    .unwrap();
+    let dest = tmp.0.join("out.txt");
+
+    let lock = BoxLock::acquire(api.store().layout(), &rec.id).unwrap();
+    assert!(matches!(
+        api.export(&rec.id, Path::new("a.txt"), &dest),
+        Err(IsoboxError::SessionActive(_))
+    ));
+    assert!(!dest.exists());
+    drop(lock);
+
+    api.export(&rec.id, Path::new("a.txt"), &dest).unwrap();
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hello");
+}
+
+#[test]
 fn start_session_rejects_relative_exe_and_missing_box() {
     let tmp = TempRoot::new();
     let fake = FakeHelper::new();

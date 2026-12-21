@@ -8,7 +8,7 @@ UI 无关的 Windows 高隔离沙盒库（v1）。思路参考 Sandboxie-Plus，
 - **会话**：`CreateProcessWithLogonW(LOGON_WITH_PROFILE)` 启动；Job Object 托管整棵进程树（kill-on-close、内存/CPU/进程数限制、UI 限制默认阻断剪贴板读写与跨进程窗口句柄）；每盒同时仅允许一个活动会话（OS 文件锁）。
 - **文件映射**：显式只读/读写映射（按账户授 ACL；只读映射用显式 DENY 保证不可写）；支持"自动只读映射 exe 所在目录"；已授予映射记录在 `grants.json`，下次会话与删盒时差量回收。
 - **网络策略**：默认放行、`deny-all`、IPv4/IPv6 CIDR 白名单（WFP `ALE_AUTH_CONNECT` 层按账户 SID 过滤，仅出站）。
-- **快照与导出**：命名快照 / 恢复 / 重置 / 导出到显式宿主路径；不跟随 reparse point（Windows profile 遗留 junction 安全跳过）。
+- **快照与导出**：命名快照 / 恢复 / 重置 / 导出到显式宿主路径；不跟随 reparse point（Windows profile 遗留 junction 安全跳过）；创建/删除/恢复/重置/导出均要求无活动会话。
 - **事件流**：内存多订阅者事件（序列号 + 时间戳）：盒/快照生命周期、会话、进程 spawn/exit、策略变更。
 - **提权辅助程序**：`isobox-helper.exe` 以 UAC 按需启动，固定命令集，命名管道 + nonce + 同用户调用方校验；拒绝从当前普通用户可写路径提权。
 
