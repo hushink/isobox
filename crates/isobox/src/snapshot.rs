@@ -496,10 +496,40 @@ fn remove_entry(path: &Path) -> Result<(), SnapshotError> {
             let entry = entry.map_err(|e| io_at(path, e))?;
             remove_entry(&entry.path())?;
         }
-        fs::remove_dir(path).map_err(|e| io_at(path, e))
+        remove_dir_with_retry(path)
     } else {
-        fs::remove_file(path).map_err(|e| io_at(path, e))
+        remove_file_with_retry(path)
     }
+}
+
+fn is_transient_sharing(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+fn remove_file_with_retry(path: &Path) -> Result<(), SnapshotError> {
+    for attempt in 0..40 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_sharing(&e) && attempt < 39 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(io_at(path, e)),
+        }
+    }
+    unreachable!("retry loop always returns")
+}
+
+fn remove_dir_with_retry(path: &Path) -> Result<(), SnapshotError> {
+    for attempt in 0..40 {
+        match fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_sharing(&e) && attempt < 39 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(io_at(path, e)),
+        }
+    }
+    unreachable!("retry loop always returns")
 }
 
 #[allow(clippy::permissions_set_readonly_false)]
