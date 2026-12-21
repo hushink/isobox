@@ -11,7 +11,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - run: cargo fmt --all -- --check
+      # Compile all targets including admin-gated os-tests with clippy.
+      - run: cargo clippy -p isobox --all-targets --features os-tests -- -D warnings
       # Admin-gated os-tests are not run here; they create real local accounts.
       - run: cargo test -p isobox
