@@ -1058,3 +1058,112 @@ fn process_spawn_events_report_parent_pids() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn snapshot_export_and_delete_roundtrip_on_real_box() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api
+        .create_box("os-test-snap-export", &Policy::default())
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let write = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(
+        r#"/C mkdir "%USERPROFILE%\docs" & echo alpha> "%USERPROFILE%\docs\a.txt" & echo beta> "%USERPROFILE%\b.txt""#,
+    );
+    api.start_session(&rec.id, &write).unwrap().wait();
+    api.create_snapshot(&rec.id, "s1").unwrap();
+    assert_eq!(api.list_snapshots(&rec.id).unwrap(), vec!["s1".to_string()]);
+
+    let mutate = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(
+        r#"/C echo changed> "%USERPROFILE%\docs\a.txt" & echo extra> "%USERPROFILE%\extra.txt""#,
+    );
+    api.start_session(&rec.id, &mutate).unwrap().wait();
+    assert!(
+        std::fs::read_to_string(profile.join("docs").join("a.txt"))
+            .unwrap_or_default()
+            .contains("changed")
+    );
+
+    api.restore_snapshot(&rec.id, "s1").unwrap();
+    assert!(
+        std::fs::read_to_string(profile.join("docs").join("a.txt"))
+            .unwrap_or_default()
+            .contains("alpha")
+    );
+    assert!(
+        std::fs::read_to_string(profile.join("b.txt"))
+            .unwrap_or_default()
+            .contains("beta")
+    );
+    assert!(!profile.join("extra.txt").exists());
+
+    let exported_dir = tmp.0.join("exported");
+    api.export(&rec.id, Path::new("docs"), &exported_dir)
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(exported_dir.join("a.txt"))
+            .unwrap_or_default()
+            .contains("alpha")
+    );
+    let exported_file = tmp.0.join("exported-b.txt");
+    api.export(&rec.id, Path::new("b.txt"), &exported_file)
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(&exported_file)
+            .unwrap_or_default()
+            .contains("beta")
+    );
+
+    api.delete_snapshot(&rec.id, "s1").unwrap();
+    assert!(api.list_snapshots(&rec.id).unwrap().is_empty());
+    assert!(matches!(
+        api.delete_snapshot(&rec.id, "s1"),
+        Err(IsoboxError::Snapshot(_))
+    ));
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn start_spec_cwd_sets_sandbox_working_directory() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let shared = tmp.0.join("cwd-shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let policy = Policy {
+        mappings: vec![Mapping {
+            host_path: shared.clone(),
+            access: MappingAccess::ReadWrite,
+        }],
+        ..Policy::default()
+    };
+    let rec = api.create_box("os-test-cwd", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe")
+        .args(r#"/C cd > "%USERPROFILE%\cwd.txt" & echo rel> rel.txt"#)
+        .cwd(&shared);
+    api.start_session(&rec.id, &spec).unwrap().wait();
+
+    let cwd = std::fs::read_to_string(profile.join("cwd.txt")).unwrap_or_default();
+    let expected = shared.to_string_lossy().to_lowercase();
+    assert!(
+        cwd.to_lowercase().contains(&expected),
+        "StartSpec.cwd must set the sandbox working directory: cwd={cwd:?} expected={expected:?}"
+    );
+    assert!(
+        std::fs::read_to_string(shared.join("rel.txt"))
+            .unwrap_or_default()
+            .contains("rel"),
+        "relative writes must land in the StartSpec.cwd directory"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
