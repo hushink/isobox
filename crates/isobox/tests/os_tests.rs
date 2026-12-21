@@ -7,7 +7,7 @@ use isobox::elevated_helper::{ElevatedHelper, LaunchMode, is_process_elevated};
 use isobox::helper_ops::{lookup_account_sid, sid_has_ace};
 use isobox::{
     BoxId, EventKind, Isobox, IsoboxError, Mapping, MappingAccess, NetworkMode, NetworkPolicy,
-    Policy, ResourceLimits, StartSpec,
+    Policy, ResourceLimits, StartSpec, UiRestrictions,
 };
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -808,4 +808,136 @@ fn network_policy_is_scoped_per_box() {
 
     api.delete_box(&b.id).unwrap();
     guard_b.disarm();
+}
+
+#[test]
+fn explicit_mappings_on_host_private_dir_and_acl_revocation() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let ro = tmp.0.join("ro");
+    let rw = tmp.0.join("rw");
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::create_dir_all(&rw).unwrap();
+    std::fs::write(ro.join("in.txt"), "private-input").unwrap();
+
+    let policy = Policy {
+        mappings: vec![
+            Mapping {
+                host_path: ro.clone(),
+                access: MappingAccess::ReadOnly,
+            },
+            Mapping {
+                host_path: rw.clone(),
+                access: MappingAccess::ReadWrite,
+            },
+        ],
+        ..Policy::default()
+    };
+    let rec = api.create_box("os-test-private-map", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe").args(format!(
+        r#"/C type "{}\in.txt" > "%USERPROFILE%\read.txt" & echo wrote> "{}\out.txt" & echo denied> "{}\new.txt""#,
+        ro.display(),
+        rw.display(),
+        ro.display()
+    ));
+    api.start_session(&rec.id, &spec).unwrap().wait();
+    assert!(
+        std::fs::read_to_string(profile.join("read.txt"))
+            .unwrap_or_default()
+            .contains("private-input"),
+        "explicit read-only mapping in a host-private dir must be readable"
+    );
+    assert!(
+        std::fs::read_to_string(rw.join("out.txt"))
+            .unwrap_or_default()
+            .contains("wrote"),
+        "explicit read-write mapping must write straight to the host dir"
+    );
+    assert!(
+        !ro.join("new.txt").exists(),
+        "explicit read-only mapping must reject writes"
+    );
+
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    assert!(sid_has_ace(&ro, &sid).unwrap());
+    assert!(sid_has_ace(&rw, &sid).unwrap());
+    api.delete_box(&rec.id).unwrap();
+    assert!(!sid_has_ace(&ro, &sid).unwrap());
+    assert!(!sid_has_ace(&rw, &sid).unwrap());
+    guard.disarm();
+}
+
+#[test]
+fn session_policy_applies_memory_limit_and_clipboard_ui_restrictions() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let seed = std::process::Command::new(ps)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Set-Clipboard -Value 'isobox-clip-os-marker'",
+        ])
+        .status()
+        .unwrap();
+    assert!(seed.success(), "failed to seed the clipboard");
+
+    let restricted = Policy {
+        limits: ResourceLimits {
+            memory_bytes: Some(160 * 1024 * 1024),
+            ..ResourceLimits::default()
+        },
+        ..Policy::default()
+    };
+    let rec = api
+        .create_box("os-test-policy-limits", &restricted)
+        .unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    let script = r#"$clip='missing';try{$v=Get-Clipboard -Raw;if($v -and $v.Trim() -eq 'isobox-clip-os-marker'){$clip='ok'}}catch{};$clip|Set-Content (Join-Path $env:USERPROFILE 'clip.txt');try{$a=[byte[]]::new(256MB);'ok'|Set-Content (Join-Path $env:USERPROFILE 'mem.txt')}catch{'fail'|Set-Content (Join-Path $env:USERPROFILE 'mem.txt')}"#;
+    let spec = StartSpec::new(ps).args(format!("-NoProfile -NonInteractive -Command \"{script}\""));
+
+    api.start_session(&rec.id, &spec).unwrap().wait();
+    let clip = std::fs::read_to_string(profile.join("clip.txt")).unwrap_or_default();
+    assert!(
+        !clip.contains("ok"),
+        "default UI restrictions must block clipboard reads: {clip:?}"
+    );
+    let mem = std::fs::read_to_string(profile.join("mem.txt")).unwrap_or_default();
+    assert!(
+        mem.contains("fail"),
+        "policy memory limit must block the 256MB allocation: {mem:?}"
+    );
+
+    let unrestricted = Policy {
+        limits: ResourceLimits::default(),
+        ui_restrictions: UiRestrictions {
+            block_clipboard_read: false,
+            block_clipboard_write: false,
+            block_handles: false,
+        },
+        ..Policy::default()
+    };
+    api.save_policy(&rec.id, &unrestricted).unwrap();
+    api.start_session(&rec.id, &spec).unwrap().wait();
+    let clip = std::fs::read_to_string(profile.join("clip.txt")).unwrap_or_default();
+    assert!(
+        clip.contains("ok"),
+        "disabling UI restrictions must permit clipboard reads: {clip:?}"
+    );
+    let mem = std::fs::read_to_string(profile.join("mem.txt")).unwrap_or_default();
+    assert!(
+        mem.contains("ok"),
+        "removing the memory limit must permit the 256MB allocation: {mem:?}"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
 }
