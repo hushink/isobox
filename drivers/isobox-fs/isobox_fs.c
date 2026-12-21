@@ -217,6 +217,15 @@ static NTSTATUS HandleSetBoxPolicy(const ibx_u8 *buf, ibx_u32 len) {
     if (!NT_SUCCESS(status)) {
         return status;
     }
+    /*
+     * P1 skeleton has no file virtualization callbacks yet. Fail closed rather
+     * than accepting a policy whose writes would pass through to the host.
+     * P2 flips this on together with the pre/post-operation callbacks.
+     */
+    if ((policy->Flags & IBX_WIRE_FLAG_FILES) != 0) {
+        FreeBoxPolicy(policy);
+        return STATUS_NOT_SUPPORTED;
+    }
     InsertOrReplacePolicy(policy);
     return STATUS_SUCCESS;
 }

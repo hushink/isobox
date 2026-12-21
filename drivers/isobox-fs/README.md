@@ -8,7 +8,8 @@
   - `0x0022A004` `IOCTL_ISOBOX_SET_BOX_POLICY`（function `0x801`）
   - `0x0022A008` `IOCTL_ISOBOX_REMOVE_BOX`（function `0x802`）
   - 载荷格式与 `crates/isobox/src/driver.rs` 一致（版本 1，UTF-16LE 字符串，每盒策略按 box_id 替换/移除）。
-- 策略表通过自旋锁保护；解析失败返回 `STATUS_INVALID_PARAMETER`。
+- 策略表通过自旋锁保护；解析失败返回 `STATUS_INVALID_PARAMETER`。P2 回调实现前，携带 `files` 标志的策略返回 `STATUS_NOT_SUPPORTED`（fail-closed），不会在回调尚未实现时放行写穿透。
+- `virt_core.c/.h`：文件虚拟化路由核心（纯 C，可宿主机测试）：按显式映射/盒 profile/系统关键目录/虚拟化根（`C:\Users`、`C:\ProgramData`、`C:\Program Files`、`C:\Program Files (x86)`）判定 read/write/delete/enum 路由，并构造 `<box_dir>\virtual\<Drive>\...` 与墓碑路径；畸形路径（相对路径、`.`/`..`、空组件）fail-closed。
 
 ## 构建
 
@@ -27,6 +28,11 @@ gcc -std=c17 -Wall -Wextra -Werror -I drivers/isobox-fs `
   drivers/isobox-fs/tests/wire_test.c drivers/isobox-fs/policy_wire.c `
   -o target/wire_test.exe
 target/wire_test.exe
+
+gcc -std=c17 -Wall -Wextra -Werror -I drivers/isobox-fs `
+  drivers/isobox-fs/tests/virt_core_test.c drivers/isobox-fs/virt_core.c `
+  -o target/virt_core_test.exe
+target/virt_core_test.exe
 ```
 
 ## 测试签名 VM 中的加载步骤（尚未在当前宿主验证）
