@@ -254,7 +254,9 @@ impl Isobox {
     }
 
     pub fn delete_snapshot(&self, id: &BoxId, name: &str) -> Result<(), IsoboxError> {
-        snapshot::delete(self.store.layout(), id, name)?;
+        let layout = self.store.layout();
+        let _lock = acquire_exclusive(layout, id)?;
+        snapshot::delete(layout, id, name)?;
         self.hub.publish(EventKind::SnapshotDeleted {
             box_id: id.clone(),
             name: name.to_owned(),

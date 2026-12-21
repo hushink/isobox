@@ -366,6 +366,25 @@ fn snapshot_mutations_require_no_active_session() {
 }
 
 #[test]
+fn delete_snapshot_requires_no_active_session() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    api.create_snapshot(&rec.id, "s1").unwrap();
+
+    let lock = BoxLock::acquire(api.store().layout(), &rec.id).unwrap();
+    assert!(matches!(
+        api.delete_snapshot(&rec.id, "s1"),
+        Err(IsoboxError::SessionActive(_))
+    ));
+    drop(lock);
+
+    api.delete_snapshot(&rec.id, "s1").unwrap();
+    assert!(api.list_snapshots(&rec.id).unwrap().is_empty());
+}
+
+#[test]
 fn export_through_api() {
     let tmp = TempRoot::new();
     let fake = FakeHelper::new();
