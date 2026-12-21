@@ -1,5 +1,6 @@
 //! isobox: UI-agnostic Windows high-isolation sandbox library (v1).
 
+pub mod api;
 pub mod box_lock;
 pub mod event;
 pub mod helper;
@@ -11,6 +12,7 @@ pub mod policy;
 pub mod snapshot;
 pub mod store;
 
+pub use api::{Isobox, IsoboxError};
 pub use event::{Event, EventHub, EventKind};
 pub use id::{BoxId, IdError};
 pub use layout::{Layout, SnapshotNameError};

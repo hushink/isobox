@@ -1,0 +1,388 @@
+use isobox::api::{Isobox, IsoboxError};
+use isobox::box_lock::BoxLock;
+use isobox::helper::{HelperClient, HelperCommand, HelperError};
+use isobox::platform::crypto::unprotect_secret;
+use isobox::{
+    BoxId, EventKind, Mapping, MappingAccess, NetworkMode, NetworkPolicy, Policy, StoreError,
+};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("isobox-test-{}", BoxId::generate()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempRoot(dir)
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeHelper {
+    state: Arc<Mutex<FakeState>>,
+}
+
+#[derive(Default)]
+struct FakeState {
+    commands: Vec<HelperCommand>,
+    fail_provision: bool,
+    fail_network: bool,
+}
+
+impl FakeHelper {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn commands(&self) -> Vec<HelperCommand> {
+        self.state.lock().unwrap().commands.clone()
+    }
+
+    fn clear(&self) {
+        self.state.lock().unwrap().commands.clear();
+    }
+
+    fn set_fail_provision(&self, v: bool) {
+        self.state.lock().unwrap().fail_provision = v;
+    }
+
+    fn set_fail_network(&self, v: bool) {
+        self.state.lock().unwrap().fail_network = v;
+    }
+}
+
+impl HelperClient for FakeHelper {
+    fn execute(&self, command: HelperCommand) -> Result<(), HelperError> {
+        let mut state = self.state.lock().unwrap();
+        let fail = match &command {
+            HelperCommand::ProvisionBox { .. } => state.fail_provision,
+            HelperCommand::ApplyNetworkPolicy { .. } => state.fail_network,
+            _ => false,
+        };
+        state.commands.push(command);
+        if fail {
+            Err(HelperError::Rejected("fake helper failure".to_string()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn with_network(network: NetworkPolicy) -> Policy {
+    Policy {
+        network,
+        ..Policy::default()
+    }
+}
+
+#[test]
+fn create_box_provisions_and_stores_credential() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let events = api.subscribe();
+    let policy = Policy::default();
+
+    let rec = api.create_box("浏览器沙盒", &policy).unwrap();
+    assert_eq!(rec.display_name, "浏览器沙盒");
+
+    let cmds = fake.commands();
+    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    let HelperCommand::ProvisionBox {
+        box_id,
+        password,
+        profile_dir,
+    } = &cmds[0]
+    else {
+        panic!("first command must be ProvisionBox: {:?}", cmds[0]);
+    };
+    assert_eq!(box_id, &rec.id);
+    assert_eq!(profile_dir, &api.store().layout().profile_dir(&rec.id));
+    assert_eq!(password.len(), 32);
+    match &cmds[1] {
+        HelperCommand::ApplyNetworkPolicy {
+            box_id,
+            policy: applied,
+        } => {
+            assert_eq!(box_id, &rec.id);
+            assert_eq!(applied, &policy.network);
+        }
+        other => panic!("second command must be ApplyNetworkPolicy: {other:?}"),
+    }
+
+    let blob = api
+        .store()
+        .credential(&rec.id)
+        .unwrap()
+        .expect("credential stored");
+    let decrypted = String::from_utf8(unprotect_secret(&blob).unwrap()).unwrap();
+    assert_eq!(&decrypted, password);
+
+    let ev = events.try_recv().unwrap();
+    assert!(matches!(ev.kind, EventKind::BoxCreated { box_id, .. } if box_id == rec.id));
+    assert!(events.try_recv().is_err());
+    assert_eq!(api.store().list().unwrap(), vec![rec]);
+}
+
+#[test]
+fn create_box_rolls_back_when_provision_rejected() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    fake.set_fail_provision(true);
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let events = api.subscribe();
+
+    let err = api.create_box("A", &Policy::default()).unwrap_err();
+    assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
+    assert!(api.store().list().unwrap().is_empty());
+    let boxes = api.store().layout().boxes_dir();
+    assert!(!boxes.exists() || std::fs::read_dir(&boxes).unwrap().next().is_none());
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn create_box_rolls_back_when_network_policy_fails() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    fake.set_fail_network(true);
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+
+    let err = api.create_box("A", &Policy::default()).unwrap_err();
+    assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
+    assert!(api.store().list().unwrap().is_empty());
+    let cmds = fake.commands();
+    assert!(matches!(cmds[0], HelperCommand::ProvisionBox { .. }));
+    assert!(matches!(cmds[1], HelperCommand::ApplyNetworkPolicy { .. }));
+    assert!(matches!(cmds[2], HelperCommand::DeleteBox { .. }));
+}
+
+#[test]
+fn create_box_invalid_input_does_not_call_helper() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+
+    let err = api.create_box("", &Policy::default()).unwrap_err();
+    assert!(matches!(err, IsoboxError::Store(_)));
+
+    let bad_policy = Policy {
+        mappings: vec![Mapping {
+            host_path: PathBuf::from(r"relative"),
+            access: MappingAccess::ReadOnly,
+        }],
+        ..Policy::default()
+    };
+    let err = api.create_box("A", &bad_policy).unwrap_err();
+    assert!(matches!(err, IsoboxError::Store(_)));
+    assert!(fake.commands().is_empty());
+}
+
+#[test]
+fn save_policy_applies_network_and_emits_event() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    fake.clear();
+    let events = api.subscribe();
+
+    let new_policy = with_network(NetworkPolicy {
+        mode: NetworkMode::DenyAll,
+        cidrs: vec![],
+    });
+    api.save_policy(&rec.id, &new_policy).unwrap();
+
+    let cmds = fake.commands();
+    assert_eq!(cmds.len(), 1);
+    assert!(matches!(
+        &cmds[0],
+        HelperCommand::ApplyNetworkPolicy { box_id, policy }
+            if box_id == &rec.id && policy.mode == NetworkMode::DenyAll
+    ));
+    assert_eq!(api.store().get(&rec.id).unwrap().policy, new_policy);
+    let ev = events.try_recv().unwrap();
+    assert!(matches!(ev.kind, EventKind::PolicyChanged { box_id } if box_id == rec.id));
+}
+
+#[test]
+fn save_policy_rolls_back_on_helper_failure() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    let events = api.subscribe();
+
+    fake.set_fail_network(true);
+    let new_policy = with_network(NetworkPolicy {
+        mode: NetworkMode::DenyAll,
+        cidrs: vec![],
+    });
+    let err = api.save_policy(&rec.id, &new_policy).unwrap_err();
+    assert!(matches!(err, IsoboxError::Helper(_)), "{err:?}");
+    assert_eq!(api.store().get(&rec.id).unwrap().policy, Policy::default());
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn save_policy_while_session_locked_persists_without_helper_call() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    fake.clear();
+    let events = api.subscribe();
+    let lock = BoxLock::acquire(api.store().layout(), &rec.id).unwrap();
+
+    let new_policy = with_network(NetworkPolicy {
+        mode: NetworkMode::DenyAll,
+        cidrs: vec![],
+    });
+    api.save_policy(&rec.id, &new_policy).unwrap();
+    assert!(fake.commands().is_empty());
+    assert_eq!(api.store().get(&rec.id).unwrap().policy, new_policy);
+    let ev = events.try_recv().unwrap();
+    assert!(matches!(ev.kind, EventKind::PolicyChanged { .. }));
+    drop(lock);
+}
+
+#[test]
+fn delete_box_revokes_mappings_and_deletes() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let policy = Policy {
+        mappings: vec![Mapping {
+            host_path: PathBuf::from(r"C:\Data\Input"),
+            access: MappingAccess::ReadOnly,
+        }],
+        ..Policy::default()
+    };
+    let rec = api.create_box("A", &policy).unwrap();
+    fake.clear();
+    let events = api.subscribe();
+
+    api.delete_box(&rec.id).unwrap();
+    let cmds = fake.commands();
+    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert!(matches!(
+        &cmds[0],
+        HelperCommand::RevokeMapping { box_id, host_path }
+            if box_id == &rec.id && host_path == &PathBuf::from(r"C:\Data\Input")
+    ));
+    assert!(matches!(
+        &cmds[1],
+        HelperCommand::DeleteBox { box_id, .. } if box_id == &rec.id
+    ));
+    assert!(matches!(
+        api.store().get(&rec.id),
+        Err(StoreError::NotFound(_))
+    ));
+    let ev = events.try_recv().unwrap();
+    assert!(matches!(ev.kind, EventKind::BoxDeleted { box_id } if box_id == rec.id));
+}
+
+#[test]
+fn delete_box_with_active_session_errors() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    fake.clear();
+
+    let lock = BoxLock::acquire(api.store().layout(), &rec.id).unwrap();
+    let err = api.delete_box(&rec.id).unwrap_err();
+    assert!(matches!(err, IsoboxError::SessionActive(_)));
+    assert!(fake.commands().is_empty());
+    drop(lock);
+
+    api.delete_box(&rec.id).unwrap();
+}
+
+#[test]
+fn snapshots_through_api_emit_events() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    std::fs::write(
+        api.store().layout().profile_dir(&rec.id).join("f.txt"),
+        "v1",
+    )
+    .unwrap();
+    let events = api.subscribe();
+
+    api.create_snapshot(&rec.id, "s1").unwrap();
+    assert_eq!(api.list_snapshots(&rec.id).unwrap(), vec!["s1".to_string()]);
+    assert!(matches!(
+        events.try_recv().unwrap().kind,
+        EventKind::SnapshotCreated { name, .. } if name == "s1"
+    ));
+
+    api.restore_snapshot(&rec.id, "s1").unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap().kind,
+        EventKind::BoxRestored { snapshot: Some(name), .. } if name == "s1"
+    ));
+
+    api.reset_data(&rec.id).unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap().kind,
+        EventKind::BoxRestored { snapshot: None, .. }
+    ));
+
+    api.delete_snapshot(&rec.id, "s1").unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap().kind,
+        EventKind::SnapshotDeleted { name, .. } if name == "s1"
+    ));
+}
+
+#[test]
+fn snapshot_mutations_require_no_active_session() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    let lock = BoxLock::acquire(api.store().layout(), &rec.id).unwrap();
+
+    for result in [
+        api.create_snapshot(&rec.id, "s1"),
+        api.restore_snapshot(&rec.id, "s1"),
+        api.reset_data(&rec.id),
+    ] {
+        assert!(
+            matches!(result, Err(IsoboxError::SessionActive(_))),
+            "{result:?}"
+        );
+    }
+    drop(lock);
+}
+
+#[test]
+fn export_through_api() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let rec = api.create_box("A", &Policy::default()).unwrap();
+    std::fs::write(
+        api.store().layout().profile_dir(&rec.id).join("a.txt"),
+        "hello",
+    )
+    .unwrap();
+
+    let dest = tmp.0.join("out.txt");
+    api.export(&rec.id, Path::new("a.txt"), &dest).unwrap();
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hello");
+
+    let err = api
+        .export(&rec.id, Path::new("missing.txt"), &tmp.0.join("x.txt"))
+        .unwrap_err();
+    assert!(matches!(err, IsoboxError::Snapshot(_)), "{err:?}");
+}

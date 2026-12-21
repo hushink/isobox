@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::id::BoxId;
+use crate::platform::PlatformError;
 use crate::policy::{MappingAccess, NetworkPolicy};
 
 pub const HELPER_PROTOCOL_VERSION: u32 = 1;
@@ -250,5 +251,50 @@ impl std::error::Error for HelperProtocolError {}
 impl From<serde_json::Error> for HelperProtocolError {
     fn from(e: serde_json::Error) -> Self {
         HelperProtocolError::Json(e)
+    }
+}
+
+/// Executes privileged helper commands (the elevated `isobox-helper.exe` in
+/// production, fakes in tests).
+pub trait HelperClient: Send + Sync {
+    fn execute(&self, command: HelperCommand) -> Result<(), HelperError>;
+}
+
+#[derive(Debug)]
+pub enum HelperError {
+    Rejected(String),
+    Protocol(HelperProtocolError),
+    Path(HelperPathError),
+    Platform(PlatformError),
+}
+
+impl fmt::Display for HelperError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HelperError::Rejected(msg) => write!(f, "helper rejected the request: {msg}"),
+            HelperError::Protocol(e) => write!(f, "helper protocol error: {e}"),
+            HelperError::Path(e) => write!(f, "helper path error: {e}"),
+            HelperError::Platform(e) => write!(f, "helper platform error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for HelperError {}
+
+impl From<HelperProtocolError> for HelperError {
+    fn from(e: HelperProtocolError) -> Self {
+        HelperError::Protocol(e)
+    }
+}
+
+impl From<HelperPathError> for HelperError {
+    fn from(e: HelperPathError) -> Self {
+        HelperError::Path(e)
+    }
+}
+
+impl From<PlatformError> for HelperError {
+    fn from(e: PlatformError) -> Self {
+        HelperError::Platform(e)
     }
 }
