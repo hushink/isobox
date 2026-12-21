@@ -424,7 +424,7 @@ impl Isobox {
                             hub.publish(EventKind::ProcessSpawned {
                                 box_id: box_id.clone(),
                                 pid: *p,
-                                ppid: 0,
+                                ppid: process::parent_pid(*p).unwrap_or(0),
                                 exe_path: process::exe_path(*p).unwrap_or_default(),
                             });
                         }

@@ -1009,3 +1009,52 @@ fn active_session_policy_is_frozen_and_applied_next_session() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn process_spawn_events_report_parent_pids() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let rec = api.create_box("os-test-ppid", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let events = api.subscribe();
+
+    let spec = StartSpec::new(r"C:\Windows\System32\cmd.exe")
+        .args(r#"/C ping -n 2 127.0.0.1 >nul & exit 0"#);
+    api.start_session(&rec.id, &spec).unwrap().wait();
+
+    let mut spawns = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let EventKind::ProcessSpawned {
+            pid,
+            ppid,
+            exe_path,
+            ..
+        } = ev.kind
+        {
+            spawns.push((pid, ppid, exe_path));
+        }
+    }
+    let (root_pid, root_ppid) = spawns
+        .iter()
+        .find(|(_, _, p)| p.to_string_lossy().to_lowercase().ends_with("cmd.exe"))
+        .map(|(pid, ppid, _)| (*pid, *ppid))
+        .unwrap_or_else(|| panic!("root cmd spawn event missing: {spawns:?}"));
+    assert_eq!(
+        root_ppid,
+        std::process::id(),
+        "root ppid must be the host process"
+    );
+    let ping = spawns
+        .iter()
+        .find(|(_, _, p)| p.to_string_lossy().to_lowercase().ends_with("ping.exe"))
+        .unwrap_or_else(|| panic!("child ping spawn event missing: {spawns:?}"));
+    assert_eq!(
+        ping.1, root_pid,
+        "child ping ppid must be the sandbox root cmd pid; spawns={spawns:?}"
+    );
+    assert_ne!(ping.1, 0, "child ppid must not be a placeholder");
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
