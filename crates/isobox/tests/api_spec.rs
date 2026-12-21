@@ -475,6 +475,21 @@ fn new_constructor_uses_host_exe_directory() {
 }
 
 #[test]
+fn facade_lists_and_gets_boxes() {
+    let tmp = TempRoot::new();
+    let fake = FakeHelper::new();
+    let api = Isobox::with_helper(&tmp.0, Arc::new(fake.clone()));
+    let a = api.create_box("A", &Policy::default()).unwrap();
+    let b = api.create_box("B", &Policy::default()).unwrap();
+
+    assert_eq!(api.get_box(&a.id).unwrap(), a);
+    let listed = api.list_boxes().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|r| r.id == a.id));
+    assert!(listed.iter().any(|r| r.id == b.id));
+}
+
+#[test]
 fn open_default_uses_local_appdata_root() {
     let api = Isobox::open_default().unwrap();
     assert_eq!(

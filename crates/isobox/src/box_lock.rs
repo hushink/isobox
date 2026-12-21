@@ -19,6 +19,7 @@ impl BoxLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(layout.lock_path(id))?;
         match file.try_lock() {
             Ok(()) => Ok(BoxLock { file }),

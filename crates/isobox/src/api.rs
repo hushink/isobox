@@ -126,6 +126,14 @@ impl Isobox {
         &self.store
     }
 
+    pub fn list_boxes(&self) -> Result<Vec<BoxRecord>, IsoboxError> {
+        Ok(self.store.list()?)
+    }
+
+    pub fn get_box(&self, id: &BoxId) -> Result<BoxRecord, IsoboxError> {
+        Ok(self.store.get(id)?)
+    }
+
     pub fn subscribe(&self) -> Receiver<Event> {
         self.hub.subscribe()
     }

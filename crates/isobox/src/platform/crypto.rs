@@ -81,14 +81,14 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 pub fn hex_decode(s: &str) -> Result<Vec<u8>, PlatformError> {
     let bytes = s.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(PlatformError::InvalidHex);
     }
     if !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(PlatformError::InvalidHex);
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char)
             .to_digit(16)
             .ok_or(PlatformError::InvalidHex)?;

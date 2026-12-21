@@ -66,15 +66,15 @@ pub fn effective_mappings(policy: &Policy, exe_path: &Path) -> Result<Vec<Mappin
         return Err(MappingError::ExePathNotAbsolute(exe_path.to_path_buf()));
     }
     let mut out = policy.mappings.clone();
-    if policy.auto_read_only_exe_dir {
-        if let Some(dir) = exe_path.parent() {
-            let covered = out.iter().any(|m| is_same_or_ancestor(&m.host_path, dir));
-            if !covered && validate_host_path(dir).is_ok() {
-                out.push(Mapping {
-                    host_path: dir.to_path_buf(),
-                    access: MappingAccess::ReadOnly,
-                });
-            }
+    if policy.auto_read_only_exe_dir
+        && let Some(dir) = exe_path.parent()
+    {
+        let covered = out.iter().any(|m| is_same_or_ancestor(&m.host_path, dir));
+        if !covered && validate_host_path(dir).is_ok() {
+            out.push(Mapping {
+                host_path: dir.to_path_buf(),
+                access: MappingAccess::ReadOnly,
+            });
         }
     }
     Ok(out)
@@ -84,7 +84,7 @@ pub fn effective_mappings(policy: &Policy, exe_path: &Path) -> Result<Vec<Mappin
 fn path_key(p: &Path) -> String {
     p.to_string_lossy()
         .to_lowercase()
-        .trim_end_matches(|c| c == '\\' || c == '/')
+        .trim_end_matches(['\\', '/'])
         .to_owned()
 }
 

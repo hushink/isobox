@@ -153,11 +153,10 @@ fn bootstrap_profile_into_box(
         return Ok(());
     }
     let default_profile = PathBuf::from(r"C:\Users").join(account);
-    if let Ok(meta) = fs::symlink_metadata(&default_profile) {
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            fs::remove_dir(&default_profile)
-                .map_err(|e| format!("remove stale profile link: {e}"))?;
-        }
+    if let Ok(meta) = fs::symlink_metadata(&default_profile)
+        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        fs::remove_dir(&default_profile).map_err(|e| format!("remove stale profile link: {e}"))?;
     }
     if !default_profile.join("NTUSER.DAT").is_file() {
         let process = spawn_with_logon(&SpawnSpec {

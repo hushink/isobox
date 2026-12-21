@@ -111,10 +111,10 @@ pub fn export(
     if host_dest.exists() {
         return Err(SnapshotError::AlreadyExists(host_dest.to_path_buf()));
     }
-    if let Some(parent) = host_dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = host_dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     let is_dir = meta.is_dir();
     let result = if is_dir {
