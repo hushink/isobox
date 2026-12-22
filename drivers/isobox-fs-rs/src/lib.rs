@@ -63,9 +63,11 @@ const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
 const FILE_LINK_INFORMATION_CLASS: u32 = 11;
 const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13;
 const FILE_LINK_INFORMATION_BYPASS_ACCESS_CHECK_CLASS: u32 = 57;
+const FILE_DISPOSITION_INFORMATION_EX_CLASS: u32 = 64;
 const FILE_RENAME_INFORMATION_EX_CLASS: u32 = 65;
 const FILE_LINK_INFORMATION_EX_CLASS: u32 = 72;
 const FILE_LINK_INFORMATION_EX_BYPASS_ACCESS_CHECK_CLASS: u32 = 73;
+const FILE_DELETE_ON_CLOSE_OPTION: u32 = 0x0000_1000;
 const FILE_DELETE_ACCESS: u32 = 0x0001_0000;
 const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
@@ -333,15 +335,22 @@ struct DeleteOpenState {
     tombstone_is_dir: bool,
     created_tombstone: bool,
     created_virtual: bool,
+    committed: bool,
 }
 
 fn delete_open_key(path: &[u16]) -> Vec<u16> {
     path.iter().map(|&unit| fold_unit(unit)).collect()
 }
 
+struct DeleteOpenEntry {
+    key: Vec<u16>,
+    tombstone: Vec<u16>,
+    state: DeleteOpenState,
+}
+
 struct DeleteOpenTable {
     lock: UnsafeCell<KSPIN_LOCK>,
-    entries: UnsafeCell<Vec<(Vec<u16>, DeleteOpenState)>>,
+    entries: UnsafeCell<Vec<DeleteOpenEntry>>,
 }
 
 // SAFETY: accesses to `lock` and `entries` are serialized by the spinlock.
@@ -359,7 +368,7 @@ impl DeleteOpenTable {
         unsafe { KeInitializeSpinLock(self.lock.get()) };
     }
 
-    fn locked<R>(&self, f: impl FnOnce(&mut Vec<(Vec<u16>, DeleteOpenState)>) -> R) -> R {
+    fn locked<R>(&self, f: impl FnOnce(&mut Vec<DeleteOpenEntry>) -> R) -> R {
         unsafe {
             let irql = KeAcquireSpinLockRaiseToDpc(self.lock.get());
             let result = f(&mut *self.entries.get());
@@ -368,37 +377,127 @@ impl DeleteOpenTable {
         }
     }
 
-    fn set(&self, key: Vec<u16>, state: DeleteOpenState) {
+    fn set(&self, key: Vec<u16>, tombstone: Vec<u16>, state: DeleteOpenState) {
         self.locked(|entries| {
-            if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
-                entries[pos].1 = state;
+            if let Some(pos) = entries.iter().position(|entry| entry.key == key) {
+                entries[pos].tombstone = tombstone;
+                entries[pos].state = state;
             } else {
                 if entries.len() >= 4096 {
                     entries.remove(0);
                 }
-                entries.push((key, state));
+                entries.push(DeleteOpenEntry {
+                    key,
+                    tombstone,
+                    state,
+                });
             }
         });
     }
 
-    fn remove(&self, key: &[u16]) -> Option<DeleteOpenState> {
+    fn contains(&self, key: &[u16]) -> bool {
+        self.locked(|entries| entries.iter().any(|entry| entry.key.as_slice() == key))
+    }
+
+    fn set_committed(&self, key: &[u16], committed: bool) {
         self.locked(|entries| {
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.key.as_slice() == key) {
+                entry.state.committed = committed;
+            }
+        });
+    }
+
+    fn take(&self, key: &[u16]) -> Option<(Vec<u16>, DeleteOpenState)> {
+        let entry = self.locked(|entries| {
             entries
                 .iter()
-                .position(|(k, _)| k.as_slice() == key)
-                .map(|pos| entries.remove(pos).1)
-        })
+                .position(|entry| entry.key.as_slice() == key)
+                .map(|pos| entries.remove(pos))
+        });
+        entry.map(|entry| (entry.tombstone, entry.state))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.locked(|entries| entries.is_empty())
     }
 
     fn clear(&self) {
-        self.locked(|entries| {
-            let old = core::mem::take(entries);
-            drop(old);
-        });
+        let old = self.locked(|entries| core::mem::take(entries));
+        drop(old);
     }
 }
 
 static DELETE_OPENS: DeleteOpenTable = DeleteOpenTable::new();
+
+struct PendingDisposition {
+    file_object: usize,
+    key: Vec<u16>,
+    delete_flag: bool,
+}
+
+struct PendingDispositionTable {
+    lock: UnsafeCell<KSPIN_LOCK>,
+    entries: UnsafeCell<Vec<PendingDisposition>>,
+}
+
+// SAFETY: accesses to `lock` and `entries` are serialized by the spinlock.
+unsafe impl Sync for PendingDispositionTable {}
+
+impl PendingDispositionTable {
+    const fn new() -> Self {
+        Self {
+            lock: UnsafeCell::new(0),
+            entries: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    unsafe fn init(&self) {
+        unsafe { KeInitializeSpinLock(self.lock.get()) };
+    }
+
+    fn locked<R>(&self, f: impl FnOnce(&mut Vec<PendingDisposition>) -> R) -> R {
+        unsafe {
+            let irql = KeAcquireSpinLockRaiseToDpc(self.lock.get());
+            let result = f(&mut *self.entries.get());
+            KeReleaseSpinLock(self.lock.get(), irql);
+            result
+        }
+    }
+
+    fn set(&self, file_object: usize, key: Vec<u16>, delete_flag: bool) {
+        self.locked(|entries| {
+            if let Some(pos) = entries.iter().position(|entry| entry.file_object == file_object) {
+                entries[pos].key = key;
+                entries[pos].delete_flag = delete_flag;
+            } else {
+                if entries.len() >= 4096 {
+                    entries.remove(0);
+                }
+                entries.push(PendingDisposition {
+                    file_object,
+                    key,
+                    delete_flag,
+                });
+            }
+        });
+    }
+
+    fn take(&self, file_object: usize) -> Option<PendingDisposition> {
+        self.locked(|entries| {
+            entries
+                .iter()
+                .position(|entry| entry.file_object == file_object)
+                .map(|pos| entries.remove(pos))
+        })
+    }
+
+    fn clear(&self) {
+        let old = self.locked(|entries| core::mem::take(entries));
+        drop(old);
+    }
+}
+
+static PENDING_DISPOSITIONS: PendingDispositionTable = PendingDispositionTable::new();
 
 unsafe fn drop_dir_state(ptr: *mut DirQueryState) {
     if !ptr.is_null() {
@@ -422,7 +521,7 @@ static CALLBACKS: SyncWrapper<[flt::FLT_OPERATION_REGISTRATION; 5]> = SyncWrappe
         MajorFunction: IRP_MJ_SET_INFORMATION_MAJOR,
         Flags: 0,
         PreOperation: Some(isobox_pre_set_info),
-        PostOperation: None,
+        PostOperation: Some(isobox_post_set_info),
         Reserved1: null_mut(),
     },
     flt::FLT_OPERATION_REGISTRATION {
@@ -2057,7 +2156,9 @@ unsafe fn handle_virtual_rename_request(
     else {
         return unsafe { complete_status(data, STATUS_OBJECT_NAME_NOT_FOUND) };
     };
-    let pending = DELETE_OPENS.remove(&delete_open_key(&source_resolved.nt_path));
+    let pending = DELETE_OPENS
+        .take(&delete_open_key(&source_resolved.nt_path))
+        .map(|(_, state)| state);
     let resolved_target = if root.is_null() {
         resolve_host_path(policy, target_raw)
     } else {
@@ -2296,7 +2397,9 @@ unsafe extern "C" fn isobox_pre_set_info(
             | FILE_LINK_INFORMATION_EX_CLASS
             | FILE_LINK_INFORMATION_EX_BYPASS_ACCESS_CHECK_CLASS
     );
-    if !is_rename && !is_link {
+    let is_disposition = class == FILE_DISPOSITION_INFORMATION_CLASS
+        || class == FILE_DISPOSITION_INFORMATION_EX_CLASS;
+    if !is_rename && !is_link && !is_disposition {
         return no_callback;
     }
     let mut sid_buf = [0u8; sid::SID_MAX_BYTES];
@@ -2314,6 +2417,27 @@ unsafe extern "C" fn isobox_pre_set_info(
     }
     if (policy.flags & wire::WIRE_FLAG_DENY_WRITES) != 0 {
         return no_callback;
+    }
+    if is_disposition {
+        let Some(delete_flag) = parse_disposition_delete(class, info_buffer, info_len) else {
+            return no_callback;
+        };
+        let (instance, file_object) =
+            unsafe { ((*flt_objects).Instance, (*flt_objects).FileObject) };
+        if instance.is_null() || file_object.is_null() {
+            return no_callback;
+        }
+        let Some(source_resolved) =
+            (unsafe { resolve_file_object_path(&policy, instance, file_object) })
+        else {
+            return no_callback;
+        };
+        let key = delete_open_key(&source_resolved.nt_path);
+        if !DELETE_OPENS.contains(&key) {
+            return no_callback;
+        }
+        PENDING_DISPOSITIONS.set(file_object as usize, key, delete_flag);
+        return flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_WITH_CALLBACK;
     }
     let Some((replace, root, target_raw)) =
         (unsafe { parse_rename_info(info_buffer, info_len, class) })
@@ -2335,6 +2459,48 @@ unsafe extern "C" fn isobox_pre_set_info(
             target_raw,
         )
     }
+}
+
+fn parse_disposition_delete(class: u32, info_buffer: *const c_void, info_len: u32) -> Option<bool> {
+    if info_buffer.is_null() {
+        return None;
+    }
+    if class == FILE_DISPOSITION_INFORMATION_CLASS {
+        if info_len < 1 {
+            return None;
+        }
+        return Some(unsafe { *(info_buffer as *const u8) } != 0);
+    }
+    if info_len < 4 {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(info_buffer as *const u8, 4) };
+    let flags = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    Some((flags & 1) != 0)
+}
+
+unsafe extern "C" fn isobox_post_set_info(
+    data: flt::PFLT_CALLBACK_DATA,
+    flt_objects: flt::PCFLT_RELATED_OBJECTS,
+    _completion_context: PVOID,
+    _flags: flt::FLT_POST_OPERATION_FLAGS,
+) -> flt::FLT_POSTOP_CALLBACK_STATUS {
+    let finished = flt::_FLT_POSTOP_CALLBACK_STATUS::FLT_POSTOP_FINISHED_PROCESSING;
+    if data.is_null() || flt_objects.is_null() {
+        return finished;
+    }
+    let file_object = unsafe { (*flt_objects).FileObject };
+    if file_object.is_null() {
+        return finished;
+    }
+    let Some(pending) = PENDING_DISPOSITIONS.take(file_object as usize) else {
+        return finished;
+    };
+    let status = unsafe { (*data).IoStatus.__bindgen_anon_1.Status };
+    if status >= 0 {
+        DELETE_OPENS.set_committed(&pending.key, pending.delete_flag);
+    }
+    finished
 }
 
 unsafe fn virtualize_with_name(
@@ -2490,12 +2656,14 @@ unsafe fn virtualize_with_name(
             }
             let mut created_tombstone = false;
             let mut created_virtual = false;
+            let mut tombstone_path: Vec<u16> = Vec::new();
             if host_exists {
                 let Some(tpath) = (unsafe {
                     build_virt_path(policy, volume.drive, &volume.nt_name, host_path, true)
                 }) else {
                     return unsafe { deny_pre_create(data) };
                 };
+                tombstone_path = tpath.clone();
                 match unsafe { tombstone_kind_at(null_mut(), &tpath) } {
                     Ok(Some(_)) => {}
                     Ok(None) => {
@@ -2530,15 +2698,17 @@ unsafe fn virtualize_with_name(
             if created_tombstone || created_virtual {
                 DELETE_OPENS.set(
                     delete_open_key(&vpath),
+                    tombstone_path,
                     DeleteOpenState {
                         virtual_is_dir: is_dir,
                         tombstone_is_dir: host_kind == Some(true),
                         created_tombstone,
                         created_virtual,
+                        committed: (create_options & FILE_DELETE_ON_CLOSE_OPTION) != 0,
                     },
                 );
             } else {
-                let _ = DELETE_OPENS.remove(&delete_open_key(&vpath));
+                let _ = DELETE_OPENS.take(&delete_open_key(&vpath));
             }
             unsafe { redirect_create(data, &mut vpath) }
                 .unwrap_or_else(|| unsafe { deny_pre_create(data) })
@@ -3178,6 +3348,126 @@ unsafe extern "C" fn isobox_post_dir_control(
     finished
 }
 
+unsafe fn current_handle_file_is_empty(
+    instance: flt::PFLT_INSTANCE,
+    file_object: flt::PFILE_OBJECT,
+) -> bool {
+    let mut info = [0u8; 24];
+    let mut returned = 0u32;
+    let status = unsafe {
+        flt::FltQueryInformationFile(
+            instance,
+            file_object,
+            info.as_mut_ptr() as *mut c_void,
+            info.len() as u32,
+            5, // FileStandardInformation
+            &mut returned,
+        )
+    };
+    if status < 0 {
+        return false;
+    }
+    let eof = u64::from_le_bytes([
+        info[8], info[9], info[10], info[11], info[12], info[13], info[14], info[15],
+    ]);
+    let is_dir = info[21] != 0;
+    !is_dir && eof == 0
+}
+
+unsafe fn restore_source_on_cleanup(
+    box_instance: flt::PFLT_INSTANCE,
+    file_object: flt::PFILE_OBJECT,
+    src_virtual_nt: &[u16],
+    src_tombstone_nt: &[u16],
+    pending: DeleteOpenState,
+) {
+    if pending.created_virtual {
+        let should_delete = if pending.virtual_is_dir {
+            true
+        } else {
+            unsafe { current_handle_file_is_empty(box_instance, file_object) }
+        };
+        if should_delete {
+            let mut disposition = [1u8; 1];
+            let status = unsafe {
+                flt::FltSetInformationFile(
+                    box_instance,
+                    file_object,
+                    disposition.as_mut_ptr() as *mut c_void,
+                    disposition.len() as u32,
+                    FILE_DISPOSITION_INFORMATION_CLASS as flt::FILE_INFORMATION_CLASS,
+                )
+            };
+            if status < 0 {
+                let _ = unsafe {
+                    delete_path_if_exists(box_instance, src_virtual_nt, pending.virtual_is_dir)
+                };
+            }
+        }
+    }
+    if pending.created_tombstone {
+        unsafe { remove_tombstone(box_instance, src_tombstone_nt, pending.tombstone_is_dir) };
+    }
+}
+
+unsafe fn cleanup_pending_delete_open(flt_objects: flt::PCFLT_RELATED_OBJECTS) {
+    if flt_objects.is_null() {
+        return;
+    }
+    let (instance, file_object) = unsafe { ((*flt_objects).Instance, (*flt_objects).FileObject) };
+    if file_object.is_null() {
+        return;
+    }
+    let _ = PENDING_DISPOSITIONS.take(file_object as usize);
+    if instance.is_null()
+        || DELETE_OPENS.is_empty()
+        || unsafe { KeGetCurrentIrql() } != wdk_sys::PASSIVE_LEVEL as u8
+    {
+        return;
+    }
+    let mut sid_buf = [0u8; sid::SID_MAX_BYTES];
+    let Some(sid_len) = (unsafe { current_process_sid(&mut sid_buf) }) else {
+        return;
+    };
+    let Some(policy) = POLICIES.lookup_by_sid(&sid_buf[..sid_len]) else {
+        return;
+    };
+    if (policy.flags & wire::WIRE_FLAG_FILES) == 0
+        || (policy.flags & wire::WIRE_FLAG_DENY_WRITES) != 0
+    {
+        return;
+    }
+    let Some(resolved) = (unsafe { resolve_file_object_path(&policy, instance, file_object) }) else {
+        return;
+    };
+    let key = delete_open_key(&resolved.nt_path);
+    let Some((tombstone, state)) = DELETE_OPENS.take(&key) else {
+        return;
+    };
+    if state.committed {
+        return;
+    }
+    let Some(box_instance) = (unsafe { instance_for_policy_box(&policy) }) else {
+        return;
+    };
+    let exists = matches!(
+        unsafe { probe_kind(box_instance, &resolved.nt_path) },
+        Ok(Some(_))
+    );
+    if exists {
+        unsafe {
+            restore_source_on_cleanup(
+                box_instance,
+                file_object,
+                &resolved.nt_path,
+                &tombstone,
+                state,
+            );
+        }
+    }
+    unsafe { flt::FltObjectDereference(box_instance as *mut c_void) };
+}
+
 unsafe extern "C" fn isobox_pre_cleanup(
     _data: flt::PFLT_CALLBACK_DATA,
     flt_objects: flt::PCFLT_RELATED_OBJECTS,
@@ -3192,6 +3482,7 @@ unsafe extern "C" fn isobox_pre_cleanup(
                 unsafe { drop_dir_state(ptr) };
             }
         }
+        unsafe { cleanup_pending_delete_open(flt_objects) };
     }
     no_callback
 }
@@ -3207,6 +3498,7 @@ unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt:
             drop_dir_state(state);
         }
         DELETE_OPENS.clear();
+        PENDING_DISPOSITIONS.clear();
         let policies = POLICIES.clear();
         drop(policies);
     }
@@ -3360,6 +3652,7 @@ pub unsafe extern "system" fn driver_entry(
         POLICIES.init();
         DIR_STATES.init();
         DELETE_OPENS.init();
+        PENDING_DISPOSITIONS.init();
         registry::init();
         let driver_ref = &mut *driver;
         driver_ref.MajorFunction[IRP_MJ_CREATE as usize] = Some(dispatch_pass_through);

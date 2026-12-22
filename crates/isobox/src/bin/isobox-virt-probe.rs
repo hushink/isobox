@@ -289,6 +289,28 @@ fn run(args: &[String]) -> std::io::Result<()> {
             };
             fs::write(out, result)
         }
+        [mode, target, out] if mode == "open-delete" => {
+            let path_w = to_wide(target);
+            let handle = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    0x0001_0000, // DELETE
+                    0,            // no sharing
+                    std::ptr::null(),
+                    3,            // OPEN_EXISTING
+                    0x80,         // FILE_ATTRIBUTE_NORMAL
+                    std::ptr::null_mut(),
+                )
+            };
+            let result = if handle == (-1isize as *mut c_void) {
+                let e = std::io::Error::last_os_error();
+                format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1))
+            } else {
+                unsafe { CloseHandle(handle) };
+                "ok".to_string()
+            };
+            fs::write(out, result)
+        }
         [mode, target, out] if mode == "list" => {
             let result = match fs::read_dir(target) {
                 Ok(entries) => {

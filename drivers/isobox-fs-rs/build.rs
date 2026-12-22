@@ -58,6 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .allowlist_function("FltGetFileNameInformationUnsafe")
         .allowlist_function("FltQueryDirectoryFile")
         .allowlist_function("FltReadFile")
+        .allowlist_function("FltQueryInformationFile")
         .allowlist_function("FltWriteFile")
         .allowlist_function("FltSetInformationFile")
         .allowlist_function("ObReferenceObjectByHandle")
