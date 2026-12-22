@@ -81,6 +81,7 @@
 - 长路径/穿越/性能基线回归（2026-12-23）：真实盒 os-test `real_box_handles_long_paths_traversal_and_soak_with_driver` 在 VM 通过，覆盖 15 层深目录（路径长度 >400）虚拟创建/写入/读取、`..` 相对穿越路径写入仍落在虚拟层且宿主外目录不变、200 轮写/读/rename/删除 soak（约 734ms 量级）与宿主目录保持不变。
 - 多盒 ICMP 并发策略回归（2026-12-23）：真实盒 os-test `network_policy_isolates_multibox_icmp_under_concurrent_updates_with_driver` 在 VM 通过，两个盒并行线程并发更新各自 ICMP 策略（deny-all / allow-all）后同时 ping `127.0.0.1`，结果为 A 阻断、B 放行且互不影响，随后交换策略再次验证。
 - ICMP 非 echo 语义回归（2026-12-23）：`isobox-driver-core` 新增 `is_policy_icmp_v4/v6` 主体类型分类测试（echo/router solicitation/timestamp/information/address mask 与 ICMPv6 node information query 受策略约束，错误/应答/ND/MLD 放行），驱动 callout 使用该分类；真实盒 os-test `raw_non_echo_icmp_queries_are_denied_for_standard_sandbox_with_driver` 验证标准沙盒账户 raw ICMP timestamp 请求无论 allow-all/deny-all 均由 Windows 返回 `WSAEACCES`（10013）。
+- ICMP 并发压力与第三方 WFP 共存回归（2026-12-23）：真实盒 os-test `network_policy_multibox_icmp_stress_with_firewall_coexist_with_driver` 在 VM 通过，添加 Windows Firewall 第三方出站规则（阻断 TCP 9）期间，两盒进行 6 轮并行策略更新（每轮每盒并发 3 次更新）与并发 ping，策略按盒交替阻断/放行均符合预期，规则与测试目录测试后已清理。
 - 全量 Driver Verifier 复扫（2026-12-23，Standard Flags）：注册表矩阵（含 class 0/1/2/3/4 查询）、ICMP 矩阵（含预热与重载）与 22 项真实盒文件虚拟化 os-test（删除/重建/替换、rename copy-up 合并、reparse/junction 与硬链接边界、未提交 DELETE 回滚/窗口写入与目录枚举、ADS、mmap、TxF fail-closed、目录墓碑 ADS 标记、稀疏文件虚拟化/copy-up、跨卷 Q: 路径与 rename、多盒并发隔离、oplock Level 2、隐藏/系统属性 copy-up）全部通过，Verifier 记录 load 25 / unload 25，无 bugcheck；随后已 `/reset`、重启，并清理测试账号/用户目录/临时目录/测试目录/服务/驱动/证书/旧 minidump，复核无残留。
 - 测试账号、用户目录、测试目录、服务、驱动文件、注册表测试键与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
@@ -130,7 +131,7 @@ sc.exe delete isobox-fs
 - P2 剩余硬化：所有权/SACL 审计保真（需 `SeRestorePrivilege`/`SeSecurityPrivilege`；DACL 已复制并注入沙盒 ACE）、更长时/大规模 fuzz 压力（基础长路径/穿越/200 轮 soak 性能基线已通过 VM 验证；reparse/junction、硬链接 profile 白名单与宿主 fail-closed、ADS、内存映射写入、打开写入 copy-up、时间戳/属性 copy-up、DACL copy-up、稀疏文件属性/内容与空洞分配保留、跨卷 host 路径与 rename、多盒并发隔离、oplock Level 2 与 Level 1/Batch/Filter + ack、TxF 事务 fail-closed 已通过 VM 验证）。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
 - P4 注册表虚拟化扩展：完整事务提交/回滚语义（当前按设计 fail-closed 返回 `STATUS_NOT_SUPPORTED`）、更长时多用户注册表并发压力与其余 API/畸形指针矩阵（`NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 未映射输出缓冲已在 VM 验证由内核探测返回 `STATUS_ACCESS_VIOLATION`；`KEY_INFORMATION` class 0–9 已处理，class 9 返回系统不支持的原始状态；hive load/save/restore/replace/unload 对策略 SID 已显式 fail-closed；多盒并发虚拟键隔离已验证）。
-- P5 ICMP callout 加固：更长时多盒策略并发更新/高频 ping 压力、入站 ICMP 过滤（Windows ICMP echo responder 属内核/System，无沙盒 SID 归属，当前不承诺；非 echo 查询类型策略主体分类已实现，标准沙盒 raw 发送由 OS 拒绝）。
+- P5 ICMP callout 加固：入站 ICMP 过滤（Windows ICMP echo responder 属内核/System，无沙盒 SID 归属，当前不承诺；非 echo 查询类型策略主体分类、多盒并发策略更新/压力与 Windows Firewall 第三方 WFP 规则共存已通过 VM 验证，标准沙盒 raw 发送由 OS 拒绝）。
 - 文件虚拟化：ACL/完整元数据保真（HIDDEN/SYSTEM 属性与时间戳已验证；ACL/所有权不复制，虚拟文件使用盒虚拟目录继承 ACL）、更长时/恶意路径压力、性能基线；正式 EV/WHQL/Attestation 签名与发布安装器待完成。
 
 旧 C 原型保留在 `../isobox-fs/` 作为参考，待 Rust 驱动功能对齐后再决定移除。

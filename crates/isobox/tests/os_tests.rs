@@ -2562,6 +2562,23 @@ impl Drop for DirGuard {
     }
 }
 
+struct FirewallRuleGuard(String);
+
+impl Drop for FirewallRuleGuard {
+    fn drop(&mut self) {
+        let name = format!("name={}", self.0);
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                name.as_str(),
+            ])
+            .status();
+    }
+}
+
 #[test]
 fn real_box_virtualizes_unmapped_writes_with_driver() {
     require_admin();
@@ -6503,6 +6520,133 @@ fn real_box_handles_long_paths_traversal_and_soak_with_driver() {
 
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
+}
+
+#[test]
+fn network_policy_multibox_icmp_stress_with_firewall_coexist_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let rec_a = api.create_box("os-test-icmp-stress-a", &Policy::default()).unwrap();
+    let mut guard_a = BoxGuard::new(&api, rec_a.id.clone());
+    let rec_b = api.create_box("os-test-icmp-stress-b", &Policy::default()).unwrap();
+    let mut guard_b = BoxGuard::new(&api, rec_b.id.clone());
+    let sid_a = lookup_account_sid(rec_a.id.as_str()).unwrap();
+    let sid_b = lookup_account_sid(rec_b.id.as_str()).unwrap();
+
+    let rule_name = format!("IsoboxCoexist-{}", std::process::id());
+    let rule_arg = format!("name={rule_name}");
+    let status = std::process::Command::new("netsh")
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            rule_arg.as_str(),
+            "dir=out",
+            "action=block",
+            "protocol=tcp",
+            "remoteport=9",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "add firewall coexist rule");
+    let _rule_guard = FirewallRuleGuard(rule_name);
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-icmp-stress-{}",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    for sid in [&sid_a, &sid_b] {
+        isobox::helper_ops::acl_grant_sid(&stage, sid, MappingAccess::ReadOnly).unwrap();
+        isobox::helper_ops::acl_grant_sid(&probe_exe, sid, MappingAccess::ReadOnly).unwrap();
+    }
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid_a, MappingAccess::ReadOnly)
+            .unwrap();
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid_b, MappingAccess::ReadOnly)
+            .unwrap();
+    }
+
+    let profile_a = api.store().layout().profile_dir(&rec_a.id);
+    let profile_b = api.store().layout().profile_dir(&rec_b.id);
+    let deny_policy = Policy {
+        network: NetworkPolicy {
+            mode: NetworkMode::DenyAll,
+            cidrs: Vec::new(),
+            domains: Vec::new(),
+            inbound: Default::default(),
+        },
+        ..Policy::default()
+    };
+    let allow_policy = Policy::default();
+    for round in 0..6 {
+        let a_policy = if round % 2 == 0 { &deny_policy } else { &allow_policy };
+        let b_policy = if round % 2 == 0 { &allow_policy } else { &deny_policy };
+        std::thread::scope(|scope| {
+            let update_a = scope.spawn(|| {
+                for _ in 0..3 {
+                    api.save_policy(&rec_a.id, a_policy).unwrap();
+                }
+            });
+            let update_b = scope.spawn(|| {
+                for _ in 0..3 {
+                    api.save_policy(&rec_b.id, b_policy).unwrap();
+                }
+            });
+            update_a.join().unwrap();
+            update_b.join().unwrap();
+        });
+        let spec_a = StartSpec::new(&probe_exe).args(format!(
+            "ping-v4 \"127.0.0.1\" \"{}\"",
+            profile_a.join("stress-a.txt").display()
+        ));
+        let spec_b = StartSpec::new(&probe_exe).args(format!(
+            "ping-v4 \"127.0.0.1\" \"{}\"",
+            profile_b.join("stress-b.txt").display()
+        ));
+        let session_a = api.start_session(&rec_a.id, &spec_a).unwrap();
+        let session_b = api.start_session(&rec_b.id, &spec_b).unwrap();
+        session_a.wait();
+        session_b.wait();
+        let result_a = std::fs::read_to_string(profile_a.join("stress-a.txt"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let result_b = std::fs::read_to_string(profile_b.join("stress-b.txt"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        assert_eq!(result_a, if round % 2 == 0 { "blocked" } else { "ok" });
+        assert_eq!(result_b, if round % 2 == 0 { "ok" } else { "blocked" });
+    }
+
+    println!("SUMMARY|real-box-multibox-icmp-stress-coexist|ok");
+    api.delete_box(&rec_a.id).unwrap();
+    guard_a.disarm();
+    api.delete_box(&rec_b.id).unwrap();
+    guard_b.disarm();
 }
 
 #[test]
