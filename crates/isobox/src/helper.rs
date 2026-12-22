@@ -356,6 +356,20 @@ pub trait HelperClient: Send + Sync {
     ) -> Result<Option<String>, HelperError> {
         self.execute(command).map(|_| None)
     }
+
+    /// Install/start/verify the mandatory kernel driver via the elevated helper.
+    fn install_driver(&self) -> Result<(), HelperError> {
+        Err(HelperError::Rejected(
+            "driver installation is not supported by this helper client".to_string(),
+        ))
+    }
+
+    /// Stop and remove the kernel driver service and image via the elevated helper.
+    fn uninstall_driver(&self) -> Result<(), HelperError> {
+        Err(HelperError::Rejected(
+            "driver removal is not supported by this helper client".to_string(),
+        ))
+    }
 }
 
 #[derive(Debug)]

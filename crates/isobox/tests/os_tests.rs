@@ -623,6 +623,78 @@ fn network_policy_without_driver_reports_icmp_degradation() {
 }
 
 #[test]
+fn driver_service_is_installed_and_started_by_helper() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+
+    api.ensure_driver().unwrap();
+    api.ensure_driver().unwrap();
+    let version =
+        isobox::driver::query_driver_version(&isobox::driver::KernelDriverClient).unwrap();
+    assert_eq!(version.protocol, isobox::driver::DRIVER_PROTOCOL_VERSION);
+    assert_eq!(
+        version.icmp_protocol,
+        isobox::driver::DRIVER_ICMP_PROTOCOL_VERSION
+    );
+
+    let events = api.subscribe();
+    let policy = Policy {
+        network: NetworkPolicy {
+            mode: NetworkMode::DenyAll,
+            cidrs: Vec::new(),
+            domains: Vec::new(),
+            inbound: Default::default(),
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("os-test-drvsvc", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let kinds: Vec<EventKind> = events.try_iter().map(|e| e.kind).collect();
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::PolicyWarning { .. })),
+        "installed driver must enforce ICMP without degradation: {kinds:?}"
+    );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn driver_service_is_uninstalled_by_helper() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    api.ensure_driver().unwrap();
+    api.uninstall_driver().unwrap();
+    let err = isobox::driver::query_driver_version(&isobox::driver::KernelDriverClient)
+        .unwrap_err();
+    assert!(
+        matches!(err, isobox::driver::DriverError::Unavailable(_)),
+        "driver must be unavailable after uninstall: {err:?}"
+    );
+    assert!(
+        !Path::new(r"C:\Windows\System32\drivers\isobox-fs.sys").exists(),
+        "installed driver image must be removed"
+    );
+    api.uninstall_driver().unwrap();
+}
+
+#[test]
 fn read_write_mapping_env_injection_and_acl_revocation() {
     require_admin();
     let tmp = TempRoot::in_dir(PathBuf::from(r"C:\ProgramData"));

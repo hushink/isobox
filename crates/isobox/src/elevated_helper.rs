@@ -64,15 +64,8 @@ impl ElevatedHelper {
     }
 }
 
-impl HelperClient for ElevatedHelper {
-    fn execute(&self, command: HelperCommand) -> Result<(), HelperError> {
-        self.execute_with_warning(command).map(|_| ())
-    }
-
-    fn execute_with_warning(
-        &self,
-        command: HelperCommand,
-    ) -> Result<Option<String>, HelperError> {
+impl ElevatedHelper {
+    fn check_elevation_path(&self) -> Result<(), HelperError> {
         if self.mode == LaunchMode::Elevate {
             if is_process_elevated()? {
                 // Already elevated: writability of the helper path does not
@@ -82,13 +75,66 @@ impl HelperClient for ElevatedHelper {
                 check_helper_path_safe(&self.helper_path)?;
             }
         }
+        Ok(())
+    }
+
+    fn run_driver_command(&self, extra_arg: &str) -> Result<(), HelperError> {
+        self.check_elevation_path()?;
+        let nonce = crypto::generate_nonce()?;
+        let pipe_name = format!(r"\\.\pipe\isobox-{nonce}");
+        let spawned = match self.mode {
+            LaunchMode::Direct => Spawned::Std(spawn_direct(
+                &self.helper_path,
+                &pipe_name,
+                Some(extra_arg),
+            )?),
+            LaunchMode::Elevate => Spawned::Elevated(spawn_elevated(
+                &self.helper_path,
+                &pipe_name,
+                Some(extra_arg),
+            )?),
+        };
+        let mut conn = match pipe::listen_once(&pipe_name, CONNECT_TIMEOUT) {
+            Ok(conn) => conn,
+            Err(e) => {
+                spawned.reap();
+                return Err(e.into());
+            }
+        };
+        let result = (|| -> Result<(), HelperError> {
+            let line = conn.read_line(MAX_LINE)?;
+            if line.trim() == "ok" {
+                Ok(())
+            } else if let Some(message) = line.strip_prefix("err:") {
+                Err(HelperError::Rejected(message.to_string()))
+            } else {
+                Err(HelperError::Rejected(format!(
+                    "unexpected driver installation response: {line}"
+                )))
+            }
+        })();
+        spawned.reap();
+        result
+    }
+}
+
+impl HelperClient for ElevatedHelper {
+    fn execute(&self, command: HelperCommand) -> Result<(), HelperError> {
+        self.execute_with_warning(command).map(|_| ())
+    }
+
+    fn execute_with_warning(
+        &self,
+        command: HelperCommand,
+    ) -> Result<Option<String>, HelperError> {
+        self.check_elevation_path()?;
         let nonce = crypto::generate_nonce()?;
         let pipe_name = format!(r"\\.\pipe\isobox-{nonce}");
         // Spawn first: the helper retries connecting until the server pipe exists.
         let spawned = match self.mode {
-            LaunchMode::Direct => Spawned::Std(spawn_direct(&self.helper_path, &pipe_name)?),
+            LaunchMode::Direct => Spawned::Std(spawn_direct(&self.helper_path, &pipe_name, None)?),
             LaunchMode::Elevate => {
-                Spawned::Elevated(spawn_elevated(&self.helper_path, &pipe_name)?)
+                Spawned::Elevated(spawn_elevated(&self.helper_path, &pipe_name, None)?)
             }
         };
         let mut conn = match pipe::listen_once(&pipe_name, CONNECT_TIMEOUT) {
@@ -110,6 +156,14 @@ impl HelperClient for ElevatedHelper {
             HelperResponse::Ok { warning, .. } => Ok(warning),
             HelperResponse::Err { message, .. } => Err(HelperError::Rejected(message)),
         }
+    }
+
+    fn install_driver(&self) -> Result<(), HelperError> {
+        self.run_driver_command("--install-driver")
+    }
+
+    fn uninstall_driver(&self) -> Result<(), HelperError> {
+        self.run_driver_command("--uninstall-driver")
     }
 }
 
@@ -133,10 +187,17 @@ impl Spawned {
     }
 }
 
-fn spawn_direct(helper: &Path, pipe_name: &str) -> Result<Child, HelperError> {
-    Command::new(helper)
-        .arg("--pipe")
-        .arg(pipe_name)
+fn spawn_direct(
+    helper: &Path,
+    pipe_name: &str,
+    extra_arg: Option<&str>,
+) -> Result<Child, HelperError> {
+    let mut command = Command::new(helper);
+    command.arg("--pipe").arg(pipe_name);
+    if let Some(extra) = extra_arg {
+        command.arg(extra);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -144,10 +205,18 @@ fn spawn_direct(helper: &Path, pipe_name: &str) -> Result<Child, HelperError> {
         .map_err(|e| HelperError::Platform(PlatformError::Io(e)))
 }
 
-fn spawn_elevated(helper: &Path, pipe_name: &str) -> Result<HANDLE, HelperError> {
+fn spawn_elevated(
+    helper: &Path,
+    pipe_name: &str,
+    extra_arg: Option<&str>,
+) -> Result<HANDLE, HelperError> {
     let file_w = to_wide(&helper.to_string_lossy());
     let verb_w = to_wide("runas");
-    let params = format!("--pipe \"{pipe_name}\"");
+    let mut params = format!("--pipe \"{pipe_name}\"");
+    if let Some(extra) = extra_arg {
+        params.push(' ');
+        params.push_str(extra);
+    }
     let params_w = to_wide(&params);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,

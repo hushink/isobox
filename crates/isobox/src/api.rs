@@ -141,6 +141,20 @@ impl Isobox {
         self.hub.subscribe()
     }
 
+    /// Install, start, and version-check the mandatory kernel driver through
+    /// the elevated helper. Safe to call repeatedly.
+    pub fn ensure_driver(&self) -> Result<(), IsoboxError> {
+        self.helper.install_driver()?;
+        Ok(())
+    }
+
+    /// Stop and remove the kernel driver service and image through the
+    /// elevated helper (uninstall path).
+    pub fn uninstall_driver(&self) -> Result<(), IsoboxError> {
+        self.helper.uninstall_driver()?;
+        Ok(())
+    }
+
     pub fn create_box(
         &self,
         display_name: &str,

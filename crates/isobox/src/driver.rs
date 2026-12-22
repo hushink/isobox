@@ -47,6 +47,12 @@ pub const IOCTL_ISOBOX_SET_ICMP_POLICY: u32 = ctl_code(
     METHOD_BUFFERED,
     FILE_WRITE_DATA_ACCESS,
 );
+pub const IOCTL_ISOBOX_QUERY_DRIVER_VERSION: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x804,
+    METHOD_BUFFERED,
+    FILE_WRITE_DATA_ACCESS,
+);
 pub const DRIVER_ICMP_PROTOCOL_VERSION: u32 = 1;
 const MAX_ICMP_CIDRS: usize = 4096;
 
@@ -89,6 +95,50 @@ pub trait DriverClient {
             "icmp policy not supported by driver client".to_string(),
         ))
     }
+    fn query_version(&self) -> Result<DriverVersion, DriverError> {
+        Err(DriverError::Unavailable(
+            "driver version query not supported by driver client".to_string(),
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverVersion {
+    pub protocol: u32,
+    pub icmp_protocol: u32,
+}
+
+pub fn decode_driver_version(bytes: &[u8]) -> Result<DriverVersion, DriverError> {
+    if bytes.len() != 8 {
+        return Err(DriverError::Protocol(format!(
+            "unexpected driver version reply length {}",
+            bytes.len()
+        )));
+    }
+    Ok(DriverVersion {
+        protocol: u32::from_le_bytes(bytes[..4].try_into().expect("four bytes")),
+        icmp_protocol: u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")),
+    })
+}
+
+pub fn driver_version_compatible(version: DriverVersion) -> Result<(), String> {
+    if version.protocol != DRIVER_PROTOCOL_VERSION {
+        return Err(format!(
+            "kernel driver protocol mismatch: driver={} expected={}",
+            version.protocol, DRIVER_PROTOCOL_VERSION
+        ));
+    }
+    if version.icmp_protocol != DRIVER_ICMP_PROTOCOL_VERSION {
+        return Err(format!(
+            "kernel driver ICMP protocol mismatch: driver={} expected={}",
+            version.icmp_protocol, DRIVER_ICMP_PROTOCOL_VERSION
+        ));
+    }
+    Ok(())
+}
+
+pub fn query_driver_version(client: &dyn DriverClient) -> Result<DriverVersion, DriverError> {
+    client.query_version()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,5 +613,35 @@ impl DriverClient for KernelDriverClient {
 
     fn set_icmp_policy(&self, policy: &DriverIcmpPolicy) -> Result<(), DriverError> {
         send_ioctl(IOCTL_ISOBOX_SET_ICMP_POLICY, &encode_icmp_policy(policy))
+    }
+
+    fn query_version(&self) -> Result<DriverVersion, DriverError> {
+        let handle = open_driver()?;
+        let input = [0u8; 4];
+        let mut output = [0u8; 8];
+        let mut returned = 0u32;
+        unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_ISOBOX_QUERY_DRIVER_VERSION,
+                Some(input.as_ptr() as *const c_void),
+                input.len() as u32,
+                Some(output.as_mut_ptr() as *mut c_void),
+                output.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .map_err(|e| {
+            DriverError::Rejected(format!(
+                "DeviceIoControl(0x{IOCTL_ISOBOX_QUERY_DRIVER_VERSION:08x}): {e}"
+            ))
+        })?;
+        if returned as usize != output.len() {
+            return Err(DriverError::Protocol(format!(
+                "unexpected driver version reply length {returned}"
+            )));
+        }
+        decode_driver_version(&output)
     }
 }

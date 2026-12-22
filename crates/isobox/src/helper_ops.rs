@@ -46,9 +46,16 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetKeySecurity, RegOpenKeyExW,
-    RegSetKeySecurity, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    RegGetKeySecurity, RegOpenKeyExW, RegQueryValueExW, RegSetKeySecurity, RegSetValueExW,
+};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
+    OpenServiceW, QueryServiceStatus, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
+    SERVICE_ALL_ACCESS, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+    SERVICE_FILE_SYSTEM_DRIVER, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_STATUS, SERVICE_STOPPED, StartServiceW,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -86,6 +93,450 @@ const WRITE_MASK: u32 = 0x0000_0002
     | 0x0008_0000;
 // Detection also catches generic write/all bits stored in existing ACEs.
 const WRITE_DETECT_MASK: u32 = WRITE_MASK | 0x4000_0000 | 0x1000_0000;
+
+pub const DRIVER_SERVICE_NAME: &str = "isobox-fs";
+pub const DRIVER_SYS_FILE_NAME: &str = "isobox-fs.sys";
+const DRIVER_IMAGE_PATH: &str = r"\SystemRoot\System32\drivers\isobox-fs.sys";
+const DRIVER_SERVICE_REG_KEY: &str = r"SYSTEM\CurrentControlSet\Services\isobox-fs";
+const DRIVER_INSTANCE_NAME: &str = "isobox-fs Instance";
+const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+
+pub fn driver_source_path(helper_exe: &Path) -> PathBuf {
+    helper_exe
+        .parent()
+        .map(|dir| dir.join(DRIVER_SYS_FILE_NAME))
+        .unwrap_or_else(|| PathBuf::from(DRIVER_SYS_FILE_NAME))
+}
+
+pub fn validate_driver_source(source: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(source)
+        .map_err(|e| format!("driver source {} is unavailable: {e}", source.display()))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!(
+            "driver source {} must not be a reparse point",
+            source.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "driver source {} is not a regular file",
+            source.display()
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(format!("driver source {} is empty", source.display()));
+    }
+    Ok(())
+}
+
+struct ScHandle(SC_HANDLE);
+
+impl Drop for ScHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseServiceHandle(self.0);
+        }
+    }
+}
+
+fn win32_code(err: &windows::core::Error) -> u32 {
+    let code = err.code().0 as u32;
+    if code & 0xFFFF_0000 == 0x8007_0000 {
+        code & 0xFFFF
+    } else {
+        code
+    }
+}
+
+fn service_state(service: &ScHandle) -> Result<u32, String> {
+    let mut status = SERVICE_STATUS::default();
+    unsafe { QueryServiceStatus(service.0, &mut status) }
+        .map_err(|e| format!("QueryServiceStatus({DRIVER_SERVICE_NAME}) failed: {e}"))?;
+    Ok(status.dwCurrentState.0)
+}
+
+fn open_scm() -> Result<ScHandle, String> {
+    unsafe {
+        OpenSCManagerW(
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+        )
+    }
+    .map(ScHandle)
+    .map_err(|e| format!("OpenSCManagerW failed: {e}"))
+}
+
+fn open_driver_service(scm: &ScHandle, access: u32) -> Result<Option<ScHandle>, String> {
+    let name_w = to_wide(DRIVER_SERVICE_NAME);
+    match unsafe { OpenServiceW(scm.0, PCWSTR(name_w.as_ptr()), access) } {
+        Ok(handle) => Ok(Some(ScHandle(handle))),
+        Err(e) if win32_code(&e) == ERROR_SERVICE_DOES_NOT_EXIST => Ok(None),
+        Err(e) => Err(format!("OpenServiceW({DRIVER_SERVICE_NAME}) failed: {e}")),
+    }
+}
+
+fn create_driver_service(scm: &ScHandle) -> Result<ScHandle, String> {
+    let name_w = to_wide(DRIVER_SERVICE_NAME);
+    let display_w = to_wide("Isobox Filesystem Filter");
+    let image_w = to_wide(DRIVER_IMAGE_PATH);
+    let group_w = to_wide("FSFilter Activity Monitor");
+    let mut deps: Vec<u16> = "FltMgr".encode_utf16().collect();
+    deps.push(0);
+    deps.push(0);
+    let handle = unsafe {
+        CreateServiceW(
+            scm.0,
+            PCWSTR(name_w.as_ptr()),
+            PCWSTR(display_w.as_ptr()),
+            SERVICE_ALL_ACCESS,
+            SERVICE_FILE_SYSTEM_DRIVER,
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR_NORMAL,
+            PCWSTR(image_w.as_ptr()),
+            PCWSTR(group_w.as_ptr()),
+            None,
+            PCWSTR(deps.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    }
+    .map_err(|e| format!("CreateServiceW({DRIVER_SERVICE_NAME}) failed: {e}"))?;
+    Ok(ScHandle(handle))
+}
+
+fn start_driver_service(service: &ScHandle) -> Result<(), String> {
+    if let Err(e) = unsafe { StartServiceW(service.0, None) } {
+        let code = win32_code(&e);
+        if code != ERROR_SERVICE_ALREADY_RUNNING {
+            return Err(format!(
+                "StartServiceW({DRIVER_SERVICE_NAME}) failed: {e} (code {code})"
+            ));
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let state = service_state(service)?;
+        if state == SERVICE_RUNNING.0 {
+            return Ok(());
+        }
+        if state == SERVICE_STOPPED.0 {
+            return Err(format!(
+                "service {DRIVER_SERVICE_NAME} stopped while starting"
+            ));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "service {DRIVER_SERVICE_NAME} did not reach RUNNING state"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn reg_create_subkey(subkey: &str) -> Result<HKEY, String> {
+    let subkey_w = to_wide(subkey);
+    let mut hkey = HKEY::default();
+    let err = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if err.is_err() {
+        return Err(format!("RegCreateKeyExW({subkey}) failed: {}", err.0));
+    }
+    Ok(hkey)
+}
+
+fn reg_set_bytes(
+    hkey: HKEY,
+    name: &str,
+    value_type: windows::Win32::System::Registry::REG_VALUE_TYPE,
+    data: &[u8],
+) -> Result<(), String> {
+    let name_w = to_wide(name);
+    let err = unsafe { RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), None, value_type, Some(data)) };
+    if err.is_err() {
+        return Err(format!("RegSetValueExW({name}) failed: {}", err.0));
+    }
+    Ok(())
+}
+
+fn reg_set_sz(hkey: HKEY, name: &str, value: &str) -> Result<(), String> {
+    let data: Vec<u8> = value
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    reg_set_bytes(hkey, name, REG_SZ, &data)
+}
+
+fn reg_set_multi_sz(hkey: HKEY, name: &str, values: &[&str]) -> Result<(), String> {
+    let mut units: Vec<u16> = Vec::new();
+    for value in values {
+        units.extend(value.encode_utf16());
+        units.push(0);
+    }
+    if values.is_empty() {
+        units.push(0);
+    }
+    units.push(0);
+    let data: Vec<u8> = units.into_iter().flat_map(u16::to_le_bytes).collect();
+    reg_set_bytes(hkey, name, REG_MULTI_SZ, &data)
+}
+
+fn configure_driver_service_registry() -> Result<(), String> {
+    let service_key = reg_create_subkey(DRIVER_SERVICE_REG_KEY)?;
+    let result = (|| -> Result<(), String> {
+        reg_set_multi_sz(service_key, "DependOnService", &["FltMgr"])?;
+        reg_set_sz(service_key, "Group", "FSFilter Activity Monitor")?;
+        Ok(())
+    })();
+    unsafe {
+        let _ = RegCloseKey(service_key);
+    }
+    result?;
+
+    let instances_key = reg_create_subkey(&format!("{DRIVER_SERVICE_REG_KEY}\\Instances"))?;
+    let result = reg_set_sz(instances_key, "DefaultInstance", DRIVER_INSTANCE_NAME);
+    unsafe {
+        let _ = RegCloseKey(instances_key);
+    }
+    result?;
+
+    let instance_key = reg_create_subkey(&format!(
+        "{DRIVER_SERVICE_REG_KEY}\\Instances\\{DRIVER_INSTANCE_NAME}"
+    ))?;
+    let result = (|| -> Result<(), String> {
+        reg_set_sz(instance_key, "Altitude", "370000")?;
+        reg_set_bytes(instance_key, "Flags", REG_DWORD, &0u32.to_le_bytes())
+    })();
+    unsafe {
+        let _ = RegCloseKey(instance_key);
+    }
+    result
+}
+
+fn read_service_image_path() -> Result<String, String> {
+    let key_w = to_wide(DRIVER_SERVICE_REG_KEY);
+    let mut hkey = HKEY::default();
+    let err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key_w.as_ptr()),
+            None,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if err.is_err() {
+        return Err(format!(
+            "RegOpenKeyExW({DRIVER_SERVICE_REG_KEY}) failed: {}",
+            err.0
+        ));
+    }
+    let name_w = to_wide("ImagePath");
+    let mut value_type = windows::Win32::System::Registry::REG_VALUE_TYPE(0);
+    let mut size = 0u32;
+    let mut result = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut size),
+        )
+    };
+    if result.is_err() || value_type != REG_SZ && value_type != windows::Win32::System::Registry::REG_EXPAND_SZ {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return Err(format!(
+            "read service ImagePath failed: {}",
+            result.0
+        ));
+    }
+    let mut data = vec![0u8; size as usize];
+    if !data.is_empty() {
+        result = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                None,
+                Some(&mut value_type),
+                Some(data.as_mut_ptr()),
+                Some(&mut size),
+            )
+        };
+    }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if result.is_err() {
+        return Err(format!("read service ImagePath failed: {}", result.0));
+    }
+    let units: Vec<u16> = data[..size as usize]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u16::from_le_bytes(*p))
+        .collect();
+    let path = String::from_utf16_lossy(&units);
+    Ok(path.trim_end_matches('\0').to_string())
+}
+
+fn driver_target_path() -> Result<PathBuf, String> {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .ok_or_else(|| "SystemRoot is not set".to_string())?;
+    Ok(root
+        .join("System32")
+        .join("drivers")
+        .join(DRIVER_SYS_FILE_NAME))
+}
+
+pub fn ensure_driver() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("locate helper executable for driver install: {e}"))?;
+    let source = driver_source_path(&exe);
+    ensure_driver_from(&source)
+}
+
+/// Ensure the mandatory driver is installed, up to date, running, and speaks
+/// the protocol version this helper expects.
+pub fn ensure_driver_from(source: &Path) -> Result<(), String> {
+    validate_driver_source(source)?;
+    crate::elevated_helper::check_helper_path_safe(source)
+        .map_err(|e| format!("unsafe driver path {}: {e}", source.display()))?;
+    if !crate::elevated_helper::is_process_elevated().unwrap_or(false) {
+        return Err("driver installation requires an elevated helper".to_string());
+    }
+
+    let scm = open_scm()?;
+    let existing = open_driver_service(&scm, SERVICE_QUERY_STATUS | SERVICE_START)?;
+    let existing_running = match &existing {
+        Some(service) => service_state(service)? == SERVICE_RUNNING.0,
+        None => false,
+    };
+    if existing.is_some() {
+        let image = read_service_image_path()?;
+        if !image.eq_ignore_ascii_case(DRIVER_IMAGE_PATH) {
+            return Err(format!(
+                "existing service {DRIVER_SERVICE_NAME} has unexpected ImagePath {image:?}"
+            ));
+        }
+    }
+    configure_driver_service_registry()?;
+
+    let source_bytes = fs::read(source)
+        .map_err(|e| format!("read driver source {}: {e}", source.display()))?;
+    let target = driver_target_path()?;
+    let target_matches = fs::read(&target)
+        .map(|bytes| bytes == source_bytes)
+        .unwrap_or(false);
+    if !target_matches {
+        if existing_running {
+            return Err(format!(
+                "driver service {DRIVER_SERVICE_NAME} is running with a different image; stop it before upgrading"
+            ));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create driver directory {}: {e}", parent.display()))?;
+        }
+        fs::write(&target, &source_bytes)
+            .map_err(|e| format!("write driver image {}: {e}", target.display()))?;
+    }
+
+    let service = match existing {
+        Some(service) => service,
+        None => create_driver_service(&scm)?,
+    };
+    if service_state(&service)? != SERVICE_RUNNING.0 {
+        start_driver_service(&service)?;
+    }
+    let version = crate::driver::query_driver_version(&crate::driver::KernelDriverClient)
+        .map_err(|e| format!("query driver version after start: {e}"))?;
+    crate::driver::driver_version_compatible(version)
+}
+
+/// Start/reuse an already installed driver if its version handshake works;
+/// otherwise install/start it from the sibling driver image first.
+pub fn ensure_driver_running() -> Result<(), String> {
+    if let Ok(version) =
+        crate::driver::query_driver_version(&crate::driver::KernelDriverClient)
+    {
+        return crate::driver::driver_version_compatible(version);
+    }
+    ensure_driver()?;
+    let version = crate::driver::query_driver_version(&crate::driver::KernelDriverClient)
+        .map_err(|e| format!("query driver version after install: {e}"))?;
+    crate::driver::driver_version_compatible(version)
+}
+
+/// Stop and remove the driver service and installed driver image.
+pub fn uninstall_driver() -> Result<(), String> {
+    if !crate::elevated_helper::is_process_elevated().unwrap_or(false) {
+        return Err("driver removal requires an elevated helper".to_string());
+    }
+    let scm = open_scm()?;
+    if let Some(service) = open_driver_service(&scm, SERVICE_ALL_ACCESS)? {
+        let state = service_state(&service)?;
+        if state != SERVICE_STOPPED.0 {
+            let mut status = SERVICE_STATUS::default();
+            match unsafe {
+                ControlService(service.0, SERVICE_CONTROL_STOP, &mut status)
+            } {
+                Ok(()) => {}
+                Err(e) if win32_code(&e) == 1062 => {}
+                Err(e) => {
+                    return Err(format!(
+                        "ControlService({DRIVER_SERVICE_NAME}, STOP) failed: {e}"
+                    ));
+                }
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let state = service_state(&service)?;
+                if state == SERVICE_STOPPED.0 {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "service {DRIVER_SERVICE_NAME} did not stop before removal"
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        match unsafe { DeleteService(service.0) } {
+            Ok(()) => {}
+            Err(e) if matches!(win32_code(&e), 1060 | 1072) => {}
+            Err(e) => {
+                return Err(format!("DeleteService({DRIVER_SERVICE_NAME}) failed: {e}"));
+            }
+        }
+    }
+    let target = driver_target_path()?;
+    match fs::remove_file(&target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("remove driver image {}: {e}", target.display()));
+        }
+    }
+    Ok(())
+}
 
 pub fn execute(command: &HelperCommand) -> Result<(), String> {
     execute_with_warning(command).map(|_| ())
@@ -146,6 +597,7 @@ pub fn execute_with_warning(command: &HelperCommand) -> Result<Option<String>, S
         } => {
             let sid = lookup_account_sid(box_id.as_str())?;
             if policy.files {
+                ensure_driver_running()?;
                 prepare_virtual_store(box_dir, &sid)?;
             }
             crate::driver::apply_virtualization_policy(
@@ -1590,12 +2042,7 @@ pub fn apply_network_policy_report(
             ensure_wfp_provider(&engine)?;
             delete_wfp_filters_in_engine(&engine, box_id)?;
             if let Ok(sid_str) = lookup_account_sid(box_id.as_str()) {
-                let driver_policy = build_driver_icmp_policy(box_id, &sid_str, &icmp_plan);
-                let result = crate::driver::apply_icmp_policy(
-                    &crate::driver::KernelDriverClient,
-                    &driver_policy,
-                );
-                return classify_icmp_driver_result(&icmp_plan, result);
+                return apply_driver_icmp_policy(box_id, &sid_str, &icmp_plan);
             }
         }
         return Ok(None);
@@ -1615,15 +2062,34 @@ pub fn apply_network_policy_report(
         for rule in &rules {
             add_wfp_filter(&engine, &mut name_w, rule, &mut sd_blob)?;
         }
-        let driver_policy = build_driver_icmp_policy(box_id, &sid_str, &icmp_plan);
-        let icmp_result =
-            crate::driver::apply_icmp_policy(&crate::driver::KernelDriverClient, &driver_policy);
-        classify_icmp_driver_result(&icmp_plan, icmp_result)
+        apply_driver_icmp_policy(box_id, &sid_str, &icmp_plan)
     })();
     if result.is_err() {
         let _ = delete_wfp_filters_in_engine(&engine, box_id);
     }
     result
+}
+
+fn apply_driver_icmp_policy(
+    box_id: &BoxId,
+    sid: &str,
+    plan: &IcmpPlan,
+) -> Result<Option<String>, String> {
+    use crate::driver::{DriverError, KernelDriverClient};
+    match crate::driver::query_driver_version(&KernelDriverClient) {
+        Ok(version) => {
+            if let Err(e) = crate::driver::driver_version_compatible(version) {
+                return Err(format!("apply ICMP policy: {e}"));
+            }
+        }
+        Err(DriverError::Unavailable(msg)) => {
+            return classify_icmp_driver_result(plan, Err(DriverError::Unavailable(msg)));
+        }
+        Err(e) => return Err(format!("apply ICMP policy: {e}")),
+    }
+    let driver_policy = build_driver_icmp_policy(box_id, sid, plan);
+    let result = crate::driver::apply_icmp_policy(&KernelDriverClient, &driver_policy);
+    classify_icmp_driver_result(plan, result)
 }
 
 fn build_driver_icmp_policy(

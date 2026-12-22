@@ -12,16 +12,28 @@ const MAX_LINE: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const PIPE_PREFIX: &str = r"\\.\pipe\isobox-";
 
+enum Mode {
+    Pipe(String),
+    InstallDriver(String),
+    UninstallDriver(String),
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let pipe_name = match parse_pipe_arg(&args) {
-        Ok(name) => name,
+    let result = match parse_args(&args) {
+        Ok(Mode::Pipe(pipe_name)) => run(&pipe_name),
+        Ok(Mode::InstallDriver(pipe_name)) => {
+            run_driver_command(&pipe_name, helper_ops::ensure_driver)
+        }
+        Ok(Mode::UninstallDriver(pipe_name)) => {
+            run_driver_command(&pipe_name, helper_ops::uninstall_driver)
+        }
         Err(msg) => {
             eprintln!("isobox-helper: {msg}");
             return ExitCode::from(2);
         }
     };
-    match run(&pipe_name) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("isobox-helper: {msg}");
@@ -30,11 +42,38 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_pipe_arg(args: &[String]) -> Result<String, String> {
+fn parse_args(args: &[String]) -> Result<Mode, String> {
     match args {
-        [flag, name] if flag == "--pipe" => Ok(name.clone()),
-        _ => Err("usage: isobox-helper --pipe <\\\\.\\pipe\\isobox-...>".to_string()),
+        [flag, name] if flag == "--pipe" => Ok(Mode::Pipe(name.clone())),
+        [flag, name, extra] if flag == "--pipe" && extra == "--install-driver" => {
+            Ok(Mode::InstallDriver(name.clone()))
+        }
+        [flag, name, extra] if flag == "--pipe" && extra == "--uninstall-driver" => {
+            Ok(Mode::UninstallDriver(name.clone()))
+        }
+        _ => Err(
+            "usage: isobox-helper --pipe <\\\\.\\pipe\\isobox-...> [--install-driver|--uninstall-driver]"
+                .to_string(),
+        ),
     }
+}
+
+fn run_driver_command(
+    pipe_name: &str,
+    action: fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut conn = connect(pipe_name, CONNECT_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
+    let server_pid = conn.server_pid().map_err(|e| format!("server pid: {e}"))?;
+    helper_ops::verify_caller(server_pid)?;
+
+    let outcome = action();
+    let line = match &outcome {
+        Ok(()) => "ok".to_string(),
+        Err(message) => format!("err:{message}"),
+    };
+    conn.write_line(&format!("{line}\n"))
+        .map_err(|e| format!("write response: {e}"))?;
+    outcome
 }
 
 fn run(pipe_name: &str) -> Result<(), String> {

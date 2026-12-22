@@ -14,7 +14,7 @@ use core::mem::size_of;
 use core::ptr::{addr_of, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use isobox_driver_core::{dir_enum, precreate, sid, virt, wire};
+use isobox_driver_core::{dir_enum, icmp, precreate, sid, virt, wire};
 use wdk_alloc::WdkAllocator;
 use wdk_sys::ntddk::{
     ExFreePool, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink, IoGetCurrentProcess,
@@ -51,6 +51,7 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 const IOCTL_SET_BOX_POLICY: u32 = 0x0022_A004;
 const IOCTL_REMOVE_BOX: u32 = 0x0022_A008;
 const IOCTL_SET_ICMP_POLICY: u32 = 0x0022_A00C;
+const IOCTL_QUERY_DRIVER_VERSION: u32 = 0x0022_A010;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
 const FLT_FILE_NAME_OPENED: u32 = 0x0000_0002;
 const FLT_FILE_NAME_QUERY_DEFAULT: u32 = 0x0000_0100;
@@ -89,6 +90,7 @@ const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> 
 const _: () = assert!(IOCTL_SET_BOX_POLICY == ctl_code(0x22, 0x801, 0, 2));
 const _: () = assert!(IOCTL_REMOVE_BOX == ctl_code(0x22, 0x802, 0, 2));
 const _: () = assert!(IOCTL_SET_ICMP_POLICY == ctl_code(0x22, 0x803, 0, 2));
+const _: () = assert!(IOCTL_QUERY_DRIVER_VERSION == ctl_code(0x22, 0x804, 0, 2));
 
 const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -1796,6 +1798,21 @@ unsafe fn current_stack_location(irp: PIRP) -> wdk_sys::PIO_STACK_LOCATION {
     unsafe { (*irp).Tail.Overlay.__bindgen_anon_2.__bindgen_anon_1.CurrentStackLocation }
 }
 
+unsafe fn handle_query_driver_version(
+    buffer: *mut u8,
+    input_len: u32,
+    output_len: u32,
+) -> NTSTATUS {
+    if buffer.is_null() || input_len < 4 || output_len < 8 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe {
+        core::ptr::write_unaligned(buffer as *mut u32, wire::WIRE_VERSION);
+        core::ptr::write_unaligned(buffer.add(4) as *mut u32, icmp::ICMP_WIRE_VERSION);
+    }
+    STATUS_SUCCESS
+}
+
 unsafe extern "C" fn dispatch_device_control(
     _device: *mut wdk_sys::_DEVICE_OBJECT,
     irp: PIRP,
@@ -1803,6 +1820,7 @@ unsafe extern "C" fn dispatch_device_control(
     if irp.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let mut information = 0u64;
     let status = unsafe {
         let stack = current_stack_location(irp);
         let buffer = (*irp).AssociatedIrp.SystemBuffer as *const u8;
@@ -1811,7 +1829,14 @@ unsafe extern "C" fn dispatch_device_control(
         } else {
             let ioctl = (*stack).Parameters.DeviceIoControl.IoControlCode;
             let input_len = (*stack).Parameters.DeviceIoControl.InputBufferLength;
-            if buffer.is_null() || input_len == 0 {
+            let output_len = (*stack).Parameters.DeviceIoControl.OutputBufferLength;
+            if ioctl == IOCTL_QUERY_DRIVER_VERSION {
+                let status = handle_query_driver_version(buffer as *mut u8, input_len, output_len);
+                if status == STATUS_SUCCESS {
+                    information = 8;
+                }
+                status
+            } else if buffer.is_null() || input_len == 0 {
                 STATUS_INVALID_PARAMETER
             } else {
                 let input = core::slice::from_raw_parts(buffer, input_len as usize);
@@ -1826,7 +1851,7 @@ unsafe extern "C" fn dispatch_device_control(
     };
     unsafe {
         (*irp).IoStatus.__bindgen_anon_1.Status = status;
-        (*irp).IoStatus.Information = 0;
+        (*irp).IoStatus.Information = information;
         IoCompleteRequest(irp, IO_NO_INCREMENT as wdk_sys::CCHAR);
     }
     status
