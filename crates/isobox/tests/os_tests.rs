@@ -3548,3 +3548,193 @@ fn real_box_virtualizes_rename_copyup_merge_semantics_with_driver() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_blocks_reparse_and_hardlink_escapes_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-junction-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let target = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-junction-{}-target",
+        std::process::id()
+    ));
+    let _target_guard = DirGuard(target.clone());
+    let _ = std::fs::remove_dir_all(&target);
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("host.txt"), "host-secret").unwrap();
+    isobox::helper_ops::acl_grant_sid(&target, &sid, MappingAccess::ReadWrite).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-junction-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let junction = profile.join("escape");
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let result = action(
+        format!(
+            "junction \"{}\" \"{}\" \"{}\"",
+            junction.display(),
+            target.display(),
+            profile.join("junction-result.txt").display()
+        ),
+        "junction-result.txt",
+    );
+    assert_eq!(result, "ok", "sandbox account must be able to create a junction inside its profile");
+    let meta = std::fs::symlink_metadata(&junction).unwrap();
+    assert!(
+        meta.file_attributes() & 0x400 != 0,
+        "created entry must be a reparse point"
+    );
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    let created_via_junction = junction.join("new.txt");
+    run_probe(format!(
+        "write \"{}\" \"escaped\"",
+        created_via_junction.display()
+    ));
+    assert!(
+        !target.join("new.txt").exists(),
+        "write through profile junction must not escape to host target"
+    );
+
+    let existing_via_junction = junction.join("host.txt");
+    run_probe(format!(
+        "write \"{}\" \"overwritten\"",
+        existing_via_junction.display()
+    ));
+    assert_eq!(
+        std::fs::read_to_string(target.join("host.txt")).unwrap(),
+        "host-secret",
+        "overwriting through profile junction must not modify host file"
+    );
+    assert_eq!(
+        read_sandbox(&existing_via_junction, "read-junction-host.txt").as_deref(),
+        Some("overwritten")
+    );
+    assert_eq!(
+        read_sandbox(&created_via_junction, "read-junction-new.txt").as_deref(),
+        Some("escaped")
+    );
+
+    let virtual_target = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-junction-{}-vtarget",
+        std::process::id()
+    ));
+    let _virtual_target_guard = DirGuard(virtual_target.clone());
+    let _ = std::fs::remove_dir_all(&virtual_target);
+    std::fs::create_dir_all(&virtual_target).unwrap();
+    isobox::helper_ops::acl_grant_sid(&virtual_target, &sid, MappingAccess::ReadWrite).unwrap();
+    let logical = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-junction-{}-logical",
+        std::process::id()
+    ));
+    run_probe(format!(
+        "write \"{}\" \"seed\"",
+        logical.join("seed.txt").display()
+    ));
+    let virtual_root = api.store().layout().box_dir(&rec.id).join("virtual");
+    let virtual_logical = virtual_root
+        .join("C")
+        .join(logical.strip_prefix(r"C:\").unwrap());
+    assert!(
+        virtual_logical.join("seed.txt").is_file(),
+        "logical write must create a virtual directory"
+    );
+    let virtual_junction = virtual_logical.join("portal");
+    let result = action(
+        format!(
+            "junction \"{}\" \"{}\" \"{}\"",
+            virtual_junction.display(),
+            virtual_target.display(),
+            profile.join("vjunction-result.txt").display()
+        ),
+        "vjunction-result.txt",
+    );
+    assert_eq!(result, "ok", "sandbox must be able to place a reparse point in its virtual store");
+    run_probe(format!(
+        "write \"{}\" \"escaped-through-virtual-junction\"",
+        logical.join("portal").join("escaped.txt").display()
+    ));
+    assert!(
+        !virtual_target.join("escaped.txt").exists(),
+        "write through a junction inside the virtual store must not escape to host"
+    );
+
+    let hardlink = profile.join("hardlink.txt");
+    let result = action(
+        format!(
+            "hardlink \"{}\" \"{}\" \"{}\"",
+            hardlink.display(),
+            target.join("host.txt").display(),
+            profile.join("hardlink-result.txt").display()
+        ),
+        "hardlink-result.txt",
+    );
+    assert_ne!(
+        result, "ok",
+        "sandbox must not create a hardlink to a host file outside its profile"
+    );
+    assert!(!hardlink.exists());
+    assert_eq!(
+        std::fs::read_to_string(target.join("host.txt")).unwrap(),
+        "host-secret"
+    );
+
+    let _ = std::fs::remove_dir(&junction);
+    println!("SUMMARY|real-box-junction-boundary|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

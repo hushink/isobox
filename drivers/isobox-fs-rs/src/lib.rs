@@ -60,8 +60,12 @@ const IRP_MJ_SET_INFORMATION_MAJOR: u8 = 0x06;
 const IRP_MJ_DIRECTORY_CONTROL_MAJOR: u8 = 0x0c;
 const IRP_MN_QUERY_DIRECTORY: u8 = 0x01;
 const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+const FILE_LINK_INFORMATION_CLASS: u32 = 11;
 const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13;
+const FILE_LINK_INFORMATION_BYPASS_ACCESS_CHECK_CLASS: u32 = 57;
 const FILE_RENAME_INFORMATION_EX_CLASS: u32 = 65;
+const FILE_LINK_INFORMATION_EX_CLASS: u32 = 72;
+const FILE_LINK_INFORMATION_EX_BYPASS_ACCESS_CHECK_CLASS: u32 = 73;
 const FILE_DELETE_ACCESS: u32 = 0x0001_0000;
 const FILE_READ_DATA: u32 = 0x0000_0001;
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
@@ -2283,7 +2287,16 @@ unsafe extern "C" fn isobox_pre_set_info(
             info.Length,
         )
     };
-    if class != FILE_RENAME_INFORMATION_CLASS && class != FILE_RENAME_INFORMATION_EX_CLASS {
+    let is_rename = class == FILE_RENAME_INFORMATION_CLASS
+        || class == FILE_RENAME_INFORMATION_EX_CLASS;
+    let is_link = matches!(
+        class,
+        FILE_LINK_INFORMATION_CLASS
+            | FILE_LINK_INFORMATION_BYPASS_ACCESS_CHECK_CLASS
+            | FILE_LINK_INFORMATION_EX_CLASS
+            | FILE_LINK_INFORMATION_EX_BYPASS_ACCESS_CHECK_CLASS
+    );
+    if !is_rename && !is_link {
         return no_callback;
     }
     let mut sid_buf = [0u8; sid::SID_MAX_BYTES];
@@ -2293,9 +2306,13 @@ unsafe extern "C" fn isobox_pre_set_info(
     let Some(policy) = POLICIES.lookup_by_sid(&sid_buf[..sid_len]) else {
         return no_callback;
     };
-    if (policy.flags & wire::WIRE_FLAG_FILES) == 0
-        || (policy.flags & wire::WIRE_FLAG_DENY_WRITES) != 0
-    {
+    if (policy.flags & wire::WIRE_FLAG_FILES) == 0 {
+        return no_callback;
+    }
+    if is_link {
+        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    }
+    if (policy.flags & wire::WIRE_FLAG_DENY_WRITES) != 0 {
         return no_callback;
     }
     let Some((replace, root, target_raw)) =

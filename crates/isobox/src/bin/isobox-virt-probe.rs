@@ -7,9 +7,112 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32;
+    fn CreateFileW(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        security: *const c_void,
+        disposition: u32,
+        flags: u32,
+        template: *mut c_void,
+    ) -> *mut c_void;
+    fn DeviceIoControl(
+        handle: *mut c_void,
+        code: u32,
+        input: *const c_void,
+        input_len: u32,
+        output: *mut c_void,
+        output_len: u32,
+        returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+}
+
+fn to_wide(text: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(text)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn create_junction(link: &str, target: &str) -> std::io::Result<()> {
+    let link_w = to_wide(link);
+    if unsafe { CreateDirectoryW(link_w.as_ptr(), std::ptr::null()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let open = unsafe {
+        CreateFileW(
+            link_w.as_ptr(),
+            0x4000_0000, // GENERIC_WRITE
+            7,            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            std::ptr::null(),
+            3,            // OPEN_EXISTING
+            0x0200_0000 | 0x0020_0000, // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+            std::ptr::null_mut(),
+        )
+    };
+    if open == (-1isize as *mut c_void) {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_dir(link);
+        return Err(err);
+    }
+    let substitute: Vec<u16> = format!(r"\??\{target}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let print: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let sub_bytes = (substitute.len() - 1) * 2;
+    let print_bytes = (print.len() - 1) * 2;
+    let print_offset = substitute.len() * 2;
+    let data_len = 8 + substitute.len() * 2 + print.len() * 2;
+    let mut buffer = vec![0u8; 8 + data_len];
+    buffer[0..4].copy_from_slice(&0xA000_0003u32.to_le_bytes());
+    buffer[4..6].copy_from_slice(&(data_len as u16).to_le_bytes());
+    buffer[8..10].copy_from_slice(&0u16.to_le_bytes());
+    buffer[10..12].copy_from_slice(&(sub_bytes as u16).to_le_bytes());
+    buffer[12..14].copy_from_slice(&(print_offset as u16).to_le_bytes());
+    buffer[14..16].copy_from_slice(&(print_bytes as u16).to_le_bytes());
+    let mut offset = 16;
+    for unit in substitute.iter().chain(print.iter()) {
+        buffer[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        offset += 2;
+    }
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            open,
+            0x0009_00A4, // FSCTL_SET_REPARSE_POINT
+            buffer.as_ptr() as *const c_void,
+            buffer.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    let err = if ok == 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        CloseHandle(open);
+    }
+    if let Some(err) = err {
+        let _ = fs::remove_dir(link);
+        return Err(err);
+    }
+    Ok(())
+}
 
 #[repr(C)]
 struct SockaddrIn6 {
@@ -167,6 +270,20 @@ fn run(args: &[String]) -> std::io::Result<()> {
         }
         [mode, target, out] if mode == "mkdir" => {
             let result = match fs::create_dir(target) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, result)
+        }
+        [mode, link, target, out] if mode == "junction" => {
+            let result = match create_junction(link, target) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, result)
+        }
+        [mode, link, target, out] if mode == "hardlink" => {
+            let result = match fs::hard_link(target, link) {
                 Ok(()) => "ok".to_string(),
                 Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
             };
