@@ -5862,3 +5862,128 @@ fn real_box_preserves_hidden_and_system_attributes_on_copyup_with_driver() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn network_policy_isolates_multibox_icmp_under_concurrent_updates_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let rec_a = api.create_box("os-test-icmp-a", &Policy::default()).unwrap();
+    let mut guard_a = BoxGuard::new(&api, rec_a.id.clone());
+    let rec_b = api.create_box("os-test-icmp-b", &Policy::default()).unwrap();
+    let mut guard_b = BoxGuard::new(&api, rec_b.id.clone());
+    let sid_a = lookup_account_sid(rec_a.id.as_str()).unwrap();
+    let sid_b = lookup_account_sid(rec_b.id.as_str()).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-icmp-multibox-{}",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    for sid in [&sid_a, &sid_b] {
+        isobox::helper_ops::acl_grant_sid(&stage, sid, MappingAccess::ReadOnly).unwrap();
+        isobox::helper_ops::acl_grant_sid(&probe_exe, sid, MappingAccess::ReadOnly).unwrap();
+    }
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid_a, MappingAccess::ReadOnly)
+            .unwrap();
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid_b, MappingAccess::ReadOnly)
+            .unwrap();
+    }
+
+    let deny_policy = Policy {
+        network: NetworkPolicy {
+            mode: NetworkMode::DenyAll,
+            cidrs: Vec::new(),
+            domains: Vec::new(),
+            inbound: Default::default(),
+        },
+        ..Policy::default()
+    };
+    let allow_policy = Policy::default();
+    let profile_a = api.store().layout().profile_dir(&rec_a.id);
+    let profile_b = api.store().layout().profile_dir(&rec_b.id);
+    let ping = |id: &BoxId, profile: &Path, out_name: &str, target: &str| -> bool {
+        let result_path = profile.join(out_name);
+        let _ = std::fs::remove_file(&result_path);
+        let spec = StartSpec::new(&probe_exe)
+            .args(format!("ping-v4 \"{target}\" \"{}\"", result_path.display()));
+        api.start_session(id, &spec).unwrap().wait();
+        std::fs::read_to_string(&result_path)
+            .map(|text| text.trim() == "ok")
+            .unwrap_or(false)
+    };
+
+    std::thread::scope(|scope| {
+        let update_a = scope.spawn(|| {
+            for _ in 0..4 {
+                api.save_policy(&rec_a.id, &deny_policy).unwrap();
+            }
+        });
+        let update_b = scope.spawn(|| {
+            for _ in 0..4 {
+                api.save_policy(&rec_b.id, &allow_policy).unwrap();
+            }
+        });
+        update_a.join().unwrap();
+        update_b.join().unwrap();
+    });
+
+    let spec_a = StartSpec::new(&probe_exe).args(format!(
+        "ping-v4 \"127.0.0.1\" \"{}\"",
+        profile_a.join("icmp-a.txt").display()
+    ));
+    let spec_b = StartSpec::new(&probe_exe).args(format!(
+        "ping-v4 \"127.0.0.1\" \"{}\"",
+        profile_b.join("icmp-b.txt").display()
+    ));
+    let session_a = api.start_session(&rec_a.id, &spec_a).unwrap();
+    let session_b = api.start_session(&rec_b.id, &spec_b).unwrap();
+    session_a.wait();
+    session_b.wait();
+    assert_eq!(
+        std::fs::read_to_string(profile_a.join("icmp-a.txt"))
+            .unwrap_or_default()
+            .trim(),
+        "blocked"
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile_b.join("icmp-b.txt"))
+            .unwrap_or_default()
+            .trim(),
+        "ok"
+    );
+    assert!(!ping(&rec_a.id, &profile_a, "icmp-a2.txt", "127.0.0.1"));
+    assert!(ping(&rec_b.id, &profile_b, "icmp-b2.txt", "127.0.0.1"));
+
+    api.save_policy(&rec_a.id, &allow_policy).unwrap();
+    api.save_policy(&rec_b.id, &deny_policy).unwrap();
+    assert!(ping(&rec_a.id, &profile_a, "icmp-a3.txt", "127.0.0.1"));
+    assert!(!ping(&rec_b.id, &profile_b, "icmp-b3.txt", "127.0.0.1"));
+
+    println!("SUMMARY|real-box-multibox-icmp|ok");
+    api.delete_box(&rec_a.id).unwrap();
+    guard_a.disarm();
+    api.delete_box(&rec_b.id).unwrap();
+    guard_b.disarm();
+}
