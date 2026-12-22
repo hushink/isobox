@@ -42,6 +42,8 @@ mod flt {
     include!(concat!(env!("OUT_DIR"), "/flt_bindings.rs"));
 }
 
+mod registry;
+
 #[global_allocator]
 static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 
@@ -136,11 +138,13 @@ struct Policy {
     flags: u32,
     sid: [u8; sid::SID_MAX_BYTES],
     sid_size: usize,
+    sid_string: Vec<u16>,
     box_dir: Vec<u16>,
     box_dir_dos: Vec<u16>,
     profile_dir: Vec<u16>,
     profile_dir_dos: Vec<u16>,
     virtual_root: Vec<u16>,
+    reg_virtual_base: Vec<u16>,
     volumes: Vec<VolumeMap>,
     mappings: Vec<FileMapping>,
     #[allow(dead_code)]
@@ -497,6 +501,15 @@ unsafe fn build_box_policy(view: &wire::BoxPolicyView<'_>) -> Result<Policy, NTS
     let Some((sid_bytes, sid_size)) = sid::parse_sid_utf16(view.sid) else {
         return Err(STATUS_INVALID_PARAMETER);
     };
+    let sid_string = wire_units(view.sid).ok_or(STATUS_INVALID_PARAMETER)?;
+    let mut reg_virtual_base: Vec<u16> = Vec::new();
+    for b in b"\\Registry\\User\\" {
+        reg_virtual_base.push(*b as u16);
+    }
+    reg_virtual_base.extend_from_slice(&sid_string);
+    for b in b"\\Software\\IsoboxVirtual" {
+        reg_virtual_base.push(*b as u16);
+    }
     if view.box_id.len() != 32 {
         return Err(STATUS_INVALID_PARAMETER);
     }
@@ -537,11 +550,13 @@ unsafe fn build_box_policy(view: &wire::BoxPolicyView<'_>) -> Result<Policy, NTS
         flags: view.flags,
         sid: sid_bytes,
         sid_size,
+        sid_string,
         box_dir,
         box_dir_dos: box_dir_units,
         profile_dir,
         profile_dir_dos: profile_units,
         virtual_root,
+        reg_virtual_base,
         volumes,
         mappings,
         registry_mappings,
@@ -1677,6 +1692,7 @@ unsafe extern "C" fn isobox_pre_cleanup(
 
 unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt::NTSTATUS {
     unsafe {
+        registry::unregister();
         unregister_filter();
         delete_control_device();
         let states = DIR_STATES.clear();
@@ -1811,6 +1827,7 @@ pub unsafe extern "system" fn driver_entry(
     unsafe {
         POLICIES.init();
         DIR_STATES.init();
+        registry::init();
         let driver_ref = &mut *driver;
         driver_ref.MajorFunction[IRP_MJ_CREATE as usize] = Some(dispatch_pass_through);
         driver_ref.MajorFunction[IRP_MJ_CLOSE as usize] = Some(dispatch_pass_through);
@@ -1837,6 +1854,12 @@ pub unsafe extern "system" fn driver_entry(
         if status < 0 {
             delete_control_device();
             unregister_filter();
+            return status;
+        }
+        let status = registry::register(driver);
+        if status < 0 {
+            unregister_filter();
+            delete_control_device();
             return status;
         }
     }

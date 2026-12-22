@@ -1,6 +1,17 @@
 //! Registry-virtualization routing core (shared by the driver and host tests).
 
+use alloc::vec::Vec;
+
 pub const REG_MAX_MAPPINGS: usize = 4096;
+const KEY_DELETE: u32 = 0x0001_0000;
+const KEY_WRITE_ACCESS: u32 = 0x0000_0002
+    | 0x0000_0004
+    | 0x0000_0020
+    | 0x0004_0000
+    | 0x0008_0000
+    | 0x0200_0000
+    | 0x1000_0000
+    | 0x4000_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegAccess {
@@ -8,6 +19,76 @@ pub enum RegAccess {
     Write,
     Delete,
     Enum,
+}
+
+/// Classify a requested registry access mask. `DELETE` alone is a delete
+/// open; `KEY_ALL_ACCESS` (which also contains `DELETE`) is a write open.
+pub fn classify_desired_access(desired_access: u32) -> RegAccess {
+    if desired_access & KEY_WRITE_ACCESS != 0 {
+        RegAccess::Write
+    } else if desired_access & KEY_DELETE != 0 {
+        RegAccess::Delete
+    } else {
+        RegAccess::Read
+    }
+}
+
+fn eq_ci(a: &[u16], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| reg_fold(x) == reg_fold(y as u16))
+}
+
+fn starts_with_sep_or_empty(rest: &[u16]) -> bool {
+    rest.is_empty() || rest[0] == b'\\' as u16
+}
+
+/// Convert a native kernel registry path into the DOS-style key path used by
+/// the routing core. Own-hive paths (`\Registry\User\<own sid>\...`) map to
+/// `HKCU`; other user hives map to `HKU`; machine paths map to `HKLM`
+/// (including `\Registry\Machine\Software\Classes`).
+pub fn native_to_host_path(own_sid: &[u16], native: &[u16]) -> Option<Vec<u16>> {
+    if native.first() != Some(&(b'\\' as u16)) {
+        return None;
+    }
+    let mut out = Vec::new();
+    const MACHINE: &[u8] = b"\\Registry\\Machine";
+    if native.len() >= MACHINE.len() && eq_ci(&native[..MACHINE.len()], MACHINE) {
+        let rest = &native[MACHINE.len()..];
+        if !starts_with_sep_or_empty(rest) {
+            return None;
+        }
+        out.extend(b"HKLM".iter().map(|&b| b as u16));
+        out.extend_from_slice(rest);
+        return Some(out);
+    }
+    const USER: &[u8] = b"\\Registry\\User";
+    if native.len() >= USER.len() && eq_ci(&native[..USER.len()], USER) {
+        let rest = &native[USER.len()..];
+        if !starts_with_sep_or_empty(rest) {
+            return None;
+        }
+        let user_prefix_len = USER.len() + 1;
+        if native.len() > user_prefix_len
+            && native[USER.len()] == b'\\' as u16
+            && !own_sid.is_empty()
+            && native.len() >= user_prefix_len + own_sid.len()
+            && native[user_prefix_len..user_prefix_len + own_sid.len()]
+                .iter()
+                .zip(own_sid)
+                .all(|(&a, &b)| reg_fold(a) == reg_fold(b))
+        {
+            let rest = &native[user_prefix_len + own_sid.len()..];
+            if !starts_with_sep_or_empty(rest) {
+                return None;
+            }
+            out.extend(b"HKCU".iter().map(|&b| b as u16));
+            out.extend_from_slice(rest);
+            return Some(out);
+        }
+        out.extend(b"HKU".iter().map(|&b| b as u16));
+        out.extend_from_slice(rest);
+        return Some(out);
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,10 +294,10 @@ fn append_segment(out: &mut [u16], pos: &mut usize, text: &[u16]) -> bool {
     true
 }
 
-pub fn build_virtual_path(
+fn build_storage_path(
     config: &RegVirtConfig,
     host_key: &[u16],
-    tombstone: bool,
+    storage_segment: &[u8],
     out: &mut [u16],
 ) -> Option<usize> {
     let path = make_reg_path_view(host_key)?;
@@ -236,19 +317,14 @@ pub fn build_virtual_path(
     if !append_segment(out, &mut pos, &config.virtual_base[..base_len]) {
         return None;
     }
-    let segment: &[u8] = if tombstone {
-        b"\\.tombstones"
-    } else {
-        b"\\Keys"
-    };
-    let segment_wide: [u16; 12] = {
-        let mut buf = [0u16; 12];
-        for (i, &b) in segment.iter().enumerate() {
+    let segment_wide: [u16; 24] = {
+        let mut buf = [0u16; 24];
+        for (i, &b) in storage_segment.iter().enumerate() {
             buf[i] = b as u16;
         }
         buf
     };
-    if !append_segment(out, &mut pos, &segment_wide[..segment.len()]) {
+    if !append_segment(out, &mut pos, &segment_wide[..storage_segment.len()]) {
         return None;
     }
     let token: &[u8] = if path.root == RegRoot::Hklm { b"HKLM" } else { b"HKCR" };
@@ -268,6 +344,28 @@ pub fn build_virtual_path(
         }
     }
     Some(pos)
+}
+
+pub fn build_virtual_path(
+    config: &RegVirtConfig,
+    host_key: &[u16],
+    tombstone: bool,
+    out: &mut [u16],
+) -> Option<usize> {
+    build_storage_path(
+        config,
+        host_key,
+        if tombstone { b"\\.tombstones" } else { b"\\Keys" },
+        out,
+    )
+}
+
+pub fn build_value_tombstone_path(
+    config: &RegVirtConfig,
+    host_key: &[u16],
+    out: &mut [u16],
+) -> Option<usize> {
+    build_storage_path(config, host_key, b"\\ValueTombstones", out)
 }
 
 #[cfg(test)]
@@ -348,6 +446,11 @@ mod tests {
         let hkcr = w(r"HKCR\Vendor.File");
         let n = build_virtual_path(&base_cfg, &hkcr, true, &mut out).unwrap();
         assert_eq!(text(&out[..n]), r"HKCU\Software\IVM\Box1\.tombstones\HKCR\Vendor.File");
+        let n = build_value_tombstone_path(&base_cfg, &key, &mut out).unwrap();
+        assert_eq!(
+            text(&out[..n]),
+            r"HKCU\Software\IVM\Box1\ValueTombstones\HKLM\SOFTWARE\Vendor\App"
+        );
         let mut small = [0u16; 20];
         let software = w(r"HKLM\SOFTWARE");
         assert!(build_virtual_path(&base_cfg, &software, false, &mut small).is_none());
@@ -355,5 +458,44 @@ mod tests {
         assert!(build_virtual_path(&base_cfg, &hkcu, false, &mut out).is_none());
         let bogus = w("bogus");
         assert!(build_virtual_path(&base_cfg, &bogus, false, &mut out).is_none());
+    }
+
+    #[test]
+    fn classifies_desired_access_masks() {
+        assert_eq!(classify_desired_access(0), RegAccess::Read);
+        assert_eq!(classify_desired_access(0x0002_0019), RegAccess::Read);
+        assert_eq!(classify_desired_access(0x0002_0006), RegAccess::Write);
+        assert_eq!(classify_desired_access(0x000F_003F), RegAccess::Write);
+        assert_eq!(classify_desired_access(0x0001_0000), RegAccess::Delete);
+        assert_eq!(classify_desired_access(0x0001_0000 | 0x0002_0000), RegAccess::Delete);
+        assert_eq!(classify_desired_access(0x4000_0000), RegAccess::Write);
+        assert_eq!(classify_desired_access(0x0200_0000), RegAccess::Write);
+    }
+
+    #[test]
+    fn converts_native_registry_paths() {
+        let own = w("S-1-5-21-1-2-3-1001");
+        let conv = |p: &str| native_to_host_path(&own, &w(p)).map(|v| text(&v));
+        assert_eq!(
+            conv(r"\Registry\Machine\Software\Vendor\App").as_deref(),
+            Some(r"HKLM\Software\Vendor\App")
+        );
+        assert_eq!(
+            conv(r"\REGISTRY\machine\SOFTWARE\Classes\Vendor.File").as_deref(),
+            Some(r"HKLM\SOFTWARE\Classes\Vendor.File")
+        );
+        assert_eq!(conv(r"\Registry\Machine").as_deref(), Some("HKLM"));
+        assert_eq!(
+            conv(r"\Registry\User\S-1-5-21-1-2-3-1001\Software\Vendor").as_deref(),
+            Some(r"HKCU\Software\Vendor")
+        );
+        assert_eq!(
+            conv(r"\Registry\User\S-1-5-21-1-2-3-2002\Software\Vendor").as_deref(),
+            Some(r"HKU\S-1-5-21-1-2-3-2002\Software\Vendor")
+        );
+        assert_eq!(conv(r"\Registry\MachineX\Software"), None);
+        assert_eq!(conv(r"\Registry\UserX"), None);
+        assert_eq!(conv(r"Software\Vendor"), None);
+        assert_eq!(conv(""), None);
     }
 }

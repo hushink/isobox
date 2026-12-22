@@ -4,7 +4,7 @@
 
 ## 已实现
 
-- 以 altitude 为基础注册 minifilter（`FltRegisterFilter` / `FltStartFiltering` / `FltUnregisterFilter`），当前注册 `IRP_MJ_CREATE` 回调。
+- 以 altitude 为基础注册 minifilter（`FltRegisterFilter` / `FltStartFiltering` / `FltUnregisterFilter`），注册 `IRP_MJ_CREATE`、`IRP_MJ_DIRECTORY_CONTROL` 与 `IRP_MJ_CLEANUP` 回调；并以 `CmRegisterCallbackEx` 注册注册表回调（altitude 370000）。
 - 创建控制设备 `\Device\IsoboxControl` / 符号链接 `\DosDevices\IsoboxControl`，SDDL 仅允许 `SYSTEM` 与 `Administrators` 完全访问。
 - 处理 IOCTL `0x0022A004`（`SET_BOX_POLICY`）与 `0x0022A008`（`REMOVE_BOX`），载荷与 `crates/isobox/src/driver.rs` 的协议 v2 一致（UTF-16LE、文件/注册表映射列表、strategy 标志）。
 - 策略按调用方二进制 SID 匹配；`IRP_MJ_CREATE` pre 回调实现 **deny 策略**：识别写类 create，把策略路径经 `FltGetVolumeFromName`/`FltGetVolumeName` 转为 NT 设备路径，允许盒 profile 与读写映射、拒绝未映射/盒内部/只读映射/系统关键路径的写与删除。
@@ -14,11 +14,15 @@
   - 未映射删除：删除虚拟副本；若宿主存在同名文件则创建 `<box_dir>\virtual\.tombstones\<Drive>\...` 墓碑，宿主文件保持不变；
   - 虚拟存储路径内部 I/O 使用直通白名单，避免自身重定向递归；规范化名称查询失败时回退 `FLT_FILE_NAME_OPENED`（支持宿主父目录尚不存在的深层新路径）；
   - 目录创建重定向；`IRP_MJ_DIRECTORY_CONTROL` pre/post 合并宿主与虚拟目录条目并过滤墓碑，按目录文件句柄在 `IRP_MJ_CLEANUP` 清理状态；同时支持 bulk 多条目查询与 Win32 `FindFirstFileW`/`FindNextFileW` 的 `SL_RETURN_SINGLE_ENTRY` 模式（跨多次查询从 backlog/pending 逐个输出，并在 `STATUS_NO_MORE_FILES` 时继续返回虚拟条目）；虚拟/墓碑目录查询使用盒目录所在卷的 filter instance（`FltGetVolumeFromName` + `FltGetVolumeInstanceFromName`）；目录删除、rename 目标打开等操作 fail-closed。
+- 注册表虚拟化（启用策略且 `strategy = "virtualize"` 时生效；`strategy = "deny"` 时未映射写/删返回 `STATUS_ACCESS_DENIED`、读走宿主）：
+  - `RegNtPreCreateKeyEx`/`RegNtPreOpenKeyEx` 将 HKLM/HKCR 未映射键路由到 `\Registry\User\<sid>\Software\IsoboxVirtual\{Keys,.tombstones,ValueTombstones}\HKLM\...`（在沙盒账户自己的 HKCU hive 内，随盒 profile 快照/删除）；支持相对 `CompleteName`（通过 `CmCallbackGetKeyObjectIDEx` 拼接 `RootObject` 路径）；显式 `registry_mappings` 优先（只读映射拒绝写/删，读写映射直通宿主）；HKCU 自有 hive 直通；根键的 `MAXIMUM_ALLOWED` 探测直通避免破坏 Win32 预定义根句柄转换；
+  - 虚拟键句柄通过 `CmSetCallbackObjectContext` 附加路径上下文并在 `RegNtCallbackObjectContextCleanup` 释放；`RegNtPreQueryValueKey`/`RegNtPreEnumerateValueKey`/`RegNtPreEnumerateKey` 合并虚拟与宿主值/子键并过滤值墓碑/键墓碑；`RegNtPreSetValueKey` 清除值墓碑；`RegNtPreDeleteValueKey` 删除虚拟值或创建值墓碑；`RegNtPreDeleteKey` 在无子键时创建键墓碑并交由系统删除虚拟键；删除宿主可见键后重建同名虚拟键时旧宿主值/子键保持隐藏；
+  - 当前原型限制：未拦截 `RegQueryInfoKey` 的合并计数、键/值 rename、安全描述符、事务、load/save、`QueryMultipleValueKey` 等通知；HKCR 路径在原生层归并到 `HKLM\SOFTWARE\Classes`；仅单键/单用户测试矩阵与 Driver Verifier 验证，未做并发/恶意句柄压力测试。
 - `isobox-driver-core` 中的纯逻辑均有宿主机单元测试：
   - `wire`：协议 v2 解析与校验；
   - `sid`：SID 字符串到二进制 SID；
   - `virt`：文件虚拟化路由与 `<box_dir>\virtual\<Drive>\...`、墓碑路径构造；
-  - `reg_virt`：P4 注册表路由与 `<virtual_base>\Keys\<HKLM|HKCR>\...`、墓碑路径构造；
+  - `reg_virt`：P4 注册表路由、访问掩码分类、原生路径转换与 `<virtual_base>\Keys\<HKLM|HKCR>\...`、键/值墓碑路径构造；
   - `icmp`：P5 ICMP CIDR/模式判定；
   - `precreate`：写类 create 分类与 deny 策略路径判定；
   - `dir_enum`：目录查询类布局解析、宿主/虚拟条目合并、墓碑过滤去重、容量跨查询与 single-entry backlog/pending 排空。
@@ -41,8 +45,10 @@
   - 深层新路径与虚拟目录内写入成功（虚拟父目录自动创建，宿主目录不创建）；目录创建成功；目录枚举合并验证通过：虚拟独有目录/深层虚拟条目可见、宿主目录条目可见、墓碑条目隐藏、虚拟覆盖宿主同名文件只呈现一条、已删虚拟条目消失、通配符过滤同时应用于宿主与虚拟/墓碑条目；跨卷合并实现按盒卷 instance 查询（VM 当前仅单卷验证）；
   - profile 直通、盒内部拒绝、读写映射直通、只读映射拒绝、控制设备拒绝。
 - 管理员侧验证宿主/虚拟存储/墓碑文件存在性与内容，并验证 `REMOVE_BOX` 后恢复宿主直写；`sc stop isobox-fs` 成功卸载并从 `fltmc filters` 消失。
-- Driver Verifier（Standard Flags：Special pool、Force IRQL checking、Pool tracking、I/O verification、Deadlock detection、Security checks、Miscellaneous checks、DDI compliance checks）针对 `isobox-fs.sys` 启用后重启并重跑 deny + virtualize 全部测试通过，Verifier 记录 load 1 / unload 1，无 bugcheck；随后已重置 Verifier 并重启。
-- 测试账号、用户目录、测试目录、服务、驱动文件与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
+- 注册表虚拟化（`run-registry` 测试矩阵）针对沙盒标准用户全部通过：创建虚拟键/值并读回；宿主键写覆盖与虚拟读优先、宿主值回退；创建虚拟子键与宿主子键枚举合并、值枚举去重与合并；删除虚拟值/宿主值墓碑/宿主子键/虚拟键/宿主键墓碑并在删除后重建同名键隐藏旧宿主值；只读映射读写拒绝、读写映射宿主直写、HKCU 自有 hive 写；虚拟存储 `Keys/.tombstones/ValueTombstones` 结构校验；`REMOVE_BOX` 后恢复宿主视图且未映射写被拒绝；
+- 真实盒 os-test（helper 创建 `<box_dir>\virtual` 并授予继承 ACL）在启用注册表虚拟化驱动下复测通过。
+- Driver Verifier（Standard Flags：Special pool、Force IRQL checking、Pool tracking、I/O verification、Deadlock detection、Security checks、Miscellaneous checks、DDI compliance checks）针对 `isobox-fs.sys` 启用后重启并重跑 deny + virtualize + 注册表虚拟化全部测试通过，Verifier 记录 load 2 / unload 2，无 bugcheck；随后已重置 Verifier 并重启。
+- 测试账号、用户目录、测试目录、服务、驱动文件、注册表测试键与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
 ## 构建
 
@@ -89,8 +95,8 @@ sc.exe delete isobox-fs
 
 - P2 目录删除/rename 语义；跨卷目录合并的额外 VM 验证；性能与并发压力测试。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
-- P4 `CmRegisterCallbackEx` + `STATUS_CALLBACK_BYPASS` 注册表透明重定向回调。
+- P4 注册表虚拟化扩展：`RegQueryInfoKey` 合并计数、rename/安全描述符/事务/`QueryMultipleValueKey` 拦截、多用户/恶意指针缓冲加固与并发压力测试。
 - P5 ICMP WFP callout 驱动与 ICMP echo 归属验证。
-- 并发/多盒/压力测试（单盒 deny + virtualize 已通过 Driver Verifier Standard Flags 验证）。
+- 文件虚拟化并发/多盒/压力测试（单盒 deny + virtualize + 注册表虚拟化已通过 Driver Verifier Standard Flags 验证）。
 
 旧 C 原型保留在 `../isobox-fs/` 作为参考，待 Rust 驱动功能对齐后再决定移除。
