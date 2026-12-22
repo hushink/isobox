@@ -5235,3 +5235,261 @@ fn real_box_preserves_sparse_host_file_content_and_attribute_on_copyup_with_driv
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_virtualizes_cross_volume_host_paths_with_driver() {
+    require_admin();
+    let volume = std::env::var("ISOBOX_CROSS_VOLUME").unwrap_or_else(|_| "Q:".to_string());
+    let volume_root = PathBuf::from(format!("{}\\", volume.trim_end_matches('\\')));
+    assert!(
+        volume_root.is_dir(),
+        "cross-volume test requires mounted volume {}",
+        volume_root.display()
+    );
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-crossvol-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = volume_root.join(format!("isobox-virt-cross-{}", std::process::id()));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    let tree = host.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let host_a = tree.join("a.txt");
+    let host_b = tree.join("b.txt");
+    let host_root = host.join("root.txt");
+    std::fs::write(&host_a, "host-a").unwrap();
+    std::fs::write(&host_b, "host-b").unwrap();
+    std::fs::write(&host_root, "host-root").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-cross-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    let virt_file = tree.join("virt.txt");
+    let host_c = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-cross-c-{}-host",
+        std::process::id()
+    ));
+    let _host_c_guard = DirGuard(host_c.clone());
+    let _ = std::fs::remove_dir_all(&host_c);
+    std::fs::create_dir_all(&host_c).unwrap();
+    isobox::helper_ops::acl_grant_sid(&host_c, &sid, MappingAccess::ReadOnly).unwrap();
+    let c_src = host_c.join("cfile.txt");
+    let c_dst = host_c.join("cfile2.txt");
+    assert_eq!(
+        action(
+            format!(
+                "create-write \"{}\" \"cdata\" \"{}\"",
+                c_src.display(),
+                profile.join("cfile-create.txt").display()
+            ),
+            "cfile-create.txt",
+        ),
+        "ok"
+    );
+    assert_eq!(
+        action(
+            format!(
+                "rename \"{}\" \"{}\" \"{}\"",
+                c_src.display(),
+                c_dst.display(),
+                profile.join("cfile-rename.txt").display()
+            ),
+            "cfile-rename.txt",
+        ),
+        "ok"
+    );
+    assert_eq!(
+        read_sandbox(&c_dst, "cfile-read.txt").as_deref(),
+        Some("cdata")
+    );
+    assert!(!c_src.exists());
+    assert!(!c_dst.exists());
+    let root_virt = host.join("qfile.txt");
+    let root_virt_moved = host.join("qfile2.txt");
+    assert_eq!(
+        action(
+            format!(
+                "create-write \"{}\" \"qdata\" \"{}\"",
+                root_virt.display(),
+                profile.join("qfile-create.txt").display()
+            ),
+            "qfile-create.txt",
+        ),
+        "ok"
+    );
+    assert!(!root_virt.exists());
+    assert_eq!(
+        read_sandbox(&root_virt, "qfile-read-before-rename.txt").as_deref(),
+        Some("qdata")
+    );
+    assert_eq!(
+        action(
+            format!(
+                "rename \"{}\" \"{}\" \"{}\"",
+                root_virt.display(),
+                root_virt_moved.display(),
+                profile.join("qfile-rename.txt").display()
+            ),
+            "qfile-rename.txt",
+        ),
+        "ok"
+    );
+    assert_eq!(
+        read_sandbox(&root_virt_moved, "qfile-read.txt").as_deref(),
+        Some("qdata")
+    );
+    assert!(!root_virt.exists());
+    assert!(!root_virt_moved.exists());
+    assert_eq!(
+        action(
+            format!(
+                "create-write \"{}\" \"virt-new\" \"{}\"",
+                virt_file.display(),
+                profile.join("cross-create.txt").display()
+            ),
+            "cross-create.txt",
+        ),
+        "ok"
+    );
+    assert!(!virt_file.exists());
+    assert_eq!(
+        read_sandbox(&virt_file, "read-virt.txt").as_deref(),
+        Some("virt-new")
+    );
+    assert_eq!(
+        action(
+            format!(
+                "open-write \"{}\" \"EDITED\" \"{}\"",
+                host_b.display(),
+                profile.join("cross-open.txt").display()
+            ),
+            "cross-open.txt",
+        ),
+        "ok"
+    );
+    assert_eq!(std::fs::read_to_string(&host_b).unwrap(), "host-b");
+    assert_eq!(
+        action(
+            format!(
+                "delete-probe \"{}\" \"{}\"",
+                host_a.display(),
+                profile.join("cross-delete.txt").display()
+            ),
+            "cross-delete.txt",
+        ),
+        "GONE"
+    );
+    assert_eq!(std::fs::read_to_string(&host_a).unwrap(), "host-a");
+    assert!(read_sandbox(&host_a, "read-deleted-a.txt").is_none());
+    assert_eq!(
+        action(
+            format!(
+                "list \"{}\" \"{}\"",
+                tree.display(),
+                profile.join("cross-list.txt").display()
+            ),
+            "cross-list.txt",
+        ),
+        "b.txt\nvirt.txt"
+    );
+
+    let moved = host.join("tree2");
+    assert_eq!(
+        action(
+            format!(
+                "rename \"{}\" \"{}\" \"{}\"",
+                tree.display(),
+                moved.display(),
+                profile.join("cross-rename.txt").display()
+            ),
+            "cross-rename.txt",
+        ),
+        "ok"
+    );
+    assert!(read_sandbox(&tree.join("b.txt"), "read-old-tree.txt").is_none());
+    assert_eq!(
+        action(
+            format!(
+                "list \"{}\" \"{}\"",
+                moved.display(),
+                profile.join("cross-list-moved.txt").display()
+            ),
+            "cross-list-moved.txt",
+        ),
+        "b.txt\nvirt.txt"
+    );
+    assert_eq!(
+        read_sandbox(&moved.join("b.txt"), "read-moved-b.txt").as_deref(),
+        Some("EDITED")
+    );
+    assert_eq!(
+        read_sandbox(&moved.join("virt.txt"), "read-moved-virt.txt").as_deref(),
+        Some("virt-new")
+    );
+    assert_eq!(std::fs::read_to_string(&host_a).unwrap(), "host-a");
+    assert_eq!(std::fs::read_to_string(&host_b).unwrap(), "host-b");
+    assert!(!virt_file.exists());
+    assert!(!moved.exists());
+    assert_eq!(std::fs::read_to_string(&host_root).unwrap(), "host-root");
+
+    println!("SUMMARY|real-box-cross-volume|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

@@ -2719,6 +2719,50 @@ unsafe fn virtualize_with_name(
     } else {
         unsafe { (*flt_objects).Instance }
     };
+    let sl_open_target = !iopb.is_null()
+        && (unsafe { (*iopb).OperationFlags } & SL_OPEN_TARGET_DIRECTORY) != 0;
+    let box_drive = policy
+        .box_dir_dos
+        .first()
+        .map(|&c| (c as u8).to_ascii_uppercase());
+    let host_drive = Some(resolved.volume.drive.to_ascii_uppercase()).filter(|&d| d != 0);
+    if sl_open_target
+        && box_drive.is_some()
+        && host_drive != box_drive
+        && matches!(
+            route,
+            virt::Route::VirtualRead
+                | virt::Route::VirtualEnum
+                | virt::Route::VirtualWrite
+                | virt::Route::VirtualDelete
+        )
+        && !instance.is_null()
+    {
+        let host_visible_dir = match unsafe { probe_kind(instance, host_path) } {
+            Ok(Some(true)) => match unsafe { tombstone_blocks(policy, volume, host_path) } {
+                Ok(hidden) => !hidden,
+                Err(_) => return unsafe { deny_pre_create(data) },
+            },
+            Ok(_) => false,
+            Err(_) => return unsafe { deny_pre_create(data) },
+        };
+        let Some(mut vpath) =
+            (unsafe { build_virt_path(policy, volume.drive, &volume.nt_name, host_path, false) })
+        else {
+            return unsafe { deny_pre_create(data) };
+        };
+        let virtual_dir_exists =
+            matches!(unsafe { probe_kind(null_mut(), &vpath) }, Ok(Some(true)));
+        if host_visible_dir || virtual_dir_exists {
+            if unsafe { ensure_parent_dirs(&policy.box_dir, &vpath) } < 0
+                || unsafe { ensure_directory(null_mut(), &vpath) } < 0
+            {
+                return unsafe { deny_pre_create(data) };
+            }
+            return unsafe { redirect_create(data, &mut vpath) }
+                .unwrap_or_else(|| unsafe { deny_pre_create(data) });
+        }
+    }
 
     match route {
         virt::Route::Host | virt::Route::Box => no_callback,
