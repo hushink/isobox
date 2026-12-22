@@ -54,6 +54,19 @@ unsafe extern "system" {
     fn FlushViewOfFile(address: *const c_void, bytes: usize) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetFileAttributesW(path: *const u16) -> u32;
+    fn CreateEventW(
+        attributes: *const c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+    fn GetOverlappedResult(
+        handle: *mut c_void,
+        overlapped: *mut Overlapped,
+        transferred: *mut u32,
+        wait: i32,
+    ) -> i32;
     fn WriteFile(
         handle: *mut c_void,
         buffer: *const c_void,
@@ -88,6 +101,15 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn CommitTransaction(transaction: *mut c_void) -> i32;
     fn RollbackTransaction(transaction: *mut c_void) -> i32;
+}
+
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: *mut c_void,
 }
 
 fn to_wide(text: &str) -> Vec<u16> {
@@ -435,6 +457,106 @@ fn run(args: &[String]) -> std::io::Result<()> {
                 Err(e) => format!("err={}", e.raw_os_error().unwrap_or(-1)),
             };
             fs::write(out, text)
+        }
+        [mode, target, out] if mode == "oplock-l2" => {
+            let result = (|| -> Result<(), String> {
+                let path_w = to_wide(target);
+                let handle = unsafe {
+                    CreateFileW(
+                        path_w.as_ptr(),
+                        0xC000_0000, // GENERIC_READ | GENERIC_WRITE
+                        7,
+                        std::ptr::null(),
+                        3, // OPEN_EXISTING
+                        0x4000_0000, // FILE_FLAG_OVERLAPPED
+                        std::ptr::null_mut(),
+                    )
+                };
+                if handle == (-1isize as *mut c_void) {
+                    return Err(format!(
+                        "open={}",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                    ));
+                }
+                let event = unsafe {
+                    CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())
+                };
+                if event.is_null() {
+                    unsafe { CloseHandle(handle) };
+                    return Err(format!(
+                        "event={}",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                    ));
+                }
+                let mut overlapped = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    event,
+                };
+                let mut returned = 0u32;
+                let request = unsafe {
+                    DeviceIoControl(
+                        handle,
+                        0x0009_0004, // FSCTL_REQUEST_OPLOCK_LEVEL_2
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        &mut overlapped as *mut Overlapped as *mut c_void,
+                    )
+                };
+                let request_error =
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                if request == 0 && request_error != 997 {
+                    unsafe {
+                        CloseHandle(event);
+                        CloseHandle(handle);
+                    }
+                    return Err(format!("oplock={request_error}"));
+                }
+                if request != 0 {
+                    unsafe {
+                        CloseHandle(event);
+                        CloseHandle(handle);
+                    }
+                    return Ok(());
+                }
+                let mut writer = fs::OpenOptions::new().write(true).open(target).map_err(|e| {
+                    format!("writer-open={:?}", e.raw_os_error().unwrap_or(-1))
+                })?;
+                let write_result = writer.write_all(b"x").map_err(|e| {
+                    format!("writer-write={:?}", e.raw_os_error().unwrap_or(-1))
+                });
+                drop(writer);
+                if let Err(error) = write_result {
+                    unsafe {
+                        CloseHandle(event);
+                        CloseHandle(handle);
+                    }
+                    return Err(error);
+                }
+                let wait = unsafe { WaitForSingleObject(event, 3000) };
+                let mut transferred = 0u32;
+                let _ = unsafe { GetOverlappedResult(handle, &mut overlapped, &mut transferred, 0) };
+                unsafe {
+                    CloseHandle(event);
+                    CloseHandle(handle);
+                }
+                if wait != 0 {
+                    return Err(format!("wait={wait}"));
+                }
+                Ok(())
+            })();
+            fs::write(
+                out,
+                match result {
+                    Ok(()) => "ok".to_string(),
+                    Err(message) => format!("err:{message}"),
+                },
+            )
         }
         [mode, target, value, out] if mode == "open-write" => {
             let result = match fs::OpenOptions::new().write(true).open(target) {
