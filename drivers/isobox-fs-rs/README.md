@@ -13,14 +13,15 @@
   - 未映射读取：虚拟文件优先 → 墓碑隐藏（`STATUS_OBJECT_NAME_NOT_FOUND`）→ 宿主回退；
   - 未映射删除：删除虚拟副本；若宿主存在同名文件则创建 `<box_dir>\virtual\.tombstones\<Drive>\...` 墓碑，宿主文件保持不变；
   - 虚拟存储路径内部 I/O 使用直通白名单，避免自身重定向递归；规范化名称查询失败时回退 `FLT_FILE_NAME_OPENED`（支持宿主父目录尚不存在的深层新路径）；
-  - 目录创建重定向与虚拟独有目录枚举已支持；宿主目录与虚拟目录同时存在时当前退回宿主枚举（完整目录合并与墓碑过滤待实现）；目录删除、rename 目标打开等操作 fail-closed。
+  - 目录创建重定向；`IRP_MJ_DIRECTORY_CONTROL` pre/post 合并宿主与虚拟目录条目并过滤墓碑，按目录文件句柄在 `IRP_MJ_CLEANUP` 清理状态；同时支持 bulk 多条目查询与 Win32 `FindFirstFileW`/`FindNextFileW` 的 `SL_RETURN_SINGLE_ENTRY` 模式（跨多次查询从 backlog/pending 逐个输出，并在 `STATUS_NO_MORE_FILES` 时继续返回虚拟条目）；虚拟/墓碑目录查询使用盒目录所在卷的 filter instance（`FltGetVolumeFromName` + `FltGetVolumeInstanceFromName`）；目录删除、rename 目标打开等操作 fail-closed。
 - `isobox-driver-core` 中的纯逻辑均有宿主机单元测试：
   - `wire`：协议 v2 解析与校验；
   - `sid`：SID 字符串到二进制 SID；
   - `virt`：文件虚拟化路由与 `<box_dir>\virtual\<Drive>\...`、墓碑路径构造；
   - `reg_virt`：P4 注册表路由与 `<virtual_base>\Keys\<HKLM|HKCR>\...`、墓碑路径构造；
   - `icmp`：P5 ICMP CIDR/模式判定；
-  - `precreate`：写类 create 分类与 deny 策略路径判定。
+  - `precreate`：写类 create 分类与 deny 策略路径判定；
+  - `dir_enum`：目录查询类布局解析、宿主/虚拟条目合并、墓碑过滤去重、容量跨查询与 single-entry backlog/pending 排空。
 
 ## VM 验证结果（2026-12-22）
 
@@ -37,7 +38,7 @@
   - 沙盒用户打开 `\\.\IsoboxControl` 被拒绝。
 - virtualize 策略（`files` 且非 `deny_writes`）针对沙盒标准用户：
   - 未映射写入落到虚拟存储而非宿主，宿主文件保持原内容；虚拟读取优先，虚拟删除后墓碑隐藏宿主文件且宿主文件不变；
-  - 深层新路径与虚拟目录内写入成功（虚拟父目录自动创建，宿主目录不创建）；目录创建成功；虚拟独有目录枚举可见；宿主目录枚举仍可见宿主条目；
+  - 深层新路径与虚拟目录内写入成功（虚拟父目录自动创建，宿主目录不创建）；目录创建成功；目录枚举合并验证通过：虚拟独有目录/深层虚拟条目可见、宿主目录条目可见、墓碑条目隐藏、虚拟覆盖宿主同名文件只呈现一条、已删虚拟条目消失、通配符过滤同时应用于宿主与虚拟/墓碑条目；跨卷合并实现按盒卷 instance 查询（VM 当前仅单卷验证）；
   - profile 直通、盒内部拒绝、读写映射直通、只读映射拒绝、控制设备拒绝。
 - 管理员侧验证宿主/虚拟存储/墓碑文件存在性与内容，并验证 `REMOVE_BOX` 后恢复宿主直写；`sc stop isobox-fs` 成功卸载并从 `fltmc filters` 消失。
 - Driver Verifier（Standard Flags：Special pool、Force IRQL checking、Pool tracking、I/O verification、Deadlock detection、Security checks、Miscellaneous checks、DDI compliance checks）针对 `isobox-fs.sys` 启用后重启并重跑 deny + virtualize 全部测试通过，Verifier 记录 load 1 / unload 1，无 bugcheck；随后已重置 Verifier 并重启。
@@ -86,7 +87,7 @@ sc.exe delete isobox-fs
 
 ## 待完成
 
-- P2 完整目录枚举合并（虚拟+宿主条目合并、墓碑过滤，跨多次查询状态）；目录删除/rename 语义；性能与并发压力测试。
+- P2 目录删除/rename 语义；跨卷目录合并的额外 VM 验证；性能与并发压力测试。
 - P3 真实 box 集成：helper 需确保盒账户对 `<box_dir>\virtual` 有写权限并管理其生命周期。
 - P4 `CmRegisterCallbackEx` + `STATUS_CALLBACK_BYPASS` 注册表透明重定向回调。
 - P5 ICMP WFP callout 驱动与 ICMP echo 归属验证。

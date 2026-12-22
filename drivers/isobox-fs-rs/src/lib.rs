@@ -4,6 +4,7 @@ extern crate alloc;
 #[cfg(not(test))]
 extern crate wdk_panic;
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -13,7 +14,7 @@ use core::mem::size_of;
 use core::ptr::{addr_of, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use isobox_driver_core::{precreate, sid, virt, wire};
+use isobox_driver_core::{dir_enum, precreate, sid, virt, wire};
 use wdk_alloc::WdkAllocator;
 use wdk_sys::ntddk::{
     ExFreePool, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink, IoGetCurrentProcess,
@@ -23,10 +24,11 @@ use wdk_sys::ntddk::{
 use wdk_sys::{
     DRIVER_OBJECT, IO_NO_INCREMENT, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE,
     IRP_MJ_DEVICE_CONTROL, KSPIN_LOCK, NTSTATUS, PCUNICODE_STRING, PIRP, PVOID,
-    STATUS_ACCESS_DENIED, STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_DEVICE_REQUEST,
-    STATUS_INVALID_PARAMETER, STATUS_NAME_TOO_LONG, STATUS_NOT_A_DIRECTORY,
-    STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_REPARSE, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, TOKEN_USER,
+    STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_NAME_TOO_LONG,
+    STATUS_NOT_A_DIRECTORY, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, TOKEN_USER,
 };
 
 #[allow(
@@ -49,6 +51,13 @@ const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
 const FLT_FILE_NAME_OPENED: u32 = 0x0000_0002;
 const FLT_FILE_NAME_QUERY_DEFAULT: u32 = 0x0000_0100;
 const IRP_MJ_OPERATION_END: u8 = 0x80;
+const IRP_MJ_DIRECTORY_CONTROL_MAJOR: u8 = 0x0c;
+const IRP_MN_QUERY_DIRECTORY: u8 = 0x01;
+const SL_RESTART_SCAN: u8 = 0x01;
+const SL_RETURN_SINGLE_ENTRY: u8 = 0x02;
+const APC_LEVEL_IRQL: u8 = 1;
+const FILE_NAMES_INFORMATION_CLASS: u32 = 12;
+const QUERY_DIR_BUFFER_SIZE: usize = 0x4000;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
@@ -215,15 +224,117 @@ impl PolicyTable {
 static POLICIES: PolicyTable = PolicyTable::new();
 static POLICY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+struct DirQueryState {
+    class: u32,
+    tombstones: Vec<Vec<u16>>,
+    pending: Vec<Vec<u8>>,
+    backlog: Vec<Vec<u8>>,
+}
+
+struct DirStateTable {
+    lock: UnsafeCell<KSPIN_LOCK>,
+    entries: UnsafeCell<Vec<(usize, *mut DirQueryState)>>,
+}
+
+// SAFETY: accesses to `lock` and `entries` are serialized by the spinlock.
+unsafe impl Sync for DirStateTable {}
+
+impl DirStateTable {
+    const fn new() -> Self {
+        Self {
+            lock: UnsafeCell::new(0),
+            entries: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    unsafe fn init(&self) {
+        unsafe { KeInitializeSpinLock(self.lock.get()) };
+    }
+
+    fn locked<R>(&self, f: impl FnOnce(&mut Vec<(usize, *mut DirQueryState)>) -> R) -> R {
+        unsafe {
+            let irql = KeAcquireSpinLockRaiseToDpc(self.lock.get());
+            let result = f(&mut *self.entries.get());
+            KeReleaseSpinLock(self.lock.get(), irql);
+            result
+        }
+    }
+
+    fn get(&self, key: usize, class: u32, restart: bool) -> Option<*mut DirQueryState> {
+        self.locked(|entries| {
+            entries.iter().find_map(|(k, ptr)| {
+                if *k == key && !restart && unsafe { (**ptr).class } == class {
+                    Some(*ptr)
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    fn replace(&self, key: usize, ptr: *mut DirQueryState) -> Option<*mut DirQueryState> {
+        self.locked(|entries| {
+            if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+                let old = entries[pos].1;
+                entries[pos] = (key, ptr);
+                Some(old)
+            } else {
+                entries.push((key, ptr));
+                None
+            }
+        })
+    }
+
+    fn remove(&self, key: usize) -> Option<*mut DirQueryState> {
+        self.locked(|entries| {
+            entries
+                .iter()
+                .position(|(k, _)| *k == key)
+                .map(|pos| entries.remove(pos).1)
+        })
+    }
+
+    fn clear(&self) -> Vec<*mut DirQueryState> {
+        self.locked(|entries| {
+            core::mem::take(entries)
+                .into_iter()
+                .map(|(_, ptr)| ptr)
+                .collect()
+        })
+    }
+}
+
+static DIR_STATES: DirStateTable = DirStateTable::new();
+
+unsafe fn drop_dir_state(ptr: *mut DirQueryState) {
+    if !ptr.is_null() {
+        drop(unsafe { Box::from_raw(ptr) });
+    }
+}
+
 struct SyncWrapper<T>(T);
 // SAFETY: only immutable WDK registration tables are stored in this wrapper.
 unsafe impl<T> Sync for SyncWrapper<T> {}
 
-static CALLBACKS: SyncWrapper<[flt::FLT_OPERATION_REGISTRATION; 2]> = SyncWrapper([
+static CALLBACKS: SyncWrapper<[flt::FLT_OPERATION_REGISTRATION; 4]> = SyncWrapper([
     flt::FLT_OPERATION_REGISTRATION {
         MajorFunction: IRP_MJ_CREATE as u8,
         Flags: 0,
         PreOperation: Some(isobox_pre_create),
+        PostOperation: None,
+        Reserved1: null_mut(),
+    },
+    flt::FLT_OPERATION_REGISTRATION {
+        MajorFunction: IRP_MJ_DIRECTORY_CONTROL_MAJOR,
+        Flags: 0,
+        PreOperation: Some(isobox_pre_dir_control),
+        PostOperation: Some(isobox_post_dir_control),
+        Reserved1: null_mut(),
+    },
+    flt::FLT_OPERATION_REGISTRATION {
+        MajorFunction: IRP_MJ_CLEANUP as u8,
+        Flags: 0,
+        PreOperation: Some(isobox_pre_cleanup),
         PostOperation: None,
         Reserved1: null_mut(),
     },
@@ -521,14 +632,15 @@ fn is_missing_status(status: NTSTATUS) -> bool {
         || status == STATUS_NO_SUCH_FILE
 }
 
-unsafe fn flt_create(
+unsafe fn flt_create_ex(
     instance: flt::PFLT_INSTANCE,
     path: &[u16],
     desired_access: u32,
     create_disposition: u32,
     create_options: u32,
     file_attributes: u32,
-) -> Result<flt::HANDLE, NTSTATUS> {
+    want_file_object: bool,
+) -> Result<(flt::HANDLE, flt::PFILE_OBJECT), NTSTATUS> {
     if path.is_empty()
         || path
             .len()
@@ -556,12 +668,17 @@ unsafe fn flt_create(
     };
     let mut iosb = flt::IO_STATUS_BLOCK::default();
     let mut handle: flt::HANDLE = null_mut();
+    let mut file_object: flt::PFILE_OBJECT = null_mut();
     let status = unsafe {
         flt::FltCreateFileEx2(
             filter,
             instance,
             &mut handle,
-            null_mut(),
+            if want_file_object {
+                &mut file_object
+            } else {
+                null_mut()
+            },
             desired_access,
             &mut object_attributes,
             &mut iosb,
@@ -579,7 +696,29 @@ unsafe fn flt_create(
     if status < 0 {
         return Err(status);
     }
-    Ok(handle)
+    Ok((handle, file_object))
+}
+
+unsafe fn flt_create(
+    instance: flt::PFLT_INSTANCE,
+    path: &[u16],
+    desired_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+    file_attributes: u32,
+) -> Result<flt::HANDLE, NTSTATUS> {
+    unsafe {
+        flt_create_ex(
+            instance,
+            path,
+            desired_access,
+            create_disposition,
+            create_options,
+            file_attributes,
+            false,
+        )
+    }
+    .map(|(handle, _)| handle)
 }
 
 unsafe fn probe_kind(
@@ -1059,10 +1198,491 @@ unsafe extern "C" fn isobox_pre_create(
     }
 }
 
+unsafe fn open_dir_object(
+    instance: flt::PFLT_INSTANCE,
+    path: &[u16],
+) -> Result<(flt::HANDLE, flt::PFILE_OBJECT), NTSTATUS> {
+    let (handle, file_object) = unsafe {
+        flt_create_ex(
+            instance,
+            path,
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            0,
+            true,
+        )
+    }?;
+    if handle.is_null() || file_object.is_null() {
+        unsafe {
+            if !handle.is_null() {
+                let _ = flt::FltClose(handle);
+            }
+            if !file_object.is_null() {
+                let _ = flt::ObfDereferenceObject(file_object as *mut c_void);
+            }
+        }
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    Ok((handle, file_object))
+}
+
+unsafe fn close_dir_object(handle: flt::HANDLE, file_object: flt::PFILE_OBJECT) {
+    unsafe {
+        if !handle.is_null() {
+            let _ = flt::FltClose(handle);
+        }
+        if !file_object.is_null() {
+            let _ = flt::ObfDereferenceObject(file_object as *mut c_void);
+        }
+    }
+}
+
+unsafe fn query_dir_entries(
+    instance: flt::PFLT_INSTANCE,
+    file_object: flt::PFILE_OBJECT,
+    class: u32,
+    pattern: flt::PUNICODE_STRING,
+) -> Result<Vec<Vec<u8>>, NTSTATUS> {
+    let mut entries = Vec::new();
+    let mut buffer = vec![0u8; QUERY_DIR_BUFFER_SIZE];
+    let mut restart: flt::BOOLEAN = 1;
+    loop {
+        let mut returned: u32 = 0;
+        let status = unsafe {
+            flt::FltQueryDirectoryFile(
+                instance,
+                file_object,
+                buffer.as_mut_ptr() as *mut c_void,
+                QUERY_DIR_BUFFER_SIZE as u32,
+                class as flt::FILE_INFORMATION_CLASS,
+                0,
+                pattern,
+                restart,
+                &mut returned,
+            )
+        };
+        if status == STATUS_NO_MORE_FILES {
+            break;
+        }
+        if status < 0 && status != STATUS_BUFFER_OVERFLOW {
+            return Err(status);
+        }
+        if returned == 0 {
+            break;
+        }
+        let mut part =
+            match dir_enum::split_directory_buffer(&buffer[..returned as usize], class) {
+                Some(part) => part,
+                None => return Err(STATUS_INVALID_PARAMETER),
+            };
+        entries.append(&mut part);
+        restart = 0;
+    }
+    Ok(entries)
+}
+
+fn host_child_path(dir: &[u16], name: &[u16]) -> Option<Vec<u16>> {
+    if dir.is_empty() || name.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(dir.len() + 1 + name.len());
+    out.extend_from_slice(dir);
+    if out[out.len() - 1] != b'\\' as u16 {
+        out.push(b'\\' as u16);
+    }
+    out.extend_from_slice(name);
+    Some(out)
+}
+
+unsafe fn build_dir_state(
+    policy: &Policy,
+    host_dir: &[u16],
+    volume: &VolumeMap,
+    instance: flt::PFLT_INSTANCE,
+    class: u32,
+    pattern: flt::PUNICODE_STRING,
+) -> DirQueryState {
+    let mut tombstones = Vec::new();
+    if let Some(tpath) =
+        unsafe { build_virt_path(policy, volume.drive, &volume.nt_name, host_dir, true) }
+    {
+        if let Ok((handle, file_object)) = unsafe { open_dir_object(instance, &tpath) } {
+            if let Ok(entries) = unsafe {
+                query_dir_entries(
+                    instance,
+                    file_object,
+                    FILE_NAMES_INFORMATION_CLASS,
+                    null_mut(),
+                )
+            } {
+                for entry in entries {
+                    if let Some(name) =
+                        dir_enum::entry_name(&entry, FILE_NAMES_INFORMATION_CLASS)
+                    {
+                        if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+                            tombstones.push(name);
+                        }
+                    }
+                }
+            }
+            unsafe { close_dir_object(handle, file_object) };
+        }
+    }
+    let mut pending = Vec::new();
+    if let Some(vpath) =
+        unsafe { build_virt_path(policy, volume.drive, &volume.nt_name, host_dir, false) }
+    {
+        if let Ok((handle, file_object)) = unsafe { open_dir_object(instance, &vpath) } {
+            if let Ok(entries) =
+                unsafe { query_dir_entries(instance, file_object, class, pattern) }
+            {
+                for entry in entries {
+                    let Some(name) = dir_enum::entry_name(&entry, class) else {
+                        continue;
+                    };
+                    if name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16] {
+                        continue;
+                    }
+                    let hidden = tombstones
+                        .iter()
+                        .any(|t| dir_enum::names_eq_ci(t, &name));
+                    let host_exists = match host_child_path(host_dir, &name) {
+                        Some(child) => {
+                            matches!(unsafe { probe_kind(instance, &child) }, Ok(Some(_)))
+                        }
+                        None => false,
+                    };
+                    if host_exists && !hidden {
+                        continue;
+                    }
+                    pending.push(entry);
+                }
+            }
+            unsafe { close_dir_object(handle, file_object) };
+        }
+    }
+    DirQueryState {
+        class,
+        tombstones,
+        pending,
+        backlog: Vec::new(),
+    }
+}
+
+unsafe fn query_name_info_unsafe(
+    file_object: flt::PFILE_OBJECT,
+    instance: flt::PFLT_INSTANCE,
+) -> Option<flt::PFLT_FILE_NAME_INFORMATION> {
+    let formats = [
+        FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+        FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT,
+    ];
+    for format in formats {
+        let mut info: flt::PFLT_FILE_NAME_INFORMATION = null_mut();
+        let status = unsafe {
+            flt::FltGetFileNameInformationUnsafe(file_object, instance, format, &mut info)
+        };
+        if status < 0 || info.is_null() {
+            if !info.is_null() {
+                unsafe { flt::FltReleaseFileNameInformation(info) };
+            }
+            continue;
+        }
+        let parse_status = unsafe { flt::FltParseFileNameInformation(info) };
+        if parse_status >= 0 {
+            return Some(info);
+        }
+        unsafe { flt::FltReleaseFileNameInformation(info) };
+    }
+    None
+}
+
+unsafe fn instance_for_policy_box(policy: &Policy) -> Option<flt::PFLT_INSTANCE> {
+    let letter = *policy.box_dir_dos.first()?;
+    let is_alpha = (b'A' as u16..=b'Z' as u16).contains(&letter)
+        || (b'a' as u16..=b'z' as u16).contains(&letter);
+    if !is_alpha {
+        return None;
+    }
+    let filter = FILTER.load(Ordering::Acquire);
+    if filter.is_null() {
+        return None;
+    }
+    let drive = [letter, b':' as u16, 0];
+    let drive_string = flt::UNICODE_STRING {
+        Length: 4,
+        MaximumLength: 6,
+        Buffer: drive.as_ptr() as *mut u16,
+    };
+    let mut volume: flt::PFLT_VOLUME = null_mut();
+    let status = unsafe { flt::FltGetVolumeFromName(filter, &drive_string, &mut volume) };
+    if status < 0 || volume.is_null() {
+        return None;
+    }
+    let mut instance: flt::PFLT_INSTANCE = null_mut();
+    let status = unsafe {
+        flt::FltGetVolumeInstanceFromName(filter, volume, core::ptr::null(), &mut instance)
+    };
+    unsafe { flt::FltObjectDereference(volume as *mut c_void) };
+    if status < 0 || instance.is_null() {
+        None
+    } else {
+        Some(instance)
+    }
+}
+
+unsafe fn prepare_dir_merge(
+    data: flt::PFLT_CALLBACK_DATA,
+    _flt_objects: flt::PCFLT_RELATED_OBJECTS,
+    policy: &Policy,
+    instance: flt::PFLT_INSTANCE,
+    file_object: flt::PFILE_OBJECT,
+    class: u32,
+    pattern: flt::PUNICODE_STRING,
+    restart: bool,
+    single_entry: bool,
+    name_info: flt::PFLT_FILE_NAME_INFORMATION,
+    completion_context: *mut PVOID,
+) -> flt::FLT_PREOP_CALLBACK_STATUS {
+    let no_callback = flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
+    let name = unsafe { &(*name_info).Name };
+    if name.Buffer.is_null() {
+        return no_callback;
+    }
+    let raw_path =
+        unsafe { core::slice::from_raw_parts(name.Buffer as *const u16, name.Length as usize / 2) };
+    let Some(resolved) = resolve_host_path(policy, raw_path) else {
+        return no_callback;
+    };
+    if precreate::path_within(&policy.virtual_root, &resolved.nt_path) {
+        return no_callback;
+    }
+    let mut mapping_views = Vec::with_capacity(policy.mappings.len());
+    for mapping in &policy.mappings {
+        mapping_views.push(virt::VirtMapping {
+            path: &mapping.dos_path,
+            access: mapping.access,
+        });
+    }
+    let system_drive: &[u16] = policy.box_dir_dos.get(..2).unwrap_or(&[]);
+    let cfg = virt::VirtConfig {
+        box_dir: &policy.box_dir_dos,
+        profile_dir: &policy.profile_dir_dos,
+        system_drive,
+        mappings: &mapping_views,
+        files_enabled: true,
+        deny_writes: false,
+    };
+    if virt::route_path(&cfg, &resolved.dos_path, virt::Access::Enum)
+        != virt::Route::VirtualEnum
+    {
+        return no_callback;
+    }
+    let _ = data;
+    let key = file_object as usize;
+    let state_ptr = match DIR_STATES.get(key, class, restart) {
+        Some(ptr) => ptr,
+        None => {
+            let box_instance = unsafe { instance_for_policy_box(policy) };
+            let query_instance = box_instance.unwrap_or(instance);
+            let state = unsafe {
+                build_dir_state(
+                    policy,
+                    &resolved.nt_path,
+                    resolved.volume,
+                    query_instance,
+                    class,
+                    pattern,
+                )
+            };
+            if let Some(owned) = box_instance {
+                unsafe { flt::FltObjectDereference(owned as *mut c_void) };
+            }
+            let new_ptr = Box::into_raw(Box::new(state));
+            let old = DIR_STATES.replace(key, new_ptr);
+            if let Some(old_ptr) = old {
+                unsafe { drop_dir_state(old_ptr) };
+            }
+            new_ptr
+        }
+    };
+    let tagged = (state_ptr as usize) | usize::from(single_entry);
+    unsafe { *completion_context = tagged as *mut c_void };
+    flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_WITH_CALLBACK
+}
+
+unsafe extern "C" fn isobox_pre_dir_control(
+    data: flt::PFLT_CALLBACK_DATA,
+    flt_objects: flt::PCFLT_RELATED_OBJECTS,
+    completion_context: *mut PVOID,
+) -> flt::FLT_PREOP_CALLBACK_STATUS {
+    let no_callback = flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
+    if data.is_null()
+        || flt_objects.is_null()
+        || completion_context.is_null()
+        || POLICY_COUNT.load(Ordering::Acquire) == 0
+    {
+        return no_callback;
+    }
+    let (class, pattern, restart, single_entry) = unsafe {
+        if (*data).Iopb.is_null() || KeGetCurrentIrql() != wdk_sys::PASSIVE_LEVEL as u8 {
+            return no_callback;
+        }
+        let iopb = (*data).Iopb;
+        if (*iopb).MinorFunction != IRP_MN_QUERY_DIRECTORY {
+            return no_callback;
+        }
+        let query = (*iopb).Parameters.DirectoryControl.QueryDirectory;
+        let flags = (*iopb).OperationFlags;
+        (
+            query.FileInformationClass as u32,
+            query.FileName,
+            (flags & SL_RESTART_SCAN) != 0,
+            (flags & SL_RETURN_SINGLE_ENTRY) != 0,
+        )
+    };
+    if dir_enum::layout_for_class(class).is_none() {
+        return no_callback;
+    }
+    let mut sid_buf = [0u8; sid::SID_MAX_BYTES];
+    let Some(sid_len) = (unsafe { current_process_sid(&mut sid_buf) }) else {
+        return no_callback;
+    };
+    let Some(policy) = POLICIES.lookup_by_sid(&sid_buf[..sid_len]) else {
+        return no_callback;
+    };
+    if (policy.flags & wire::WIRE_FLAG_FILES) == 0
+        || (policy.flags & wire::WIRE_FLAG_DENY_WRITES) != 0
+    {
+        return no_callback;
+    }
+    let (instance, file_object) =
+        unsafe { ((*flt_objects).Instance, (*flt_objects).FileObject) };
+    if instance.is_null() || file_object.is_null() {
+        return no_callback;
+    }
+    let Some(name_info) = (unsafe { query_name_info_unsafe(file_object, instance) }) else {
+        return no_callback;
+    };
+    let result = unsafe {
+        prepare_dir_merge(
+            data,
+            flt_objects,
+            &policy,
+            instance,
+            file_object,
+            class,
+            pattern,
+            restart,
+            single_entry,
+            name_info,
+            completion_context,
+        )
+    };
+    unsafe { flt::FltReleaseFileNameInformation(name_info) };
+    result
+}
+
+unsafe extern "C" fn isobox_post_dir_control(
+    data: flt::PFLT_CALLBACK_DATA,
+    _flt_objects: flt::PCFLT_RELATED_OBJECTS,
+    completion_context: PVOID,
+    _flags: flt::FLT_POST_OPERATION_FLAGS,
+) -> flt::FLT_POSTOP_CALLBACK_STATUS {
+    let finished = flt::_FLT_POSTOP_CALLBACK_STATUS::FLT_POSTOP_FINISHED_PROCESSING;
+    if data.is_null() || completion_context.is_null() {
+        return finished;
+    }
+    unsafe {
+        if KeGetCurrentIrql() > APC_LEVEL_IRQL {
+            return finished;
+        }
+        let iopb = (*data).Iopb;
+        if iopb.is_null() {
+            return finished;
+        }
+        let raw_context = completion_context as usize;
+        let single_entry = (raw_context & 1) != 0;
+        let state_ptr = (raw_context & !1usize) as *mut DirQueryState;
+        let state = &mut *state_ptr;
+        let status = (*data).IoStatus.__bindgen_anon_1.Status;
+        let (capacity, buffer_ptr) = {
+            let query = (*iopb).Parameters.DirectoryControl.QueryDirectory;
+            (query.Length as usize, query.DirectoryBuffer as *mut u8)
+        };
+        if buffer_ptr.is_null() || capacity == 0 {
+            return finished;
+        }
+        let used = if status == STATUS_NO_MORE_FILES {
+            0
+        } else if status >= 0 || status == STATUS_BUFFER_OVERFLOW {
+            let info = (*data).IoStatus.Information as usize;
+            if info > capacity {
+                return finished;
+            }
+            info
+        } else {
+            return finished;
+        };
+        let buffer = core::slice::from_raw_parts_mut(buffer_ptr, capacity);
+        let merged = if single_entry {
+            dir_enum::merge_single_entry(
+                state.class,
+                buffer,
+                used,
+                &state.tombstones,
+                &mut state.pending,
+                &mut state.backlog,
+            )
+        } else {
+            dir_enum::merge_directory_buffer(
+                state.class,
+                buffer,
+                used,
+                &state.tombstones,
+                &mut state.pending,
+            )
+        };
+        if let Some(result) = merged {
+            if status == STATUS_NO_MORE_FILES && result.has_entries {
+                (*data).IoStatus.__bindgen_anon_1.Status = STATUS_SUCCESS;
+            }
+            if status == STATUS_NO_MORE_FILES || status >= 0 || status == STATUS_BUFFER_OVERFLOW
+            {
+                (*data).IoStatus.Information = result.used as u64;
+            }
+        }
+    }
+    finished
+}
+
+unsafe extern "C" fn isobox_pre_cleanup(
+    _data: flt::PFLT_CALLBACK_DATA,
+    flt_objects: flt::PCFLT_RELATED_OBJECTS,
+    _completion_context: *mut PVOID,
+) -> flt::FLT_PREOP_CALLBACK_STATUS {
+    let no_callback = flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
+    if !flt_objects.is_null() {
+        let file_object = unsafe { (*flt_objects).FileObject };
+        if !file_object.is_null() {
+            let old = DIR_STATES.remove(file_object as usize);
+            if let Some(ptr) = old {
+                unsafe { drop_dir_state(ptr) };
+            }
+        }
+    }
+    no_callback
+}
+
 unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt::NTSTATUS {
     unsafe {
         unregister_filter();
         delete_control_device();
+        let states = DIR_STATES.clear();
+        for state in states {
+            drop_dir_state(state);
+        }
         let policies = POLICIES.clear();
         drop(policies);
     }
@@ -1190,6 +1810,7 @@ pub unsafe extern "system" fn driver_entry(
     }
     unsafe {
         POLICIES.init();
+        DIR_STATES.init();
         let driver_ref = &mut *driver;
         driver_ref.MajorFunction[IRP_MJ_CREATE as usize] = Some(dispatch_pass_through);
         driver_ref.MajorFunction[IRP_MJ_CLOSE as usize] = Some(dispatch_pass_through);
