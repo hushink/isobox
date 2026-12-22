@@ -6212,3 +6212,83 @@ fn real_box_isolates_concurrent_multibox_registry_virtualization_with_driver() {
     api.delete_box(&rec_b.id).unwrap();
     guard_b.disarm();
 }
+
+#[test]
+fn raw_non_echo_icmp_queries_are_denied_for_standard_sandbox_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let rec = api.create_box("os-test-icmp-raw", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-icmp-raw-{}",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let raw_send = |icmp_type: &str, target: &str, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        let spec = StartSpec::new(&probe_exe).args(format!(
+            "icmp-raw \"{icmp_type}\" \"{target}\" \"{}\"",
+            out.display()
+        ));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let deny_policy = Policy {
+        network: NetworkPolicy {
+            mode: NetworkMode::DenyAll,
+            cidrs: Vec::new(),
+            domains: Vec::new(),
+            inbound: Default::default(),
+        },
+        ..Policy::default()
+    };
+
+    let allow = raw_send("13", "127.0.0.1", "raw-allow.txt");
+    assert_eq!(
+        allow, "err=10013",
+        "standard sandbox raw ICMP send must be denied by Windows: {allow}"
+    );
+    api.save_policy(&rec.id, &deny_policy).unwrap();
+    let blocked = raw_send("13", "127.0.0.1", "raw-deny.txt");
+    assert_eq!(
+        blocked, "err=10013",
+        "standard sandbox raw ICMP send must stay denied: {blocked}"
+    );
+    api.save_policy(&rec.id, &Policy::default()).unwrap();
+    let allow2 = raw_send("13", "127.0.0.1", "raw-allow2.txt");
+    assert_eq!(allow2, "err=10013");
+
+    println!("SUMMARY|real-box-icmp-raw|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

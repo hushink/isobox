@@ -214,6 +214,80 @@ fn reg_open_root(access: u32) -> Result<*mut c_void, i32> {
     }
 }
 
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    fn WSAStartup(version: u16, data: *mut c_void) -> i32;
+    fn WSACleanup() -> i32;
+    fn socket(af: i32, kind: i32, protocol: i32) -> usize;
+    fn sendto(
+        socket: usize,
+        buffer: *const u8,
+        len: i32,
+        flags: i32,
+        address: *const u8,
+        address_len: i32,
+    ) -> i32;
+    fn closesocket(socket: usize) -> i32;
+}
+
+fn send_raw_icmp_v4(icmp_type: u8, target: &str) -> String {
+    let Ok(ip) = Ipv4Addr::from_str(target) else {
+        return "err:parse".to_string();
+    };
+    let mut wsa = [0u8; 512];
+    let rc = unsafe { WSAStartup(0x0202, wsa.as_mut_ptr() as *mut c_void) };
+    if rc != 0 {
+        return format!("err:wsa={rc}");
+    }
+    let sock = unsafe { socket(2, 3, 1) };
+    if sock == usize::MAX {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+        unsafe { WSACleanup() };
+        return format!("err:socket={err}");
+    }
+    let mut packet = vec![0u8; 16];
+    packet[0] = icmp_type;
+    packet[1] = 0;
+    packet[4] = 0x12;
+    packet[5] = 0x34;
+    packet[6] = 0x00;
+    packet[7] = 0x01;
+    let mut sum = 0u32;
+    for chunk in packet.chunks(2) {
+        let word = ((chunk[0] as u32) << 8) | chunk.get(1).copied().unwrap_or(0) as u32;
+        sum = sum.wrapping_add(word);
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let checksum = !(sum as u16);
+    packet[2..4].copy_from_slice(&checksum.to_be_bytes());
+    let mut addr = [0u8; 16];
+    addr[0..2].copy_from_slice(&2u16.to_ne_bytes());
+    addr[2..4].copy_from_slice(&0u16.to_be_bytes());
+    addr[4..8].copy_from_slice(&ip.octets());
+    let sent = unsafe {
+        sendto(
+            sock,
+            packet.as_ptr(),
+            packet.len() as i32,
+            0,
+            addr.as_ptr(),
+            16,
+        )
+    };
+    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+    unsafe {
+        closesocket(sock);
+        WSACleanup();
+    }
+    if sent < 0 {
+        format!("err={err}")
+    } else {
+        format!("ok={sent}")
+    }
+}
+
 #[repr(C)]
 struct Overlapped {
     internal: usize,
@@ -1418,6 +1492,10 @@ fn run(args: &[String]) -> std::io::Result<()> {
                 Err(e) => format!("err:{:?}", e.kind()),
             };
             fs::write(out, result)
+        }
+        [mode, icmp_type, target, out] if mode == "icmp-raw" => {
+            let typ = icmp_type.parse::<u8>().unwrap_or(0);
+            fs::write(out, send_raw_icmp_v4(typ, target))
         }
         [mode, target, out] if mode == "ping-v4" => {
             fs::write(out, if ping_v4(target, 600) { "ok" } else { "blocked" })

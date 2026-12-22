@@ -117,8 +117,6 @@ const FIELD_IP_REMOTE_ADDRESS: usize = 3;
 const FIELD_ICMP_TYPE: usize = 4;
 const ICMP_PROTOCOL_V4: u8 = 1;
 const ICMP_PROTOCOL_V6: u8 = 58;
-const ICMP_ECHO_REQUEST_V4: u8 = 8;
-const ICMP_ECHO_REQUEST_V6: u8 = 128;
 
 const fn wide<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -588,12 +586,12 @@ unsafe fn classify_common(
     let Some(icmp_type) = value_small(icmp_type_val) else {
         return;
     };
-    let echo_type = if is_v6 {
-        ICMP_ECHO_REQUEST_V6
+    let subject = if is_v6 {
+        icmp::is_policy_icmp_v6(icmp_type)
     } else {
-        ICMP_ECHO_REQUEST_V4
+        icmp::is_policy_icmp_v4(icmp_type)
     };
-    if icmp_type != echo_type {
+    if !subject {
         return;
     }
     let Some(addr_val) = (unsafe { fixed_value(fixed, FIELD_IP_REMOTE_ADDRESS) }) else {

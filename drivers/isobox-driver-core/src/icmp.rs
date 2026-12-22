@@ -158,6 +158,14 @@ pub fn icmp_permit(policy: &IcmpPolicy, remote_addr: &[u8]) -> bool {
     }
 }
 
+pub fn is_policy_icmp_v4(icmp_type: u8) -> bool {
+    matches!(icmp_type, 8 | 10 | 13 | 15 | 17)
+}
+
+pub fn is_policy_icmp_v6(icmp_type: u8) -> bool {
+    matches!(icmp_type, 128 | 139)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +220,22 @@ mod tests {
         let any_v4 = cidr(&[10, 0, 0, 0], 0, false);
         assert!(cidr_matches(&any_v4, &v4_b));
         assert!(!cidr_matches(&any_v4, &v6_a));
+    }
+
+    #[test]
+    fn classifies_policy_subject_icmp_types() {
+        for icmp_type in [8u8, 10, 13, 15, 17] {
+            assert!(is_policy_icmp_v4(icmp_type), "v4 type {icmp_type}");
+        }
+        for icmp_type in [0u8, 3, 4, 5, 11, 12, 14, 16, 18, 255] {
+            assert!(!is_policy_icmp_v4(icmp_type), "v4 type {icmp_type}");
+        }
+        for icmp_type in [128u8, 139] {
+            assert!(is_policy_icmp_v6(icmp_type), "v6 type {icmp_type}");
+        }
+        for icmp_type in [1u8, 2, 3, 4, 129, 130, 133, 134, 135, 136, 137, 138, 140, 255] {
+            assert!(!is_policy_icmp_v6(icmp_type), "v6 type {icmp_type}");
+        }
     }
 
     fn put_u32(buf: &mut alloc::vec::Vec<u8>, v: u32) {

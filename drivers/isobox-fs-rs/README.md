@@ -26,7 +26,7 @@
   - 当前原型限制：事务化虚拟访问不支持（fail-closed）、load/save 等通知未覆盖；HKCR 路径在原生层归并到 `HKLM\SOFTWARE\Classes`；仅单键/单用户测试矩阵与 Driver Verifier 验证，未做并发/恶意句柄压力测试。
 - ICMP echo callout（P5）：
   - 驱动加载时通过 `PsSetCreateProcessNotifyRoutineEx` 在 PASSIVE_LEVEL 维护 PID -> 主令牌 SID 链表缓存（进程退出删除、卸载清空；`ExAllocatePool2` 非分页池），并在 `FWPM_LAYER_OUTBOUND_TRANSPORT_V4/V6` 注册内核 callout 对象（`FwpsCalloutRegister0` + 内核 `FwpmEngineOpen0`/`FwpmCalloutAdd0`/`FwpmFilterAdd0`，协议条件 ICMP=1 / ICMPv6=58，动态 WFP 会话，随驱动卸载删除并注销）；
-  - `classifyFn` 在 DISPATCH_LEVEL 运行：使用 `PsGetCurrentProcessId()` 查 PID->SID 缓存（实测 outbound transport 层当前线程 PID 为发起进程，而 ALE metadata 的 processId 归因为 SYSTEM 且无 SID），仅处理 ICMP echo request（v4 type 8 / v6 type 128），读取远端 IPv4（`FWP_UINT32` 按大端转字节序）或 IPv6（`FWP_BYTE_ARRAY16`）地址，按 SID 匹配 `SET_ICMP_POLICY` 下发的 allow-all/deny-all/allow-list CIDR 策略（核心判定复用 `isobox-driver-core::icmp`），不允许时以 `FWP_ACTION_BLOCK` 终止；非 echo ICMP（如 IPv6 ND）与其他协议直接放行；无策略或宿主进程默认放行；
+  - `classifyFn` 在 DISPATCH_LEVEL 运行：使用 `PsGetCurrentProcessId()` 查 PID->SID 缓存（实测 outbound transport 层当前线程 PID 为发起进程，而 ALE metadata 的 processId 归因为 SYSTEM 且无 SID），对 ICMP 策略主体类型（IPv4 echo request 8、router solicitation 10、timestamp 13、information 15、address mask 17；IPv6 echo request 128、node information query 139；核心分类 `isobox-driver-core::icmp::is_policy_icmp_v4/v6`）读取远端 IPv4（`FWP_UINT32` 按大端转字节序）或 IPv6（`FWP_BYTE_ARRAY16`）地址，按 SID 匹配 `SET_ICMP_POLICY` 下发的 allow-all/deny-all/allow-list CIDR 策略（核心判定复用 `isobox-driver-core::icmp`），不允许时以 `FWP_ACTION_BLOCK` 终止；ICMP 错误/应答报文、IPv6 ND/MLD 等链路控制报文与其他协议直接放行；无策略或宿主进程默认放行；标准沙盒账户的 raw ICMP 发送由 Windows 限制返回 `WSAEACCES`；
   - 进程缓存预热：驱动加载时在 PASSIVE_LEVEL 通过 `ZwQuerySystemInformation(SystemProcessInformation)` 枚举已有进程，`PsLookupProcessByProcessId` 后查询主令牌 SID 写入 PID->SID 缓存；之后由 `PsSetCreateProcessNotifyRoutineEx` 覆盖新创建/退出进程，因此驱动加载前已存在的沙盒进程同样受 ICMP 策略约束；
   - 已知限制：入站 ICMP 不在过滤范围内，ICMP 非 echo 类型不拦截；策略按 SID 生效，删盒通过 `REMOVE_BOX` 同时清除文件/注册表与 ICMP 策略。
 - `isobox-driver-core` 中的纯逻辑均有宿主机单元测试：
@@ -78,6 +78,7 @@
 - Legacy oplock 级别回归（2026-12-23）：真实盒 os-test `real_box_virtualizes_legacy_oplock_levels_with_ack_with_driver` 在 VM 通过，覆盖虚拟文件句柄请求 `FSCTL_REQUEST_OPLOCK_LEVEL_1`/`FSCTL_REQUEST_BATCH_OPLOCK`/`FSCTL_REQUEST_FILTER_OPLOCK`（OVERLAPPED 异步 pending）、另一写入句柄触发 break、`FSCTL_OPLOCK_BREAK_ACKNOWLEDGE` 确认后触发打开完成、宿主文件不变。
 - 宿主属性 copy-up 回归（2026-12-22）：真实盒 os-test `real_box_preserves_hidden_and_system_attributes_on_copyup_with_driver` 在 VM 通过，覆盖宿主 `HIDDEN|SYSTEM` 属性文件打开写入 copy-up 后虚拟层保留属性与宿主原内容基线、宿主文件属性/内容不变。
 - 多盒 ICMP 并发策略回归（2026-12-23）：真实盒 os-test `network_policy_isolates_multibox_icmp_under_concurrent_updates_with_driver` 在 VM 通过，两个盒并行线程并发更新各自 ICMP 策略（deny-all / allow-all）后同时 ping `127.0.0.1`，结果为 A 阻断、B 放行且互不影响，随后交换策略再次验证。
+- ICMP 非 echo 语义回归（2026-12-23）：`isobox-driver-core` 新增 `is_policy_icmp_v4/v6` 主体类型分类测试（echo/router solicitation/timestamp/information/address mask 与 ICMPv6 node information query 受策略约束，错误/应答/ND/MLD 放行），驱动 callout 使用该分类；真实盒 os-test `raw_non_echo_icmp_queries_are_denied_for_standard_sandbox_with_driver` 验证标准沙盒账户 raw ICMP timestamp 请求无论 allow-all/deny-all 均由 Windows 返回 `WSAEACCES`（10013）。
 - 全量 Driver Verifier 复扫（2026-12-23，Standard Flags）：注册表矩阵（含 class 0/1/2/3/4 查询）、ICMP 矩阵（含预热与重载）与 22 项真实盒文件虚拟化 os-test（删除/重建/替换、rename copy-up 合并、reparse/junction 与硬链接边界、未提交 DELETE 回滚/窗口写入与目录枚举、ADS、mmap、TxF fail-closed、目录墓碑 ADS 标记、稀疏文件虚拟化/copy-up、跨卷 Q: 路径与 rename、多盒并发隔离、oplock Level 2、隐藏/系统属性 copy-up）全部通过，Verifier 记录 load 25 / unload 25，无 bugcheck；随后已 `/reset`、重启，并清理测试账号/用户目录/临时目录/测试目录/服务/驱动/证书/旧 minidump，复核无残留。
 - 测试账号、用户目录、测试目录、服务、驱动文件、注册表测试键与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
@@ -127,7 +128,7 @@ sc.exe delete isobox-fs
 - P2 剩余硬化：ACL/完整元数据保真、性能基线与更长时/恶意路径压力测试（reparse/junction、硬链接 profile 白名单与宿主 fail-closed、ADS、内存映射写入、打开写入 copy-up、时间戳/属性 copy-up、稀疏文件属性/内容与空洞分配保留、跨卷 host 路径与 rename、多盒并发隔离、oplock Level 2 与 Level 1/Batch/Filter + ack、TxF 事务 fail-closed 已通过 VM 验证）。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
 - P4 注册表虚拟化扩展：完整事务提交/回滚语义（当前按设计 fail-closed 返回 `STATUS_NOT_SUPPORTED`）、更长时多用户注册表并发压力与其余 API/畸形指针矩阵（`NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 未映射输出缓冲已在 VM 验证由内核探测返回 `STATUS_ACCESS_VIOLATION`；`KEY_INFORMATION` class 0–9 已处理，class 9 返回系统不支持的原始状态；hive load/save/restore/replace/unload 对策略 SID 已显式 fail-closed；多盒并发虚拟键隔离已验证）。
-- P5 ICMP callout 加固：更长时多盒策略并发更新/高频 ping 压力、入站/非 echo ICMP 语义扩展（当前不承诺；多盒基础并发更新隔离已通过 VM 验证）。
+- P5 ICMP callout 加固：更长时多盒策略并发更新/高频 ping 压力、入站 ICMP 过滤（Windows ICMP echo responder 属内核/System，无沙盒 SID 归属，当前不承诺；非 echo 查询类型策略主体分类已实现，标准沙盒 raw 发送由 OS 拒绝）。
 - 文件虚拟化：ACL/完整元数据保真（HIDDEN/SYSTEM 属性与时间戳已验证；ACL/所有权不复制，虚拟文件使用盒虚拟目录继承 ACL）、更长时/恶意路径压力、性能基线；正式 EV/WHQL/Attestation 签名与发布安装器待完成。
 
 旧 C 原型保留在 `../isobox-fs/` 作为参考，待 Rust 驱动功能对齐后再决定移除。
