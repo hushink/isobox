@@ -72,6 +72,7 @@
 - 多盒并发压力回归（2026-12-22）：真实盒 os-test `real_box_isolates_concurrent_multibox_virtual_writes_with_driver` 在 VM 通过，两个盒同时运行各 5 线程 × 20 轮写/读/删与共享路径写入，各盒虚拟层状态与持久化内容相互隔离、宿主目录文件保持不变。
 - Oplock 回归（2026-12-22）：真实盒 os-test `real_box_virtualizes_oplock_level2_on_redirected_file_with_driver` 在 VM 通过，覆盖重定向虚拟文件句柄请求 `FSCTL_REQUEST_OPLOCK_LEVEL_2`（OVERLAPPED 异步 pending）、另一写入句柄修改触发 break 完成事件、写入落在虚拟层且宿主文件不变。
 - 宿主属性 copy-up 回归（2026-12-22）：真实盒 os-test `real_box_preserves_hidden_and_system_attributes_on_copyup_with_driver` 在 VM 通过，覆盖宿主 `HIDDEN|SYSTEM` 属性文件打开写入 copy-up 后虚拟层保留属性与宿主原内容基线、宿主文件属性/内容不变。
+- 全量 Driver Verifier 复扫（2026-12-23，Standard Flags）：注册表矩阵（含 class 0/1/2/3/4 查询）、ICMP 矩阵（含预热与重载）与 22 项真实盒文件虚拟化 os-test（删除/重建/替换、rename copy-up 合并、reparse/junction 与硬链接边界、未提交 DELETE 回滚/窗口写入与目录枚举、ADS、mmap、TxF fail-closed、目录墓碑 ADS 标记、稀疏文件虚拟化/copy-up、跨卷 Q: 路径与 rename、多盒并发隔离、oplock Level 2、隐藏/系统属性 copy-up）全部通过，Verifier 记录 load 25 / unload 25，无 bugcheck；随后已 `/reset`、重启，并清理测试账号/用户目录/临时目录/测试目录/服务/驱动/证书/旧 minidump，复核无残留。
 - 测试账号、用户目录、测试目录、服务、驱动文件、注册表测试键与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
 ## 构建
@@ -119,8 +120,8 @@ sc.exe delete isobox-fs
 
 - P2 剩余硬化：其余 oplock 级别/显式 break ack、ACL/完整元数据保真、稀疏文件 copy-up 空间布局优化、性能基线与更长时/恶意路径压力测试（reparse/junction、硬链接 profile 白名单与宿主 fail-closed、ADS、内存映射写入、打开写入 copy-up、时间戳/属性 copy-up、稀疏文件属性/内容、跨卷 host 路径与 rename、多盒并发隔离、oplock Level 2、TxF 事务 fail-closed 已通过 VM 验证）。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
-- P4 注册表虚拟化扩展：事务化虚拟操作支持（当前 fail-closed）、load/save/restore/replace 通知（标准沙盒账户由系统特权检查先返回 1314/5；特权沙盒账户场景尚未覆盖）、其余 KEY_INFORMATION 类（KeyFlags/Virtualization/HandleTags 等，class 0/1/2/3/4 已覆盖）、多用户/恶意指针缓冲加固与并发压力测试。
+- P4 注册表虚拟化扩展：事务化虚拟操作支持（当前 fail-closed）、load/save/restore/replace 通知（标准沙盒账户由系统特权检查先返回 1314/5；特权沙盒账户场景尚未覆盖）、其余 KEY_INFORMATION 类（KeyFlags/Virtualization/HandleTags 等，class 0/1/2/3/4 已覆盖）、多用户/恶意指针缓冲加固与并发压力测试（常见 `NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 无效用户缓冲在宿主机验证由内核 syscall 探测返回 `STATUS_ACCESS_VIOLATION`；沙盒内恶意指针矩阵待补）。
 - P5 ICMP callout 加固：多盒策略并发更新压力测试、入站/非 echo ICMP 语义扩展（当前不承诺）。
-- 文件虚拟化并发/多盒/压力测试（单盒 deny + virtualize + 注册表虚拟化 + ICMP 已通过 Driver Verifier Standard Flags 验证）；正式 EV/WHQL/Attestation 签名与发布安装器待完成。
+- 文件虚拟化：ACL/完整元数据保真（HIDDEN/SYSTEM 属性与时间戳已验证；ACL/所有权不复制，虚拟文件使用盒虚拟目录继承 ACL）、更长时/恶意路径压力、性能基线；正式 EV/WHQL/Attestation 签名与发布安装器待完成。
 
 旧 C 原型保留在 `../isobox-fs/` 作为参考，待 Rust 驱动功能对齐后再决定移除。
