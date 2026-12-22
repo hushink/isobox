@@ -7,8 +7,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bindings = bindgen::Builder::wdk_default(&config)?
         .header_contents(
             "flt_wrapper.h",
-            "#include <fltKernel.h>\n#include <wdmsec.h>\n",
+            "#define NDIS630 1\n#include <fltKernel.h>\n#include <wdmsec.h>\n#include <ndis.h>\n#include <fwpmk.h>\n#include <fwpsk.h>\n",
         )
+        .allowlist_function("FwpsCalloutRegister0")
+        .allowlist_function("FwpsCalloutUnregisterByKey0")
+        .allowlist_function("FwpsCalloutUnregisterById0")
+        .allowlist_function("FwpmEngineOpen0")
+        .allowlist_function("FwpmEngineClose0")
+        .allowlist_function("FwpmCalloutAdd0")
+        .allowlist_function("FwpmCalloutDeleteByKey0")
+        .allowlist_function("FwpmFilterAdd0")
+        .allowlist_function("FwpmFilterDeleteByKey0")
+        .allowlist_type("FWPS_CALLOUT0")
+        .allowlist_type("FWPS_CALLOUT_CLASSIFY_FN0")
+        .allowlist_type("FWPS_CALLOUT_NOTIFY_FN0")
+        .allowlist_type("FWPS_CALLOUT_FLOW_DELETE_NOTIFY_FN0")
+        .allowlist_type("FWPS_INCOMING_VALUES0")
+        .allowlist_type("FWPS_INCOMING_VALUE0")
+        .allowlist_type("FWPS_INCOMING_METADATA_VALUES0")
+        .allowlist_type("FWPS_FILTER0")
+        .allowlist_type("FWPS_CLASSIFY_OUT0")
+        .allowlist_type("FWPS_CLASSIFY_ACTION")
+        .allowlist_type("FWP_VALUE0")
+        .allowlist_type("FWP_CONDITION_VALUE0")
+        .allowlist_type("FWPM_SESSION0")
+        .allowlist_type("FWPM_CALLOUT0")
+        .allowlist_type("FWPM_FILTER0")
+        .allowlist_type("FWPM_FILTER_CONDITION0")
+        .allowlist_type("FWPM_ACTION0")
+        .allowlist_type("FWPM_DISPLAY_DATA0")
+        .allowlist_type("FWP_BYTE_ARRAY16")
+        .allowlist_type("FWP_BYTE_BLOB")
+        .allowlist_type("SEC_WINNT_AUTH_IDENTITY_W")
+        .allowlist_type("GUID")
         .allowlist_function("FltRegisterFilter")
         .allowlist_function("FltUnregisterFilter")
         .allowlist_function("FltStartFiltering")
@@ -52,5 +83,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("cargo:rustc-link-lib=static=fltMgr");
     println!("cargo:rustc-link-lib=static=wdmsec");
+    println!("cargo:rustc-link-lib=static=fwpkclnt");
     Ok(())
 }

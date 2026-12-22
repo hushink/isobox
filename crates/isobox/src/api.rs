@@ -148,10 +148,10 @@ impl Isobox {
     ) -> Result<BoxRecord, IsoboxError> {
         let rec = self.store.create(display_name, policy)?;
         let layout = self.store.layout();
-        let provision = (|| -> Result<(), IsoboxError> {
+        let provision = (|| -> Result<Option<String>, IsoboxError> {
             let password = crypto::generate_password()?;
             let blob = crypto::protect_secret(password.as_bytes())?;
-            self.execute_batch(vec![
+            let warning = self.execute_batch(vec![
                 HelperCommand::ProvisionBox {
                     box_id: rec.id.clone(),
                     password,
@@ -163,18 +163,27 @@ impl Isobox {
                 },
             ])?;
             self.store.set_credential(&rec.id, &blob)?;
-            Ok(())
+            Ok(warning)
         })();
-        if let Err(e) = provision {
-            // The helper rolls back partial provisioning inside the same
-            // elevated invocation, so no second helper call/UAC is needed.
-            let _ = self.store.remove(&rec.id);
-            return Err(e);
-        }
+        let warning = match provision {
+            Ok(warning) => warning,
+            Err(e) => {
+                // The helper rolls back partial provisioning inside the same
+                // elevated invocation, so no second helper call/UAC is needed.
+                let _ = self.store.remove(&rec.id);
+                return Err(e);
+            }
+        };
         self.hub.publish(EventKind::BoxCreated {
             box_id: rec.id.clone(),
             display_name: rec.display_name.clone(),
         });
+        if let Some(message) = warning {
+            self.hub.publish(EventKind::PolicyWarning {
+                box_id: rec.id.clone(),
+                message,
+            });
+        }
         Ok(rec)
     }
 
@@ -233,16 +242,20 @@ impl Isobox {
     pub fn save_policy(&self, id: &BoxId, policy: &Policy) -> Result<(), IsoboxError> {
         let old = self.store.get(id)?.policy;
         self.store.save_policy(id, policy)?;
+        let mut warning = None;
         match BoxLock::acquire(self.store.layout(), id) {
             Ok(_lock) => {
                 // No active session: apply network rules now. During a session
                 // the policy is frozen and applied when the next session starts.
-                if let Err(e) = self.helper.execute(HelperCommand::ApplyNetworkPolicy {
+                match self.helper.execute_with_warning(HelperCommand::ApplyNetworkPolicy {
                     box_id: id.clone(),
                     policy: policy.network.clone(),
                 }) {
-                    let _ = self.store.save_policy(id, &old);
-                    return Err(e.into());
+                    Ok(w) => warning = w,
+                    Err(e) => {
+                        let _ = self.store.save_policy(id, &old);
+                        return Err(e.into());
+                    }
                 }
             }
             Err(BoxLockError::AlreadyLocked(_)) => {}
@@ -250,6 +263,12 @@ impl Isobox {
         }
         self.hub
             .publish(EventKind::PolicyChanged { box_id: id.clone() });
+        if let Some(message) = warning {
+            self.hub.publish(EventKind::PolicyWarning {
+                box_id: id.clone(),
+                message,
+            });
+        }
         Ok(())
     }
 
@@ -392,40 +411,49 @@ impl Isobox {
                 registry_mappings: registry_mappings.clone(),
             });
         }
-        if let Err(e) = self.execute_batch(commands) {
-            // A failed batch may have applied some grants before stopping;
-            // record the union of previous and attempted mappings so any
-            // ACLs created are still tracked for later revocation.
-            let mut tracked = previous;
-            for mapping in &mappings {
-                if !tracked
-                    .iter()
-                    .any(|g| same_host_path(&g.host_path, &mapping.host_path))
-                {
-                    tracked.push(mapping.clone());
+        let warning = match self.execute_batch(commands) {
+            Ok(warning) => warning,
+            Err(e) => {
+                // A failed batch may have applied some grants before stopping;
+                // record the union of previous and attempted mappings so any
+                // ACLs created are still tracked for later revocation.
+                let mut tracked = previous;
+                for mapping in &mappings {
+                    if !tracked
+                        .iter()
+                        .any(|g| same_host_path(&g.host_path, &mapping.host_path))
+                    {
+                        tracked.push(mapping.clone());
+                    }
                 }
-            }
-            let _ = self.store.save_mapping_grants(id, &tracked);
-            let mut tracked_registry = previous_registry;
-            for mapping in &registry_mappings {
-                if !tracked_registry
-                    .iter()
-                    .any(|g| same_registry_key(&g.key, &mapping.key))
-                {
-                    tracked_registry.push(mapping.clone());
+                let _ = self.store.save_mapping_grants(id, &tracked);
+                let mut tracked_registry = previous_registry;
+                for mapping in &registry_mappings {
+                    if !tracked_registry
+                        .iter()
+                        .any(|g| same_registry_key(&g.key, &mapping.key))
+                    {
+                        tracked_registry.push(mapping.clone());
+                    }
                 }
+                let _ = self.store.save_registry_grants(id, &tracked_registry);
+                if apply_virtualization {
+                    let _ = self.store.set_virtualization_active(id, true);
+                }
+                return Err(e);
             }
-            let _ = self.store.save_registry_grants(id, &tracked_registry);
-            if apply_virtualization {
-                let _ = self.store.set_virtualization_active(id, true);
-            }
-            return Err(e);
-        }
+        };
         self.store.save_mapping_grants(id, &mappings)?;
         self.store.save_registry_grants(id, &registry_mappings)?;
         if apply_virtualization {
             self.store
                 .set_virtualization_active(id, policy.virtualization.files)?;
+        }
+        if let Some(message) = warning {
+            self.hub.publish(EventKind::PolicyWarning {
+                box_id: id.clone(),
+                message,
+            });
         }
 
         let profile_dir = layout.profile_dir(id);
@@ -536,16 +564,18 @@ impl Isobox {
 
     /// Run a group of helper commands in one elevated helper invocation so
     /// the operation triggers at most one UAC prompt.
-    fn execute_batch(&self, commands: Vec<HelperCommand>) -> Result<(), IsoboxError> {
+    fn execute_batch(&self, commands: Vec<HelperCommand>) -> Result<Option<String>, IsoboxError> {
         match commands.len() {
-            0 => Ok(()),
+            0 => Ok(None),
             1 => {
                 let command = commands.into_iter().next().expect("single command");
-                self.helper.execute(command).map_err(IsoboxError::from)
+                self.helper
+                    .execute_with_warning(command)
+                    .map_err(IsoboxError::from)
             }
             _ => self
                 .helper
-                .execute(HelperCommand::Batch { commands })
+                .execute_with_warning(HelperCommand::Batch { commands })
                 .map_err(IsoboxError::from),
         }
     }

@@ -246,6 +246,8 @@ pub enum HelperResponse {
     Ok {
         v: u32,
         nonce: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     Err {
         v: u32,
@@ -259,6 +261,22 @@ impl HelperResponse {
         HelperResponse::Ok {
             v: HELPER_PROTOCOL_VERSION,
             nonce: nonce.to_owned(),
+            warning: None,
+        }
+    }
+
+    pub fn ok_with_warning(nonce: &str, warning: impl Into<String>) -> Self {
+        HelperResponse::Ok {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce: nonce.to_owned(),
+            warning: Some(warning.into()),
+        }
+    }
+
+    pub fn warning(&self) -> Option<&str> {
+        match self {
+            HelperResponse::Ok { warning, .. } => warning.as_deref(),
+            HelperResponse::Err { .. } => None,
         }
     }
 
@@ -279,7 +297,7 @@ impl HelperResponse {
     pub fn from_line(line: &str, expected_nonce: &str) -> Result<Self, HelperProtocolError> {
         let resp: HelperResponse = serde_json::from_str(trim_line(line))?;
         let (v, nonce) = match &resp {
-            HelperResponse::Ok { v, nonce } => (*v, nonce),
+            HelperResponse::Ok { v, nonce, .. } => (*v, nonce),
             HelperResponse::Err { v, nonce, .. } => (*v, nonce),
         };
         if v != HELPER_PROTOCOL_VERSION {
@@ -329,6 +347,15 @@ impl From<serde_json::Error> for HelperProtocolError {
 /// production, fakes in tests).
 pub trait HelperClient: Send + Sync {
     fn execute(&self, command: HelperCommand) -> Result<(), HelperError>;
+
+    /// Like [`HelperClient::execute`], returning an optional degradation
+    /// warning reported by the helper (e.g. ICMP policy without the driver).
+    fn execute_with_warning(
+        &self,
+        command: HelperCommand,
+    ) -> Result<Option<String>, HelperError> {
+        self.execute(command).map(|_| None)
+    }
 }
 
 #[derive(Debug)]

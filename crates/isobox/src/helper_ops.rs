@@ -58,7 +58,9 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 
 use crate::helper::HelperCommand;
 use crate::id::BoxId;
-use crate::netplan::{FilterRule, RemoteAddr, plan_network_filters_resolved};
+use crate::netplan::{
+    FilterRule, IcmpPlan, RemoteAddr, plan_icmp_policy, plan_network_filters_resolved,
+};
 use crate::platform::pipe::token_user_sid_string;
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::policy::{MappingAccess, NetworkPolicy};
@@ -86,6 +88,10 @@ const WRITE_MASK: u32 = 0x0000_0002
 const WRITE_DETECT_MASK: u32 = WRITE_MASK | 0x4000_0000 | 0x1000_0000;
 
 pub fn execute(command: &HelperCommand) -> Result<(), String> {
+    execute_with_warning(command).map(|_| ())
+}
+
+pub fn execute_with_warning(command: &HelperCommand) -> Result<Option<String>, String> {
     match command {
         HelperCommand::ProvisionBox {
             box_id,
@@ -101,7 +107,7 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
                 let _ = delete_wfp_filters_for_box(box_id);
                 let _ = cleanup_box(box_id, &box_dir);
             }
-            result
+            result.map(|()| None)
         }
         HelperCommand::GrantMapping {
             box_id,
@@ -109,11 +115,11 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             access,
         } => {
             let sid = lookup_account_sid(box_id.as_str())?;
-            acl_grant_sid(host_path, &sid, *access)
+            acl_grant_sid(host_path, &sid, *access).map(|()| None)
         }
         HelperCommand::RevokeMapping { box_id, host_path } => {
             let sid = lookup_account_sid(box_id.as_str())?;
-            acl_revoke_sid(host_path, &sid)
+            acl_revoke_sid(host_path, &sid).map(|()| None)
         }
         HelperCommand::GrantRegistryMapping {
             box_id,
@@ -121,14 +127,14 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             access,
         } => {
             let sid = lookup_account_sid(box_id.as_str())?;
-            registry_acl_grant_sid(key, &sid, *access)
+            registry_acl_grant_sid(key, &sid, *access).map(|()| None)
         }
         HelperCommand::RevokeRegistryMapping { box_id, key } => {
             let sid = lookup_account_sid(box_id.as_str())?;
-            registry_acl_revoke_sid(key, &sid)
+            registry_acl_revoke_sid(key, &sid).map(|()| None)
         }
         HelperCommand::ApplyNetworkPolicy { box_id, policy } => {
-            apply_network_policy(box_id, policy)
+            apply_network_policy_report(box_id, policy)
         }
         HelperCommand::ApplyVirtualizationPolicy {
             box_id,
@@ -152,6 +158,7 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
                 mappings,
                 registry_mappings,
             )
+            .map(|()| None)
         }
         HelperCommand::DeleteBox {
             box_id,
@@ -183,19 +190,23 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
                     return Err(errors.join("; "));
                 }
             }
-            delete_box(box_id, box_dir)
+            delete_box(box_id, box_dir).map(|()| None)
         }
         HelperCommand::Batch { commands } => {
             if commands.is_empty() {
                 return Err("empty helper batch".to_string());
             }
             let mut provisioned: Option<(BoxId, PathBuf)> = None;
+            let mut warnings = Vec::new();
             for (index, command) in commands.iter().enumerate() {
                 if matches!(command, HelperCommand::Batch { .. }) {
                     return Err("nested helper batch is not allowed".to_string());
                 }
-                match execute(command) {
-                    Ok(()) => {
+                match execute_with_warning(command) {
+                    Ok(warning) => {
+                        if let Some(warning) = warning {
+                            warnings.push(warning);
+                        }
                         if let HelperCommand::ProvisionBox {
                             box_id,
                             profile_dir,
@@ -221,7 +232,11 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
                     }
                 }
             }
-            Ok(())
+            if warnings.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(warnings.join("; ")))
+            }
         }
     }
 }
@@ -1550,12 +1565,23 @@ fn wfp_error(what: &str, code: u32) -> String {
 
 /// Replaces all isobox WFP filters tagged with `box_id` according to `policy`.
 pub fn apply_network_policy(box_id: &BoxId, policy: &NetworkPolicy) -> Result<(), String> {
+    apply_network_policy_report(box_id, policy).map(|_| ())
+}
+
+/// Like [`apply_network_policy`], returning a degradation warning when the
+/// ICMP echo policy cannot be enforced (driver unavailable) while TCP/UDP
+/// filtering is still applied.
+pub fn apply_network_policy_report(
+    box_id: &BoxId,
+    policy: &NetworkPolicy,
+) -> Result<Option<String>, String> {
     let resolved_ips = if matches!(policy.mode, crate::policy::NetworkMode::AllowList) {
         crate::platform::net::resolve_domains(&policy.domains)?
     } else {
         Vec::new()
     };
     let rules = plan_network_filters_resolved(policy, &resolved_ips);
+    let icmp_plan = plan_icmp_policy(policy, &resolved_ips);
     if rules.is_empty() {
         // Allow-all: best-effort cleanup of previously installed filters.
         // Only elevated callers can touch WFP; non-elevated callers have none.
@@ -1563,8 +1589,16 @@ pub fn apply_network_policy(box_id: &BoxId, policy: &NetworkPolicy) -> Result<()
             let engine = WfpEngine::open()?;
             ensure_wfp_provider(&engine)?;
             delete_wfp_filters_in_engine(&engine, box_id)?;
+            if let Ok(sid_str) = lookup_account_sid(box_id.as_str()) {
+                let driver_policy = build_driver_icmp_policy(box_id, &sid_str, &icmp_plan);
+                let result = crate::driver::apply_icmp_policy(
+                    &crate::driver::KernelDriverClient,
+                    &driver_policy,
+                );
+                return classify_icmp_driver_result(&icmp_plan, result);
+            }
         }
-        return Ok(());
+        return Ok(None);
     }
     let engine = WfpEngine::open()?;
     ensure_wfp_provider(&engine)?;
@@ -1577,16 +1611,74 @@ pub fn apply_network_policy(box_id: &BoxId, policy: &NetworkPolicy) -> Result<()
         data: sid_sd.0.0 as *mut u8,
     };
     let mut name_w = to_wide(box_id.as_str());
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<Option<String>, String> {
         for rule in &rules {
             add_wfp_filter(&engine, &mut name_w, rule, &mut sd_blob)?;
         }
-        Ok(())
+        let driver_policy = build_driver_icmp_policy(box_id, &sid_str, &icmp_plan);
+        let icmp_result =
+            crate::driver::apply_icmp_policy(&crate::driver::KernelDriverClient, &driver_policy);
+        classify_icmp_driver_result(&icmp_plan, icmp_result)
     })();
     if result.is_err() {
         let _ = delete_wfp_filters_in_engine(&engine, box_id);
     }
     result
+}
+
+fn build_driver_icmp_policy(
+    box_id: &BoxId,
+    sid: &str,
+    plan: &IcmpPlan,
+) -> crate::driver::DriverIcmpPolicy {
+    use crate::driver::{DriverIcmpCidr, DriverIcmpPolicy};
+    match plan {
+        IcmpPlan::AllowAll => DriverIcmpPolicy {
+            box_id: box_id.clone(),
+            sid: sid.to_owned(),
+            mode: 0,
+            cidrs: Vec::new(),
+        },
+        IcmpPlan::DenyAll => DriverIcmpPolicy {
+            box_id: box_id.clone(),
+            sid: sid.to_owned(),
+            mode: 1,
+            cidrs: Vec::new(),
+        },
+        IcmpPlan::AllowList(cidrs) => DriverIcmpPolicy {
+            box_id: box_id.clone(),
+            sid: sid.to_owned(),
+            mode: 2,
+            cidrs: cidrs
+                .iter()
+                .map(|c| DriverIcmpCidr {
+                    addr: c.addr,
+                    prefix: c.prefix,
+                    is_v6: c.is_v6,
+                })
+                .collect(),
+        },
+    }
+}
+
+/// Maps a driver ICMP policy result to an optional degradation warning:
+/// allow-all needs no driver; restrictive policies degrade with a warning
+/// when the driver is absent and fail on any other driver error.
+pub fn classify_icmp_driver_result(
+    plan: &IcmpPlan,
+    result: Result<(), crate::driver::DriverError>,
+) -> Result<Option<String>, String> {
+    use crate::driver::DriverError;
+    match result {
+        Ok(()) => Ok(None),
+        Err(DriverError::Unavailable(msg)) => match plan {
+            IcmpPlan::AllowAll => Ok(None),
+            _ => Ok(Some(format!(
+                "ICMP echo policy not enforced: kernel driver unavailable ({msg}); TCP/UDP filtering remains active"
+            ))),
+        },
+        Err(e) => Err(format!("apply ICMP policy: {e}")),
+    }
 }
 
 /// Self-relative security descriptor granting one SID the WFP match-filter

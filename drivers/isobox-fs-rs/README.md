@@ -6,7 +6,7 @@
 
 - 以 altitude 为基础注册 minifilter（`FltRegisterFilter` / `FltStartFiltering` / `FltUnregisterFilter`），注册 `IRP_MJ_CREATE`、`IRP_MJ_DIRECTORY_CONTROL` 与 `IRP_MJ_CLEANUP` 回调；并以 `CmRegisterCallbackEx` 注册注册表回调（altitude 370000）。
 - 创建控制设备 `\Device\IsoboxControl` / 符号链接 `\DosDevices\IsoboxControl`，SDDL 仅允许 `SYSTEM` 与 `Administrators` 完全访问。
-- 处理 IOCTL `0x0022A004`（`SET_BOX_POLICY`）与 `0x0022A008`（`REMOVE_BOX`），载荷与 `crates/isobox/src/driver.rs` 的协议 v2 一致（UTF-16LE、文件/注册表映射列表、strategy 标志）。
+- 处理 IOCTL `0x0022A004`（`SET_BOX_POLICY`）、`0x0022A008`（`REMOVE_BOX`）与 `0x0022A00C`（`SET_ICMP_POLICY`）；前两者载荷与 `crates/isobox/src/driver.rs` 的协议 v2 一致（UTF-16LE、文件/注册表映射列表、strategy 标志），ICMP 策略使用独立的版本 1 线格式（box_id、SID、mode、CIDR 列表）。
 - 策略按调用方二进制 SID 匹配；`IRP_MJ_CREATE` pre 回调实现 **deny 策略**：识别写类 create，把策略路径经 `FltGetVolumeFromName`/`FltGetVolumeName` 转为 NT 设备路径，允许盒 profile 与读写映射、拒绝未映射/盒内部/只读映射/系统关键路径的写与删除。
 - `virtualize` 策略（`files` 且非 `deny_writes`）：
   - 未映射写入重定向到 `<box_dir>\virtual\<Drive>\...`（经 `IoReplaceFileObjectName` + `STATUS_REPARSE`），并按需创建虚拟父目录；盒内部/只读映射仍拒绝，profile/读写映射直通；
@@ -18,12 +18,16 @@
   - `RegNtPreCreateKeyEx`/`RegNtPreOpenKeyEx` 将 HKLM/HKCR 未映射键路由到 `\Registry\User\<sid>\Software\IsoboxVirtual\{Keys,.tombstones,ValueTombstones}\HKLM\...`（在沙盒账户自己的 HKCU hive 内，随盒 profile 快照/删除）；支持相对 `CompleteName`（通过 `CmCallbackGetKeyObjectIDEx` 拼接 `RootObject` 路径）；显式 `registry_mappings` 优先（只读映射拒绝写/删，读写映射直通宿主）；HKCU 自有 hive 直通；根键的 `MAXIMUM_ALLOWED` 探测直通避免破坏 Win32 预定义根句柄转换；
   - 虚拟键句柄通过 `CmSetCallbackObjectContext` 附加路径上下文并在 `RegNtCallbackObjectContextCleanup` 释放；`RegNtPreQueryValueKey`/`RegNtPreEnumerateValueKey`/`RegNtPreEnumerateKey` 合并虚拟与宿主值/子键并过滤值墓碑/键墓碑；`RegNtPreSetValueKey` 清除值墓碑；`RegNtPreDeleteValueKey` 删除虚拟值或创建值墓碑；`RegNtPreDeleteKey` 在无子键时创建键墓碑并交由系统删除虚拟键；删除宿主可见键后重建同名虚拟键时旧宿主值/子键保持隐藏；
   - 当前原型限制：未拦截 `RegQueryInfoKey` 的合并计数、键/值 rename、安全描述符、事务、load/save、`QueryMultipleValueKey` 等通知；HKCR 路径在原生层归并到 `HKLM\SOFTWARE\Classes`；仅单键/单用户测试矩阵与 Driver Verifier 验证，未做并发/恶意句柄压力测试。
+- ICMP echo callout（P5）：
+  - 驱动加载时通过 `PsSetCreateProcessNotifyRoutineEx` 在 PASSIVE_LEVEL 维护 PID -> 主令牌 SID 链表缓存（进程退出删除、卸载清空；`ExAllocatePool2` 非分页池），并在 `FWPM_LAYER_OUTBOUND_TRANSPORT_V4/V6` 注册内核 callout 对象（`FwpsCalloutRegister0` + 内核 `FwpmEngineOpen0`/`FwpmCalloutAdd0`/`FwpmFilterAdd0`，协议条件 ICMP=1 / ICMPv6=58，动态 WFP 会话，随驱动卸载删除并注销）；
+  - `classifyFn` 在 DISPATCH_LEVEL 运行：使用 `PsGetCurrentProcessId()` 查 PID->SID 缓存（实测 outbound transport 层当前线程 PID 为发起进程，而 ALE metadata 的 processId 归因为 SYSTEM 且无 SID），仅处理 ICMP echo request（v4 type 8 / v6 type 128），读取远端 IPv4（`FWP_UINT32` 按大端转字节序）或 IPv6（`FWP_BYTE_ARRAY16`）地址，按 SID 匹配 `SET_ICMP_POLICY` 下发的 allow-all/deny-all/allow-list CIDR 策略（核心判定复用 `isobox-driver-core::icmp`），不允许时以 `FWP_ACTION_BLOCK` 终止；非 echo ICMP（如 IPv6 ND）与其他协议直接放行；无策略或宿主进程默认放行；
+  - 已知限制：策略仅覆盖驱动加载后创建的进程（PID->SID 缓存由进程创建回调填充），因此要求驱动在盒会话启动前加载；入站 ICMP 不在过滤范围内，ICMP 非 echo 类型不拦截；策略按 SID 生效，删盒通过 `REMOVE_BOX` 同时清除文件/注册表与 ICMP 策略。
 - `isobox-driver-core` 中的纯逻辑均有宿主机单元测试：
   - `wire`：协议 v2 解析与校验；
   - `sid`：SID 字符串到二进制 SID；
   - `virt`：文件虚拟化路由与 `<box_dir>\virtual\<Drive>\...`、墓碑路径构造；
   - `reg_virt`：P4 注册表路由、访问掩码分类、原生路径转换与 `<virtual_base>\Keys\<HKLM|HKCR>\...`、键/值墓碑路径构造；
-  - `icmp`：P5 ICMP CIDR/模式判定；
+  - `icmp`：P5 ICMP CIDR/模式判定与 `SET_ICMP_POLICY` 版本 1 线格式解析/校验；
   - `precreate`：写类 create 分类与 deny 策略路径判定；
   - `dir_enum`：目录查询类布局解析、宿主/虚拟条目合并、墓碑过滤去重、容量跨查询与 single-entry backlog/pending 排空。
 
@@ -47,12 +51,13 @@
 - 管理员侧验证宿主/虚拟存储/墓碑文件存在性与内容，并验证 `REMOVE_BOX` 后恢复宿主直写；`sc stop isobox-fs` 成功卸载并从 `fltmc filters` 消失。
 - 注册表虚拟化（`run-registry` 测试矩阵）针对沙盒标准用户全部通过：创建虚拟键/值并读回；宿主键写覆盖与虚拟读优先、宿主值回退；创建虚拟子键与宿主子键枚举合并、值枚举去重与合并；删除虚拟值/宿主值墓碑/宿主子键/虚拟键/宿主键墓碑并在删除后重建同名键隐藏旧宿主值；只读映射读写拒绝、读写映射宿主直写、HKCU 自有 hive 写；虚拟存储 `Keys/.tombstones/ValueTombstones` 结构校验；`REMOVE_BOX` 后恢复宿主视图且未映射写被拒绝；
 - 真实盒 os-test（helper 创建 `<box_dir>\virtual` 并授予继承 ACL）在启用注册表虚拟化驱动下复测通过。
-- Driver Verifier（Standard Flags：Special pool、Force IRQL checking、Pool tracking、I/O verification、Deadlock detection、Security checks、Miscellaneous checks、DDI compliance checks）针对 `isobox-fs.sys` 启用后重启并重跑 deny + virtualize + 注册表虚拟化全部测试通过，Verifier 记录 load 2 / unload 2，无 bugcheck；随后已重置 Verifier 并重启。
+- ICMP callout（`run-icmp` 测试矩阵）针对沙盒标准用户与宿主验证通过：畸形/版本错误/带 CIDR 的 deny 策略被拒绝；`deny-all` 阻断 IPv4 `127.0.0.1`/`127.0.0.2` 与 IPv6 `::1` 的 ping 而宿主 ping 不受影响；`allow-list 127.0.0.2/32` 仅放行该地址并阻断 `127.0.0.1` 与 `::1`；`allow-list 127.0.0.0/8` 放行 IPv4 回环；`allow-list ::1/128` 仅放行 IPv6 回环；`deny-all -> allow-all` 更新与 `REMOVE_BOX` 后恢复放行；进程创建通知缓存命中且无 token 查询失败。真实盒 os-test（helper 下发策略 + GUI 子系统探测进程）验证 allow-all/deny-all/CIDR/域名 `localhost` 解析地址/IPv4/IPv6 策略及 TCP/UDP 回环过滤回归全部通过；无驱动时 deny-all 下 ICMP 按 v1 保持放行、TCP 过滤仍生效，API 发出 `PolicyWarning` 事件并在 helper 响应中携带降级告警。
+- Driver Verifier（Standard Flags：Special pool、Force IRQL checking、Pool tracking、I/O verification、Deadlock detection、Security checks、Miscellaneous checks、DDI compliance checks）针对 `isobox-fs.sys` 启用后重启并重跑 deny + virtualize + ICMP 测试（含 `sc stop`/`sc start` 后重载再跑 ICMP）全部通过，Verifier 记录 load 2 / unload 2，无 bugcheck；随后已重置 Verifier 并重启。
 - 测试账号、用户目录、测试目录、服务、驱动文件、注册表测试键与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
 ## 构建
 
-需要 WDK（含 `km\fltKernel.h` 与 `fltMgr.lib`/`wdmsec.lib`）、MSVC 工具链与 nightly Rust（`rust-toolchain.toml` 固定 nightly）。在 WDK 10.0.28000 + MSVC 14.52 上验证编译：
+需要 WDK（含 `km\fltKernel.h` 与 `fltMgr.lib`/`wdmsec.lib`/`fwpkclnt.lib`）、MSVC 工具链与 nightly Rust（`rust-toolchain.toml` 固定 nightly）。在 WDK 10.0.28000 + MSVC 14.52 上验证编译：
 
 ```powershell
 pwsh -NoProfile -File drivers/isobox-fs-rs/build.ps1
@@ -96,7 +101,7 @@ sc.exe delete isobox-fs
 - P2 目录删除/rename 语义；跨卷目录合并的额外 VM 验证；性能与并发压力测试。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
 - P4 注册表虚拟化扩展：`RegQueryInfoKey` 合并计数、rename/安全描述符/事务/`QueryMultipleValueKey` 拦截、多用户/恶意指针缓冲加固与并发压力测试。
-- P5 ICMP WFP callout 驱动与 ICMP echo 归属验证。
-- 文件虚拟化并发/多盒/压力测试（单盒 deny + virtualize + 注册表虚拟化已通过 Driver Verifier Standard Flags 验证）。
+- P5 ICMP callout 加固：驱动加载前已存在进程的 PID->SID 预热/补录、多盒策略并发更新压力测试、入站/非 echo ICMP 语义扩展（当前不承诺）。
+- 文件虚拟化并发/多盒/压力测试（单盒 deny + virtualize + 注册表虚拟化 + ICMP 已通过 Driver Verifier Standard Flags 验证）。
 
 旧 C 原型保留在 `../isobox-fs/` 作为参考，待 Rust 驱动功能对齐后再决定移除。

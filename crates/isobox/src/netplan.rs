@@ -148,3 +148,59 @@ fn addr_from_cidr(cidr: &Cidr) -> RemoteAddr {
         }
     }
 }
+
+/// ICMP echo policy forwarded to the kernel callout driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IcmpPlan {
+    AllowAll,
+    DenyAll,
+    AllowList(Vec<IcmpCidr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcmpCidr {
+    /// 4 bytes for IPv4 (zero padded), 16 bytes for IPv6.
+    pub addr: [u8; 16],
+    pub prefix: u8,
+    pub is_v6: bool,
+}
+
+impl IcmpCidr {
+    fn from_ip(ip: IpAddr, prefix: u8) -> Self {
+        let mut addr = [0u8; 16];
+        let is_v6 = match ip {
+            IpAddr::V4(a) => {
+                addr[..4].copy_from_slice(&a.octets());
+                false
+            }
+            IpAddr::V6(a) => {
+                addr = a.octets();
+                true
+            }
+        };
+        IcmpCidr {
+            addr,
+            prefix,
+            is_v6,
+        }
+    }
+}
+
+pub fn plan_icmp_policy(policy: &NetworkPolicy, resolved_domains: &[IpAddr]) -> IcmpPlan {
+    match policy.mode {
+        NetworkMode::AllowAll => IcmpPlan::AllowAll,
+        NetworkMode::DenyAll => IcmpPlan::DenyAll,
+        NetworkMode::AllowList => {
+            let mut cidrs: Vec<IcmpCidr> = policy
+                .cidrs
+                .iter()
+                .map(|c| IcmpCidr::from_ip(c.addr(), c.prefix()))
+                .collect();
+            for ip in resolved_domains {
+                let prefix = if ip.is_ipv6() { 128 } else { 32 };
+                cidrs.push(IcmpCidr::from_ip(*ip, prefix));
+            }
+            IcmpPlan::AllowList(cidrs)
+        }
+    }
+}

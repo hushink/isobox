@@ -27,7 +27,7 @@ pub struct WireMapping<'a> {
     pub path: &'a [u8],
 }
 
-fn read_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
+pub(crate) fn read_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
     let end = pos.checked_add(4)?;
     let bytes: [u8; 4] = buf.get(*pos..end)?.try_into().ok()?;
     *pos = end;
@@ -61,7 +61,7 @@ fn valid_utf16(bytes: &[u8]) -> bool {
     true
 }
 
-fn read_string<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+pub(crate) fn read_string<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let len = read_u32(buf, pos)? as usize;
     let end = pos.checked_add(len)?;
     let slice = buf.get(*pos..end)?;
@@ -72,7 +72,7 @@ fn read_string<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     Some(slice)
 }
 
-fn valid_box_id(bytes: &[u8]) -> bool {
+pub(crate) fn valid_box_id(bytes: &[u8]) -> bool {
     if bytes.len() != 32 {
         return false;
     }

@@ -23,7 +23,7 @@ use wdk_sys::ntddk::{
 };
 use wdk_sys::{
     DRIVER_OBJECT, IO_NO_INCREMENT, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE,
-    IRP_MJ_DEVICE_CONTROL, KSPIN_LOCK, NTSTATUS, PCUNICODE_STRING, PIRP, PVOID,
+    IRP_MJ_DEVICE_CONTROL, KSPIN_LOCK, NTSTATUS, PCUNICODE_STRING, PEPROCESS, PIRP, PVOID,
     STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_NAME_TOO_LONG,
     STATUS_NOT_A_DIRECTORY, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
@@ -43,12 +43,14 @@ mod flt {
 }
 
 mod registry;
+mod wfp;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 
 const IOCTL_SET_BOX_POLICY: u32 = 0x0022_A004;
 const IOCTL_REMOVE_BOX: u32 = 0x0022_A008;
+const IOCTL_SET_ICMP_POLICY: u32 = 0x0022_A00C;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
 const FLT_FILE_NAME_OPENED: u32 = 0x0000_0002;
 const FLT_FILE_NAME_QUERY_DEFAULT: u32 = 0x0000_0100;
@@ -86,6 +88,7 @@ const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> 
 // Compile-time contract with crates/isobox/src/driver.rs.
 const _: () = assert!(IOCTL_SET_BOX_POLICY == ctl_code(0x22, 0x801, 0, 2));
 const _: () = assert!(IOCTL_REMOVE_BOX == ctl_code(0x22, 0x802, 0, 2));
+const _: () = assert!(IOCTL_SET_ICMP_POLICY == ctl_code(0x22, 0x803, 0, 2));
 
 const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -583,22 +586,29 @@ unsafe fn handle_remove_box(buf: &[u8]) -> NTSTATUS {
     };
     let old = POLICIES.remove_by_box_id(box_id);
     drop(old);
+    wfp::remove_box_policy(box_id);
     STATUS_SUCCESS
 }
 
-unsafe fn current_process_sid(out: &mut [u8; sid::SID_MAX_BYTES]) -> Option<usize> {
-    let process = IoGetCurrentProcess();
+unsafe fn handle_set_icmp_policy(buf: &[u8]) -> NTSTATUS {
+    unsafe { wfp::set_policy_from_wire(buf) }
+}
+
+pub(crate) unsafe fn query_process_sid(
+    process: PEPROCESS,
+    out: &mut [u8; sid::SID_MAX_BYTES],
+) -> Option<usize> {
     if process.is_null() {
         return None;
     }
-    let token = PsReferencePrimaryToken(process);
+    let token = unsafe { PsReferencePrimaryToken(process) };
     if token.is_null() {
         return None;
     }
     let mut info: PVOID = null_mut();
     // TokenUser = 1.
-    let status = SeQueryInformationToken(token, 1, &mut info);
-    PsDereferencePrimaryToken(token);
+    let status = unsafe { SeQueryInformationToken(token, 1, &mut info) };
+    unsafe { PsDereferencePrimaryToken(token) };
     if status < 0 || info.is_null() {
         if !info.is_null() {
             unsafe { ExFreePool(info) };
@@ -622,6 +632,10 @@ unsafe fn current_process_sid(out: &mut [u8; sid::SID_MAX_BYTES]) -> Option<usiz
         ExFreePool(info);
     }
     Some(sid_len)
+}
+
+unsafe fn current_process_sid(out: &mut [u8; sid::SID_MAX_BYTES]) -> Option<usize> {
+    unsafe { query_process_sid(IoGetCurrentProcess(), out) }
 }
 
 unsafe fn complete_status(
@@ -1692,6 +1706,7 @@ unsafe extern "C" fn isobox_pre_cleanup(
 
 unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt::NTSTATUS {
     unsafe {
+        wfp::unregister();
         registry::unregister();
         unregister_filter();
         delete_control_device();
@@ -1802,6 +1817,7 @@ unsafe extern "C" fn dispatch_device_control(
                 let input = core::slice::from_raw_parts(buffer, input_len as usize);
                 match ioctl {
                     IOCTL_SET_BOX_POLICY => handle_set_box_policy(input),
+                    IOCTL_SET_ICMP_POLICY => handle_set_icmp_policy(input),
                     IOCTL_REMOVE_BOX => handle_remove_box(input),
                     _ => STATUS_INVALID_DEVICE_REQUEST,
                 }
@@ -1858,6 +1874,14 @@ pub unsafe extern "system" fn driver_entry(
         }
         let status = registry::register(driver);
         if status < 0 {
+            unregister_filter();
+            delete_control_device();
+            return status;
+        }
+        let control = CONTROL_DEVICE.load(Ordering::Acquire) as *mut c_void;
+        let status = wfp::register(control);
+        if status < 0 {
+            registry::unregister();
             unregister_filter();
             delete_control_device();
             return status;

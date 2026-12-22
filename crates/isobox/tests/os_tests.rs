@@ -352,6 +352,277 @@ fn network_policy_blocks_and_allows_loopback() {
 }
 
 #[test]
+fn network_policy_blocks_sandbox_icmp_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let rec = api.create_box("os-test-icmp", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-icmp-os-{}",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let ping = |target: &str, v6: bool| -> bool {
+        let profile = api.store().layout().profile_dir(&rec.id);
+        let result_path = profile.join("icmp-probe.txt");
+        let _ = std::fs::remove_file(&result_path);
+        let mode = if v6 { "ping-v6" } else { "ping-v4" };
+        let spec = StartSpec::new(&probe_exe)
+            .args(format!("{mode} \"{target}\" \"{}\"", result_path.display()));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        let content = std::fs::read_to_string(&result_path)
+            .unwrap_or_else(|e| format!("<missing: {e}>"));
+        content.trim() == "ok"
+    };
+    let policy_with = |mode: NetworkMode, cidrs: Vec<&str>| Policy {
+        network: NetworkPolicy {
+            mode,
+            cidrs: cidrs.into_iter().map(|c| c.parse().unwrap()).collect(),
+            domains: Vec::new(),
+            inbound: Default::default(),
+        },
+        ..Policy::default()
+    };
+    let tcp_loopback = || -> bool {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let profile = api.store().layout().profile_dir(&rec.id);
+        let result_path = profile.join("tcp-probe.txt");
+        let _ = std::fs::remove_file(&result_path);
+        let spec = StartSpec::new(&probe_exe).args(format!(
+            "tcp-v4 \"127.0.0.1\" {port} \"{}\"",
+            result_path.display()
+        ));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        matches!(listener.accept(), Ok(_))
+    };
+    let udp_loopback = || -> bool {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        socket.set_nonblocking(true).unwrap();
+        let profile = api.store().layout().profile_dir(&rec.id);
+        let result_path = profile.join("udp-probe.txt");
+        let _ = std::fs::remove_file(&result_path);
+        let spec = StartSpec::new(&probe_exe).args(format!(
+            "udp-v4 \"127.0.0.1\" {port} \"{}\"",
+            result_path.display()
+        ));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut buf = [0u8; 64];
+        loop {
+            match socket.recv_from(&mut buf) {
+                Ok(_) => return true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return false,
+            }
+        }
+    };
+
+    assert!(ping("127.0.0.1", false), "allow-all must permit IPv4 loopback ping");
+    assert!(ping("::1", true), "allow-all must permit IPv6 loopback ping");
+    assert!(tcp_loopback(), "allow-all must permit TCP loopback");
+    assert!(udp_loopback(), "allow-all must permit UDP loopback");
+
+    api.save_policy(&rec.id, &policy_with(NetworkMode::DenyAll, vec![]))
+        .unwrap();
+    assert!(!ping("127.0.0.1", false), "deny-all must block IPv4 ping");
+    assert!(!ping("::1", true), "deny-all must block IPv6 ping");
+    assert!(!tcp_loopback(), "deny-all must still block TCP loopback");
+    assert!(!udp_loopback(), "deny-all must still block UDP loopback");
+
+    api.save_policy(
+        &rec.id,
+        &policy_with(NetworkMode::AllowList, vec!["127.0.0.2/32"]),
+    )
+    .unwrap();
+    assert!(!ping("127.0.0.1", false), "only 127.0.0.2 is allow-listed");
+    assert!(ping("127.0.0.2", false), "allow-listed 127.0.0.2 must be permitted");
+    assert!(!ping("::1", true), "IPv6 is not in the IPv4 allow-list");
+
+    api.save_policy(
+        &rec.id,
+        &policy_with(NetworkMode::AllowList, vec!["127.0.0.0/8"]),
+    )
+    .unwrap();
+    assert!(ping("127.0.0.1", false), "127.0.0.0/8 must permit loopback");
+    assert!(tcp_loopback(), "allow-list must still permit TCP loopback");
+    assert!(udp_loopback(), "allow-list must still permit UDP loopback");
+
+    api.save_policy(
+        &rec.id,
+        &policy_with(NetworkMode::AllowList, vec!["::1/128"]),
+    )
+    .unwrap();
+    assert!(!ping("127.0.0.1", false), "IPv4 is not in the IPv6 allow-list");
+    assert!(ping("::1", true), "allow-listed ::1 must be permitted");
+
+    let domain_policy = Policy {
+        network: NetworkPolicy {
+            mode: NetworkMode::AllowList,
+            cidrs: Vec::new(),
+            domains: vec!["localhost".to_string()],
+            inbound: Default::default(),
+        },
+        ..Policy::default()
+    };
+    api.save_policy(&rec.id, &domain_policy).unwrap();
+    assert!(ping("127.0.0.1", false), "resolved localhost must permit 127.0.0.1");
+    assert!(!ping("127.0.0.2", false), "resolved localhost must not permit 127.0.0.2");
+
+    api.save_policy(&rec.id, &Policy::default()).unwrap();
+    assert!(ping("127.0.0.1", false), "allow-all must clear ICMP restrictions");
+    assert!(ping("::1", true), "allow-all must clear IPv6 restrictions");
+    assert!(tcp_loopback(), "allow-all must clear TCP restrictions");
+    assert!(udp_loopback(), "allow-all must clear UDP restrictions");
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn network_policy_without_driver_reports_icmp_degradation() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let rec = api.create_box("os-test-icmp-nodrv", &Policy::default()).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-icmp-nodrv-{}",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let ping = |target: &str| -> bool {
+        let profile = api.store().layout().profile_dir(&rec.id);
+        let result_path = profile.join("icmp-nodrv.txt");
+        let _ = std::fs::remove_file(&result_path);
+        let spec = StartSpec::new(&probe_exe)
+            .args(format!("ping-v4 \"{target}\" \"{}\"", result_path.display()));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        std::fs::read_to_string(&result_path)
+            .map(|s| s.trim() == "ok")
+            .unwrap_or(false)
+    };
+    let tcp_loopback = || -> bool {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let profile = api.store().layout().profile_dir(&rec.id);
+        let result_path = profile.join("tcp-nodrv.txt");
+        let _ = std::fs::remove_file(&result_path);
+        let spec = StartSpec::new(&probe_exe).args(format!(
+            "tcp-v4 \"127.0.0.1\" {port} \"{}\"",
+            result_path.display()
+        ));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        matches!(listener.accept(), Ok(_))
+    };
+
+    assert!(ping("127.0.0.1"), "v1 allow-all must permit loopback ping");
+
+    let events = api.subscribe();
+    api.save_policy(
+        &rec.id,
+        &Policy {
+            network: NetworkPolicy {
+                mode: NetworkMode::DenyAll,
+                cidrs: Vec::new(),
+                domains: Vec::new(),
+                inbound: Default::default(),
+            },
+            ..Policy::default()
+        },
+    )
+    .unwrap();
+    assert!(!tcp_loopback(), "TCP filtering must remain active without driver");
+    assert!(
+        ping("127.0.0.1"),
+        "without the driver ICMP stays unblocked (documented v1 degradation)"
+    );
+    let kinds: Vec<EventKind> = events.try_iter().map(|e| e.kind).collect();
+    assert!(
+        kinds.iter().any(|k| matches!(
+            k,
+            EventKind::PolicyWarning { box_id, message }
+                if box_id == &rec.id
+                    && message.contains("ICMP")
+                    && message.contains("not enforced")
+        )),
+        "missing ICMP degradation warning event: {kinds:?}"
+    );
+
+    api.save_policy(&rec.id, &Policy::default()).unwrap();
+    assert!(tcp_loopback(), "allow-all must clear TCP filters without driver");
+    assert!(ping("127.0.0.1"), "allow-all must keep ICMP permitted");
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
 fn read_write_mapping_env_injection_and_acl_revocation() {
     require_admin();
     let tmp = TempRoot::in_dir(PathBuf::from(r"C:\ProgramData"));

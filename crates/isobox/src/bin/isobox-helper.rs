@@ -56,8 +56,9 @@ fn run(pipe_name: &str) -> Result<(), String> {
         return Err("nonce mismatch".to_string());
     }
 
-    let response = match helper_ops::execute(&request.command) {
-        Ok(()) => HelperResponse::ok(&request.nonce),
+    let response = match helper_ops::execute_with_warning(&request.command) {
+        Ok(None) => HelperResponse::ok(&request.nonce),
+        Ok(Some(warning)) => HelperResponse::ok_with_warning(&request.nonce, warning),
         Err(message) => HelperResponse::err(&request.nonce, message),
     };
     let text = response

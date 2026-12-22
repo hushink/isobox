@@ -66,6 +66,13 @@ impl ElevatedHelper {
 
 impl HelperClient for ElevatedHelper {
     fn execute(&self, command: HelperCommand) -> Result<(), HelperError> {
+        self.execute_with_warning(command).map(|_| ())
+    }
+
+    fn execute_with_warning(
+        &self,
+        command: HelperCommand,
+    ) -> Result<Option<String>, HelperError> {
         if self.mode == LaunchMode::Elevate {
             if is_process_elevated()? {
                 // Already elevated: writability of the helper path does not
@@ -100,7 +107,7 @@ impl HelperClient for ElevatedHelper {
         })();
         spawned.reap();
         match result? {
-            HelperResponse::Ok { .. } => Ok(()),
+            HelperResponse::Ok { warning, .. } => Ok(warning),
             HelperResponse::Err { message, .. } => Err(HelperError::Rejected(message)),
         }
     }
