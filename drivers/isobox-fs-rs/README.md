@@ -40,6 +40,7 @@
   - 深层新路径与虚拟目录内写入成功（虚拟父目录自动创建，宿主目录不创建）；目录创建成功；虚拟独有目录枚举可见；宿主目录枚举仍可见宿主条目；
   - profile 直通、盒内部拒绝、读写映射直通、只读映射拒绝、控制设备拒绝。
 - 管理员侧验证宿主/虚拟存储/墓碑文件存在性与内容，并验证 `REMOVE_BOX` 后恢复宿主直写；`sc stop isobox-fs` 成功卸载并从 `fltmc filters` 消失。
+- Driver Verifier（Standard Flags：Special pool、Force IRQL checking、Pool tracking、I/O verification、Deadlock detection、Security checks、Miscellaneous checks、DDI compliance checks）针对 `isobox-fs.sys` 启用后重启并重跑 deny + virtualize 全部测试通过，Verifier 记录 load 1 / unload 1，无 bugcheck；随后已重置 Verifier 并重启。
 - 测试账号、用户目录、测试目录、服务、驱动文件与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
 ## 构建
@@ -89,6 +90,6 @@ sc.exe delete isobox-fs
 - P3 真实 box 集成：helper 需确保盒账户对 `<box_dir>\virtual` 有写权限并管理其生命周期。
 - P4 `CmRegisterCallbackEx` + `STATUS_CALLBACK_BYPASS` 注册表透明重定向回调。
 - P5 ICMP WFP callout 驱动与 ICMP echo 归属验证。
-- Driver Verifier 与并发/压力测试。
+- 并发/多盒/压力测试（单盒 deny + virtualize 已通过 Driver Verifier Standard Flags 验证）。
 
 旧 C 原型保留在 `../isobox-fs/` 作为参考，待 Rust 驱动功能对齐后再决定移除。
