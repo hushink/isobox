@@ -22,7 +22,8 @@
   - 虚拟键句柄通过 `CmSetCallbackObjectContext` 附加路径上下文并在 `RegNtCallbackObjectContextCleanup` 释放；`RegNtPreQueryValueKey`/`RegNtPreEnumerateValueKey`/`RegNtPreEnumerateKey` 合并虚拟与宿主值/子键并过滤值墓碑/键墓碑；`RegNtPreSetValueKey` 清除值墓碑；`RegNtPreDeleteValueKey` 删除虚拟值或创建值墓碑；`RegNtPreDeleteKey` 在无子键时创建键墓碑并交由系统删除虚拟键；删除宿主可见键后重建同名虚拟键时旧宿主值/子键保持隐藏；
   - 合并查询：`RegNtPreQueryKey` 的 `KEY_FULL_INFORMATION` 按虚拟/宿主合并结果返回子键与值数量、最大子键/值名长度与最大值数据长度；`RegNtPreQueryMultipleValueKey` 按虚拟优先、宿主回退、墓碑过滤合并读取多个值（含用户缓冲探测与容量不足返回 `STATUS_BUFFER_OVERFLOW`）；
   - 键重命名：`RegNtPreRenameKey` 对虚拟键校验目标冲突（返回 `STATUS_OBJECT_NAME_COLLISION`）、把可见宿主子树按虚拟覆盖/墓碑语义递归 copy-up 到虚拟键（限制深度/节点数）、为旧宿主键创建墓碑、更新对象上下文路径后交由 CM 在虚拟存储中完成重命名；纯虚拟键直接重命名，宿主保持不变；
-  - 当前原型限制：安全描述符合并、事务、load/save 等通知未覆盖；HKCR 路径在原生层归并到 `HKLM\SOFTWARE\Classes`；仅单键/单用户测试矩阵与 Driver Verifier 验证，未做并发/恶意句柄压力测试。
+  - 安全描述符与事务：安全描述符的读写作用于虚拟键存储本身（不与宿主键合并，宿主安全描述符不受沙盒修改影响）；对需要虚拟化的路径，携带事务的创建/打开请求 fail-closed 返回 `STATUS_NOT_SUPPORTED`，避免非事务虚拟存储与回滚语义不一致；
+  - 当前原型限制：事务化虚拟访问不支持（fail-closed）、load/save 等通知未覆盖；HKCR 路径在原生层归并到 `HKLM\SOFTWARE\Classes`；仅单键/单用户测试矩阵与 Driver Verifier 验证，未做并发/恶意句柄压力测试。
 - ICMP echo callout（P5）：
   - 驱动加载时通过 `PsSetCreateProcessNotifyRoutineEx` 在 PASSIVE_LEVEL 维护 PID -> 主令牌 SID 链表缓存（进程退出删除、卸载清空；`ExAllocatePool2` 非分页池），并在 `FWPM_LAYER_OUTBOUND_TRANSPORT_V4/V6` 注册内核 callout 对象（`FwpsCalloutRegister0` + 内核 `FwpmEngineOpen0`/`FwpmCalloutAdd0`/`FwpmFilterAdd0`，协议条件 ICMP=1 / ICMPv6=58，动态 WFP 会话，随驱动卸载删除并注销）；
   - `classifyFn` 在 DISPATCH_LEVEL 运行：使用 `PsGetCurrentProcessId()` 查 PID->SID 缓存（实测 outbound transport 层当前线程 PID 为发起进程，而 ALE metadata 的 processId 归因为 SYSTEM 且无 SID），仅处理 ICMP echo request（v4 type 8 / v6 type 128），读取远端 IPv4（`FWP_UINT32` 按大端转字节序）或 IPv6（`FWP_BYTE_ARRAY16`）地址，按 SID 匹配 `SET_ICMP_POLICY` 下发的 allow-all/deny-all/allow-list CIDR 策略（核心判定复用 `isobox-driver-core::icmp`），不允许时以 `FWP_ACTION_BLOCK` 终止；非 echo ICMP（如 IPv6 ND）与其他协议直接放行；无策略或宿主进程默认放行；
@@ -54,7 +55,7 @@
   - 深层新路径与虚拟目录内写入成功（虚拟父目录自动创建，宿主目录不创建）；目录创建成功；目录枚举合并验证通过：虚拟独有目录/深层虚拟条目可见、宿主目录条目可见、墓碑条目隐藏、虚拟覆盖宿主同名文件只呈现一条、已删虚拟条目消失、通配符过滤同时应用于宿主与虚拟/墓碑条目；跨卷合并实现按盒卷 instance 查询（VM 当前仅单卷验证）；
   - profile 直通、盒内部拒绝、读写映射直通、只读映射拒绝、控制设备拒绝。
 - 管理员侧验证宿主/虚拟存储/墓碑文件存在性与内容，并验证 `REMOVE_BOX` 后恢复宿主直写；`sc stop isobox-fs` 成功卸载并从 `fltmc filters` 消失。
-- 注册表虚拟化（`run-registry` 测试矩阵）针对沙盒标准用户全部通过：创建虚拟键/值并读回；宿主键写覆盖与虚拟读优先、宿主值回退；创建虚拟子键与宿主子键枚举合并、值枚举去重与合并；`RegQueryInfoKey` 合并计数/最大长度与 `RegQueryMultipleValuesW` 合并读取、小缓冲 `ERROR_MORE_DATA` 所需长度、墓碑值缺失语义；`RegRenameKey` 宿主可见键 rename（递归 copy-up 值/子键、旧宿主墓碑、新键可读、宿主不变）、纯虚拟键 rename 与目标冲突 `ERROR_ALREADY_EXISTS`；删除虚拟值/宿主值墓碑/宿主子键/虚拟键/宿主键墓碑并在删除后重建同名键隐藏旧宿主值；只读映射读写拒绝、读写映射宿主直写、HKCU 自有 hive 写；虚拟存储 `Keys/.tombstones/ValueTombstones` 结构校验；`REMOVE_BOX` 后恢复宿主视图且未映射写被拒绝；
+- 注册表虚拟化（`run-registry` 测试矩阵）针对沙盒标准用户全部通过：创建虚拟键/值并读回；宿主键写覆盖与虚拟读优先、宿主值回退；创建虚拟子键与宿主子键枚举合并、值枚举去重与合并；`RegQueryInfoKey` 合并计数/最大长度与 `RegQueryMultipleValuesW` 合并读取、小缓冲 `ERROR_MORE_DATA` 所需长度、墓碑值缺失语义；`RegRenameKey` 宿主可见键 rename（递归 copy-up 值/子键、旧宿主墓碑、新键可读、宿主不变）、纯虚拟键 rename 与目标冲突 `ERROR_ALREADY_EXISTS`；安全描述符 `RegSetKeySecurity`/`RegGetKeySecurity` 虚拟键独立存储且宿主 DACL 不变；`RegCreateKeyTransactedW` 虚拟路径返回 `ERROR_NOT_SUPPORTED` 且不产生键；删除虚拟值/宿主值墓碑/宿主子键/虚拟键/宿主键墓碑并在删除后重建同名键隐藏旧宿主值；只读映射读写拒绝、读写映射宿主直写、HKCU 自有 hive 写；虚拟存储 `Keys/.tombstones/ValueTombstones` 结构校验；`REMOVE_BOX` 后恢复宿主视图且未映射写被拒绝；
 - 真实盒 os-test（helper 创建 `<box_dir>\virtual` 并授予继承 ACL）在启用注册表虚拟化驱动下复测通过。
 - ICMP callout（`run-icmp` 测试矩阵）针对沙盒标准用户与宿主验证通过：畸形/版本错误/带 CIDR 的 deny 策略被拒绝；`deny-all` 阻断 IPv4 `127.0.0.1`/`127.0.0.2` 与 IPv6 `::1` 的 ping 而宿主 ping 不受影响；`allow-list 127.0.0.2/32` 仅放行该地址并阻断 `127.0.0.1` 与 `::1`；`allow-list 127.0.0.0/8` 放行 IPv4 回环；`allow-list ::1/128` 仅放行 IPv6 回环；`deny-all -> allow-all` 更新与 `REMOVE_BOX` 后恢复放行；进程创建通知缓存命中且无 token 查询失败。真实盒 os-test（helper 下发策略 + GUI 子系统探测进程）验证 allow-all/deny-all/CIDR/域名 `localhost` 解析地址/IPv4/IPv6 策略及 TCP/UDP 回环过滤回归全部通过；无驱动时 deny-all 下 ICMP 按 v1 保持放行、TCP 过滤仍生效，API 发出 `PolicyWarning` 事件并在 helper 响应中携带降级告警。
 - Driver Verifier（Standard Flags：Special pool、Force IRQL checking、Pool tracking、I/O verification、Deadlock detection、Security checks、Miscellaneous checks、DDI compliance checks）针对 `isobox-fs.sys` 启用后重启并重跑 deny + virtualize + ICMP 测试（含 `sc stop`/`sc start` 后重载再跑 ICMP）全部通过，Verifier 记录 load 2 / unload 2，无 bugcheck；随后已重置 Verifier 并重启。
@@ -106,7 +107,7 @@ sc.exe delete isobox-fs
 
 - P2 剩余硬化：跨卷目录合并/rename 的额外 VM 验证；文件边界（direct/paging IO、oplock、TxF、hardlink、sparse、ADS、reparse/junction 逃逸、元数据/时间戳/ACL）、性能基线与并发/多盒/恶意路径压力测试。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
-- P4 注册表虚拟化扩展：安全描述符合并、事务/load/save 拦截与语义、多用户/恶意指针缓冲加固与并发压力测试。
+- P4 注册表虚拟化扩展：事务化虚拟操作支持（当前 fail-closed）、load/save 拦截与语义、多用户/恶意指针缓冲加固与并发压力测试。
 - P5 ICMP callout 加固：驱动加载前已存在进程的 PID->SID 预热/补录、多盒策略并发更新压力测试、入站/非 echo ICMP 语义扩展（当前不承诺）。
 - 文件虚拟化并发/多盒/压力测试（单盒 deny + virtualize + 注册表虚拟化 + ICMP 已通过 Driver Verifier Standard Flags 验证）。
 

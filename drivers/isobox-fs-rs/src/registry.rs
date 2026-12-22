@@ -27,7 +27,7 @@ use wdk_sys::ntddk::{
 use wdk_sys::{
     HANDLE, KSPIN_LOCK, LARGE_INTEGER, NTSTATUS, OBJECT_ATTRIBUTES, PULONG, PUNICODE_STRING, PVOID,
     STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER,
-    STATUS_SUCCESS, STATUS_UNSUCCESSFUL, UNICODE_STRING,
+    STATUS_NOT_SUPPORTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, UNICODE_STRING,
 };
 
 use super::{current_process_sid, Policy, POLICIES, POLICY_COUNT};
@@ -641,7 +641,16 @@ unsafe fn reg_pre_create_open(argument2: PVOID, is_create: bool) -> NTSTATUS {
         return STATUS_SUCCESS;
     }
     let access = reg_virt::classify_desired_access(info.DesiredAccess);
-    match route_for(&policy, &host_dos, access) {
+    let route = route_for(&policy, &host_dos, access);
+    if !info.Transaction.is_null()
+        && !matches!(
+            route,
+            reg_virt::RegRoute::Host | reg_virt::RegRoute::OwnHive
+        )
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
+    match route {
         reg_virt::RegRoute::Host | reg_virt::RegRoute::OwnHive => STATUS_SUCCESS,
         reg_virt::RegRoute::DenyReadOnly
         | reg_virt::RegRoute::DenySystem
