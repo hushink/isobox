@@ -37,6 +37,9 @@ const STATUS_KEY_HAS_CHILDREN: NTSTATUS = wdk_sys::STATUS_KEY_HAS_CHILDREN;
 const STATUS_NO_MORE_ENTRIES: NTSTATUS = -2_147_483_622;
 const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = wdk_sys::STATUS_OBJECT_NAME_NOT_FOUND;
 const STATUS_OBJECT_PATH_NOT_FOUND: NTSTATUS = wdk_sys::STATUS_OBJECT_PATH_NOT_FOUND;
+const STATUS_OBJECT_NAME_COLLISION: NTSTATUS = wdk_sys::STATUS_OBJECT_NAME_COLLISION;
+const REG_COPY_MAX_DEPTH: u32 = 16;
+const REG_COPY_MAX_NODES: usize = 4096;
 
 const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 const KEY_READ: u32 = 0x0002_0019;
@@ -341,21 +344,16 @@ struct RegObjectCtx {
     value_tomb_native: Vec<u16>,
 }
 
-unsafe fn attach_context(
-    policy: &Policy,
+unsafe fn attach_context_paths(
     object: PVOID,
-    host_dos: &[u16],
+    host_native: Vec<u16>,
+    virtual_native: Vec<u16>,
+    tombstone_native: Vec<u16>,
+    value_tomb_native: Vec<u16>,
 ) -> Result<(), NTSTATUS> {
     if object.is_null() {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let host_native = host_dos_to_native(host_dos).ok_or(STATUS_INVALID_PARAMETER)?;
-    let virtual_native =
-        build_storage_path(policy, host_dos, 0).ok_or(STATUS_INVALID_PARAMETER)?;
-    let tombstone_native =
-        build_storage_path(policy, host_dos, 1).ok_or(STATUS_INVALID_PARAMETER)?;
-    let value_tomb_native =
-        build_storage_path(policy, host_dos, 2).ok_or(STATUS_INVALID_PARAMETER)?;
     let ctx_ptr = Box::into_raw(Box::new(RegObjectCtx {
         host_native,
         virtual_native,
@@ -380,6 +378,32 @@ unsafe fn attach_context(
         drop(unsafe { Box::from_raw(old as *mut RegObjectCtx) });
     }
     Ok(())
+}
+
+unsafe fn attach_context(
+    policy: &Policy,
+    object: PVOID,
+    host_dos: &[u16],
+) -> Result<(), NTSTATUS> {
+    if object.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let host_native = host_dos_to_native(host_dos).ok_or(STATUS_INVALID_PARAMETER)?;
+    let virtual_native =
+        build_storage_path(policy, host_dos, 0).ok_or(STATUS_INVALID_PARAMETER)?;
+    let tombstone_native =
+        build_storage_path(policy, host_dos, 1).ok_or(STATUS_INVALID_PARAMETER)?;
+    let value_tomb_native =
+        build_storage_path(policy, host_dos, 2).ok_or(STATUS_INVALID_PARAMETER)?;
+    unsafe {
+        attach_context_paths(
+            object,
+            host_native,
+            virtual_native,
+            tombstone_native,
+            value_tomb_native,
+        )
+    }
 }
 
 unsafe fn finish_bypass(
@@ -426,7 +450,7 @@ unsafe fn finish_bypass(
     STATUS_CALLBACK_BYPASS
 }
 
-fn key_tombstoned(path: &[u16]) -> bool {
+fn key_exists_path(path: &[u16]) -> bool {
     match unsafe { reg_open_path(path, KEY_READ) } {
         Ok(h) => {
             unsafe { close_handle(h) };
@@ -434,6 +458,10 @@ fn key_tombstoned(path: &[u16]) -> bool {
         }
         Err(_) => false,
     }
+}
+
+fn key_tombstoned(path: &[u16]) -> bool {
+    key_exists_path(path)
 }
 
 fn host_key_exists(host_dos: &[u16]) -> bool {
@@ -1439,6 +1467,244 @@ unsafe fn reg_pre_query_multiple_value(argument2: PVOID) -> NTSTATUS {
     STATUS_CALLBACK_BYPASS
 }
 
+fn child_path(parent: &[u16], child: &[u16]) -> Option<Vec<u16>> {
+    if parent.is_empty() || child.is_empty() || child.contains(&(b'\\' as u16)) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parent.len() + child.len() + 1);
+    out.extend_from_slice(parent);
+    if out.last() != Some(&(b'\\' as u16)) {
+        out.push(b'\\' as u16);
+    }
+    out.extend_from_slice(child);
+    Some(out)
+}
+
+fn last_component(path: &[u16]) -> Option<&[u16]> {
+    let pos = path.iter().rposition(|&c| c == b'\\' as u16)?;
+    if pos + 1 < path.len() {
+        Some(&path[pos + 1..])
+    } else {
+        None
+    }
+}
+
+fn replace_last_component(path: &[u16], new_name: &[u16]) -> Option<Vec<u16>> {
+    if new_name.is_empty()
+        || new_name.len() > 255
+        || new_name.contains(&0)
+        || new_name.contains(&(b'\\' as u16))
+        || new_name.contains(&(b'/' as u16))
+    {
+        return None;
+    }
+    let pos = path.iter().rposition(|&c| c == b'\\' as u16)?;
+    if pos == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pos + 1 + new_name.len());
+    out.extend_from_slice(&path[..=pos]);
+    out.extend_from_slice(new_name);
+    Some(out)
+}
+
+unsafe fn ensure_key_path(path: &[u16]) -> Result<(), NTSTATUS> {
+    if key_exists_path(path) {
+        return Ok(());
+    }
+    let (handle, _) = unsafe {
+        reg_create_with_ancestors(path, KEY_ALL_ACCESS, REG_OPTION_NON_VOLATILE)
+    }?;
+    unsafe { close_handle(handle) };
+    Ok(())
+}
+
+unsafe fn set_value_at(
+    path: &[u16],
+    name: &[u16],
+    typ: u32,
+    data: &[u8],
+) -> Result<(), NTSTATUS> {
+    let handle = unsafe { reg_open_path(path, KEY_ALL_ACCESS) }?;
+    let mut us = k_unicode(name);
+    let mut empty = 0u8;
+    let data_ptr = if data.is_empty() {
+        &mut empty as *mut u8 as PVOID
+    } else {
+        data.as_ptr() as PVOID
+    };
+    let status = unsafe {
+        with_suppressed(|| {
+            ZwSetValueKey(
+                handle,
+                &mut us,
+                0,
+                typ,
+                data_ptr,
+                data.len() as u32,
+            )
+        })
+    };
+    unsafe { close_handle(handle) };
+    if status < 0 { Err(status) } else { Ok(()) }
+}
+
+unsafe fn merge_host_key_into_virtual(
+    host_native: &[u16],
+    virtual_native: &[u16],
+    tombstone_native: &[u16],
+    value_tomb_native: &[u16],
+    depth: u32,
+    nodes: &mut usize,
+) -> Result<(), NTSTATUS> {
+    if depth > REG_COPY_MAX_DEPTH {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    *nodes += 1;
+    if *nodes > REG_COPY_MAX_NODES {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    if let Some(host_values) = unsafe { enum_value_names_path(host_native) } {
+        for name in host_values {
+            if value_exists_in(virtual_native, &name)
+                || value_tombstoned(value_tomb_native, &name)
+            {
+                continue;
+            }
+            match unsafe { query_full_value(host_native, &name) } {
+                Ok((typ, data)) => unsafe { set_value_at(virtual_native, &name, typ, &data)? },
+                Err(status)
+                    if status == STATUS_OBJECT_NAME_NOT_FOUND
+                        || status == STATUS_OBJECT_PATH_NOT_FOUND => {}
+                Err(status) => return Err(status),
+            }
+        }
+    }
+    if let Some(host_children) = unsafe { enum_key_names_path(host_native) } {
+        for child in host_children {
+            let Some(child_host) = child_path(host_native, &child) else {
+                continue;
+            };
+            let Some(child_virtual) = child_path(virtual_native, &child) else {
+                continue;
+            };
+            let Some(child_tomb) = child_path(tombstone_native, &child) else {
+                continue;
+            };
+            let Some(child_valtomb) = child_path(value_tomb_native, &child) else {
+                continue;
+            };
+            if key_tombstoned(&child_tomb) {
+                continue;
+            }
+            unsafe { ensure_key_path(&child_virtual)? };
+            unsafe {
+                merge_host_key_into_virtual(
+                    &child_host,
+                    &child_virtual,
+                    &child_tomb,
+                    &child_valtomb,
+                    depth + 1,
+                    nodes,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+unsafe fn reg_pre_rename_key(argument2: PVOID) -> NTSTATUS {
+    let info = argument2 as *mut wdk_sys::REG_RENAME_KEY_INFORMATION;
+    if info.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let info = unsafe { &mut *info };
+    let ctx_ptr = info.ObjectContext as *const RegObjectCtx;
+    if ctx_ptr.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let ctx = unsafe { &*ctx_ptr };
+    let Some(new_name) = (unsafe { read_unicode_name(info.NewName) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if new_name.is_empty()
+        || new_name.len() > 255
+        || new_name.contains(&0)
+        || new_name.contains(&(b'\\' as u16))
+        || new_name.contains(&(b'/' as u16))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(old_name) = last_component(&ctx.host_native) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if names_eq_ci(old_name, &new_name) {
+        return STATUS_SUCCESS;
+    }
+    let Some(new_host) = replace_last_component(&ctx.host_native, &new_name) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(new_virtual) = replace_last_component(&ctx.virtual_native, &new_name) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(new_tombstone) = replace_last_component(&ctx.tombstone_native, &new_name)
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let Some(new_value_tomb) = replace_last_component(&ctx.value_tomb_native, &new_name)
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if !key_exists_path(&ctx.virtual_native) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    if key_exists_path(&new_virtual) {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    if !key_tombstoned(&new_tombstone) && key_exists_path(&new_host) {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    if key_exists_path(&ctx.host_native) {
+        if !key_tombstoned(&ctx.tombstone_native) {
+            let mut nodes = 0usize;
+            if let Err(status) = unsafe {
+                merge_host_key_into_virtual(
+                    &ctx.host_native,
+                    &ctx.virtual_native,
+                    &ctx.tombstone_native,
+                    &ctx.value_tomb_native,
+                    0,
+                    &mut nodes,
+                )
+            } {
+                return status;
+            }
+        }
+        match unsafe {
+            reg_create_with_ancestors(
+                &ctx.tombstone_native,
+                KEY_ALL_ACCESS,
+                REG_OPTION_NON_VOLATILE,
+            )
+        } {
+            Ok((handle, _)) => unsafe { close_handle(handle) },
+            Err(status) => return status,
+        }
+    }
+    if let Err(status) = unsafe {
+        attach_context_paths(
+            info.Object,
+            new_host,
+            new_virtual,
+            new_tombstone,
+            new_value_tomb,
+        )
+    } {
+        return status;
+    }
+    STATUS_SUCCESS
+}
+
 unsafe fn reg_pre_set_value(argument2: PVOID) -> NTSTATUS {
     let info = argument2 as *mut wdk_sys::REG_SET_VALUE_KEY_INFORMATION;
     if info.is_null() {
@@ -1562,6 +1828,7 @@ unsafe extern "C" fn registry_callback(
         RegNt::RegNtPreQueryMultipleValueKey => unsafe {
             reg_pre_query_multiple_value(argument2)
         },
+        RegNt::RegNtPreRenameKey => unsafe { reg_pre_rename_key(argument2) },
         RegNt::RegNtPreEnumerateValueKey => unsafe { reg_pre_enumerate_value(argument2) },
         RegNt::RegNtPreEnumerateKey => unsafe { reg_pre_enumerate_key(argument2) },
         RegNt::RegNtPreSetValueKey => unsafe { reg_pre_set_value(argument2) },
