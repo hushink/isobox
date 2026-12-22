@@ -22,7 +22,7 @@
   - 虚拟键句柄通过 `CmSetCallbackObjectContext` 附加路径上下文并在 `RegNtCallbackObjectContextCleanup` 释放；`RegNtPreQueryValueKey`/`RegNtPreEnumerateValueKey`/`RegNtPreEnumerateKey` 合并虚拟与宿主值/子键并过滤值墓碑/键墓碑；`RegNtPreSetValueKey` 清除值墓碑；`RegNtPreDeleteValueKey` 删除虚拟值或创建值墓碑；`RegNtPreDeleteKey` 在无子键时创建键墓碑并交由系统删除虚拟键；删除宿主可见键后重建同名虚拟键时旧宿主值/子键保持隐藏；
   - 合并查询：`RegNtPreQueryKey` 的 `KEY_FULL_INFORMATION` 与 `KEY_CACHED_INFORMATION` 按虚拟/宿主合并结果返回子键与值数量、最大子键/值名长度与最大值数据长度；`KEY_NAME_INFORMATION`（`NtQueryKey`）返回虚拟化后的宿主原生路径（如 `\REGISTRY\MACHINE\SOFTWARE\...`），不泄露 `\Software\IsoboxVirtual` 内部存储路径；`KEY_BASIC_INFORMATION`/`KEY_NODE_INFORMATION`（`NtQueryKey` class 0/1）在宿主未被墓碑隐藏时保留宿主的时间戳、TitleIndex、Class 与叶名（虚拟键句柄同样返回宿主元数据，纯虚拟键回退虚拟存储），避免暴露虚拟存储占位的空 Class/时间戳；`KEY_FLAGS_INFORMATION`/`KEY_VIRTUALIZATION_INFORMATION`/`KEY_HANDLE_TAGS_INFORMATION`/`KEY_TRUST_INFORMATION`/`KEY_LAYER_INFORMATION`（class 5–9）同样按宿主优先（未墓碑化）回退虚拟存储返回，保留宿主键标志（如 `REG_OPTION_VOLATILE`），不支持的类返回系统原始状态（如 class 9 的 `STATUS_INVALID_PARAMETER`）；`RegNtPreQueryMultipleValueKey` 按虚拟优先、宿主回退、墓碑过滤合并读取多个值（含用户缓冲探测与容量不足返回 `STATUS_BUFFER_OVERFLOW`）；
   - 键重命名：`RegNtPreRenameKey` 对虚拟键校验目标冲突（返回 `STATUS_OBJECT_NAME_COLLISION`）、把可见宿主子树按虚拟覆盖/墓碑语义递归 copy-up 到虚拟键（限制深度/节点数）、为旧宿主键创建墓碑、更新对象上下文路径后交由 CM 在虚拟存储中完成重命名；纯虚拟键直接重命名，宿主保持不变；
-  - 安全描述符与事务：安全描述符的读写作用于虚拟键存储本身（不与宿主键合并，宿主安全描述符不受沙盒修改影响）；对需要虚拟化的路径，携带事务的创建/打开请求 fail-closed 返回 `STATUS_NOT_SUPPORTED`，避免非事务虚拟存储与回滚语义不一致；
+  - 安全描述符与事务：安全描述符的读写作用于虚拟键存储本身（不与宿主键合并，宿主安全描述符不受沙盒修改影响）；对需要虚拟化的路径，携带事务的创建/打开请求 fail-closed 返回 `STATUS_NOT_SUPPORTED`，避免非事务虚拟存储与回滚语义不一致；对启用了文件策略的沙盒 SID，`RegNtPreLoadKey`/`RegNtPreUnLoadKey`/`RegNtPreRestoreKey`/`RegNtPreSaveKey`/`RegNtPreReplaceKey` 一律 fail-closed 返回 `STATUS_ACCESS_DENIED`（特权账户也无法通过 hives 绕过虚拟化层）；
   - 当前原型限制：事务化虚拟访问不支持（fail-closed）、load/save 等通知未覆盖；HKCR 路径在原生层归并到 `HKLM\SOFTWARE\Classes`；仅单键/单用户测试矩阵与 Driver Verifier 验证，未做并发/恶意句柄压力测试。
 - ICMP echo callout（P5）：
   - 驱动加载时通过 `PsSetCreateProcessNotifyRoutineEx` 在 PASSIVE_LEVEL 维护 PID -> 主令牌 SID 链表缓存（进程退出删除、卸载清空；`ExAllocatePool2` 非分页池），并在 `FWPM_LAYER_OUTBOUND_TRANSPORT_V4/V6` 注册内核 callout 对象（`FwpsCalloutRegister0` + 内核 `FwpmEngineOpen0`/`FwpmCalloutAdd0`/`FwpmFilterAdd0`，协议条件 ICMP=1 / ICMPv6=58，动态 WFP 会话，随驱动卸载删除并注销）；
@@ -65,6 +65,7 @@
 - 当前限制：硬件链接创建在文件策略下统一拒绝（沙盒内应用若依赖硬链接会失败），后续可按源/目标路径白名单细化；更长时并发与恶意路径压力矩阵仍待覆盖。
 - 注册表基本/节点查询回归（2026-12-22）：VM 注册表矩阵新增 `reg_virt_basic_node_info` 与 `reg_host_basic_node_info_merged`（`NtQueryKey` class 0/1：宿主带 Class 键在虚拟覆盖句柄下返回宿主 LastWriteTime/TitleIndex/Class 与叶名，纯虚拟键返回虚拟存储元数据），测试通过并确认清理。
 - 注册表其余信息类回归（2026-12-23）：VM 注册表矩阵新增 `reg_virt_extra_key_info`、`reg_host_extra_key_info` 与 `reg_host_key_flags_volatile_merged`（class 5–8 查询成功、宿主 `REG_OPTION_VOLATILE` 键在虚拟覆盖句柄下返回宿主 `KEY_FLAGS_INFORMATION` 的标志位），测试通过并确认清理。
+- 注册表 hive 操作 fail-closed 回归（2026-12-23）：VM 注册表矩阵以管理员当前用户 SID 建立临时策略并启用 `SeBackupPrivilege`/`SeRestorePrivilege`，验证 `RegSaveKey`/`RegRestoreKey`/`RegLoadKey`/`RegReplaceKey`/`RegUnLoadKey` 均由驱动返回 `Access Denied`、策略移除后清理恢复；测试通过并确认清理。
 - 注册表无效用户缓冲区回归（2026-12-23）：VM 注册表矩阵新增 `reg_query_key_invalid_buffer`、`reg_query_value_invalid_buffer`、`reg_query_multi_invalid_buffer`，沙盒进程以未映射用户地址调用 `NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 均由内核探测返回 `STATUS_ACCESS_VIOLATION`，驱动无崩溃且宿主不变；测试通过并确认清理。
 - TxF 事务 fail-closed 回归（2026-12-22）：真实盒 os-test `real_box_fails_closed_transactional_file_creates_with_driver` 在 VM 通过，覆盖 `CreateFileTransactedW` 对宿主已有文件与新建路径（CREATE_ALWAYS + 写入 + Commit）均返回 `ERROR_NOT_SUPPORTED`、宿主与沙盒读视图保持原状且不产生虚拟文件。
 - 目录墓碑标记冲突修复（2026-12-22）：真实盒 os-test `real_box_does_not_confuse_host_marker_name_with_directory_tombstone_with_driver` 在 VM 通过，覆盖宿主目录内名为 `.__isobox_dir_tombstone__` 的文件被虚拟删除后仅隐藏该文件、父目录其它文件读取与枚举不受影响；目录墓碑标记改为墓碑目录上的隐藏 ADS 流 `:$isobox_dir_tombstone`，rename/目录删除回归通过。
@@ -124,7 +125,7 @@ sc.exe delete isobox-fs
 
 - P2 剩余硬化：ACL/完整元数据保真、性能基线与更长时/恶意路径压力测试（reparse/junction、硬链接 profile 白名单与宿主 fail-closed、ADS、内存映射写入、打开写入 copy-up、时间戳/属性 copy-up、稀疏文件属性/内容与空洞分配保留、跨卷 host 路径与 rename、多盒并发隔离、oplock Level 2 与 Level 1/Batch/Filter + ack、TxF 事务 fail-closed 已通过 VM 验证）。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
-- P4 注册表虚拟化扩展：事务化虚拟操作支持（当前 fail-closed）、load/save/restore/replace 通知（标准沙盒账户由系统特权检查先返回 1314/5；特权沙盒账户场景尚未覆盖）、多用户注册表并发压力与其余 API/畸形指针矩阵（`NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 未映射输出缓冲已在 VM 验证由内核探测返回 `STATUS_ACCESS_VIOLATION`；`KEY_INFORMATION` class 0–9 已处理，class 9 返回系统不支持的原始状态）。
+- P4 注册表虚拟化扩展：完整事务提交/回滚语义（当前按设计 fail-closed 返回 `STATUS_NOT_SUPPORTED`）、多用户注册表并发压力与其余 API/畸形指针矩阵（`NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 未映射输出缓冲已在 VM 验证由内核探测返回 `STATUS_ACCESS_VIOLATION`；`KEY_INFORMATION` class 0–9 已处理，class 9 返回系统不支持的原始状态；hive load/save/restore/replace/unload 对策略 SID 已显式 fail-closed）。
 - P5 ICMP callout 加固：更长时多盒策略并发更新/高频 ping 压力、入站/非 echo ICMP 语义扩展（当前不承诺；多盒基础并发更新隔离已通过 VM 验证）。
 - 文件虚拟化：ACL/完整元数据保真（HIDDEN/SYSTEM 属性与时间戳已验证；ACL/所有权不复制，虚拟文件使用盒虚拟目录继承 ACL）、更长时/恶意路径压力、性能基线；正式 EV/WHQL/Attestation 签名与发布安装器待完成。
 

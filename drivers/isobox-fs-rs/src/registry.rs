@@ -1863,6 +1863,20 @@ unsafe fn reg_pre_delete_key(argument2: PVOID) -> NTSTATUS {
     }
 }
 
+unsafe fn deny_hive_operation() -> NTSTATUS {
+    let mut sid_buf = [0u8; isobox_driver_core::sid::SID_MAX_BYTES];
+    let Some(sid_len) = (unsafe { current_process_sid(&mut sid_buf) }) else {
+        return STATUS_SUCCESS;
+    };
+    let Some(policy) = POLICIES.lookup_by_sid(&sid_buf[..sid_len]) else {
+        return STATUS_SUCCESS;
+    };
+    if policy.flags & wire::WIRE_FLAG_FILES == 0 {
+        return STATUS_SUCCESS;
+    }
+    STATUS_ACCESS_DENIED
+}
+
 unsafe extern "C" fn registry_callback(
     _callback_context: PVOID,
     argument1: PVOID,
@@ -1901,6 +1915,11 @@ unsafe extern "C" fn registry_callback(
         RegNt::RegNtPreSetValueKey => unsafe { reg_pre_set_value(argument2) },
         RegNt::RegNtPreDeleteValueKey => unsafe { reg_pre_delete_value(argument2) },
         RegNt::RegNtPreDeleteKey => unsafe { reg_pre_delete_key(argument2) },
+        RegNt::RegNtPreLoadKey
+        | RegNt::RegNtPreUnLoadKey
+        | RegNt::RegNtPreRestoreKey
+        | RegNt::RegNtPreSaveKey
+        | RegNt::RegNtPreReplaceKey => unsafe { deny_hive_operation() },
         _ => STATUS_SUCCESS,
     }
 }
