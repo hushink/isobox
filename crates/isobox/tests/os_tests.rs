@@ -5024,3 +5024,214 @@ fn real_box_keeps_host_directory_listing_visible_during_uncommitted_delete_open_
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_virtualizes_sparse_files_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-sparse-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-sparse-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-sparse-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+
+    let target = host.join("sparse.bin");
+    assert_eq!(
+        action(
+            format!(
+                "sparse-create \"{}\" \"{}\"",
+                target.display(),
+                profile.join("sparse-create.txt").display()
+            ),
+            "sparse-create.txt",
+        ),
+        "ok:sparse=1"
+    );
+    assert_eq!(
+        action(
+            format!(
+                "sparse-check \"{}\" \"{}\"",
+                target.display(),
+                profile.join("sparse-check.txt").display()
+            ),
+            "sparse-check.txt",
+        ),
+        "1048580:68656164:00000000:7461696c:1"
+    );
+    assert!(!target.exists());
+
+    println!("SUMMARY|real-box-sparse-virtual|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn real_box_preserves_sparse_host_file_content_and_attribute_on_copyup_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-sparse-copyup-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-sparsecopy-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let host_sparse = host.join("host-sparse.bin");
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let setup_out = tmp.0.join("sparse-host-setup.txt");
+    let status = std::process::Command::new(&source_probe)
+        .arg("sparse-create")
+        .arg(&host_sparse)
+        .arg(&setup_out)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        std::fs::read_to_string(&setup_out).unwrap().trim(),
+        "ok:sparse=1"
+    );
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-sparsecopy-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+
+    assert_eq!(
+        action(
+            format!(
+                "open-write \"{}\" \"PATCH\" \"{}\"",
+                host_sparse.display(),
+                profile.join("sparse-open-write.txt").display()
+            ),
+            "sparse-open-write.txt",
+        ),
+        "ok"
+    );
+    assert_eq!(
+        action(
+            format!(
+                "sparse-check \"{}\" \"{}\"",
+                host_sparse.display(),
+                profile.join("sparse-host-check.txt").display()
+            ),
+            "sparse-host-check.txt",
+        ),
+        "1048580:50415443:00000000:7461696c:1"
+    );
+    let host_bytes = std::fs::read(&host_sparse).unwrap();
+    assert_eq!(host_bytes.len(), 1_048_580);
+    assert_eq!(&host_bytes[..4], b"head");
+    assert_eq!(&host_bytes[1_048_576..], b"tail");
+
+    println!("SUMMARY|real-box-sparse-copyup|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

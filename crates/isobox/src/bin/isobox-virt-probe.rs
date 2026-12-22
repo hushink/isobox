@@ -5,7 +5,8 @@
 
 use std::ffi::c_void;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::io::AsRawHandle;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;
@@ -52,6 +53,7 @@ unsafe extern "system" {
     fn UnmapViewOfFile(address: *const c_void) -> i32;
     fn FlushViewOfFile(address: *const c_void, bytes: usize) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetFileAttributesW(path: *const u16) -> u32;
     fn WriteFile(
         handle: *mut c_void,
         buffer: *const c_void,
@@ -279,6 +281,14 @@ fn ping_v6(target: &str, timeout_ms: u32) -> bool {
     rc != 0
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
@@ -293,6 +303,86 @@ fn run(args: &[String]) -> std::io::Result<()> {
             let mut file = fs::File::create(target)?;
             file.write_all(value.as_bytes())?;
             file.sync_all()
+        }
+        [mode, target, out] if mode == "sparse-create" => {
+            let result = match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(target)
+            {
+                Ok(mut file) => {
+                    let set = 1u8;
+                    let mut returned = 0u32;
+                    let ok = unsafe {
+                        DeviceIoControl(
+                            file.as_raw_handle() as *mut c_void,
+                            0x0009_00C4, // FSCTL_SET_SPARSE
+                            &set as *const u8 as *const c_void,
+                            1,
+                            std::ptr::null_mut(),
+                            0,
+                            &mut returned,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        format!(
+                            "err={}",
+                            std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                        )
+                    } else {
+                        let written = file
+                            .seek(SeekFrom::Start(1_048_576))
+                            .and_then(|_| file.write_all(b"tail"))
+                            .and_then(|_| file.seek(SeekFrom::Start(0)))
+                            .and_then(|_| file.write_all(b"head"))
+                            .and_then(|_| file.sync_all());
+                        match written {
+                            Ok(()) => {
+                                let path_w = to_wide(target);
+                                let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
+                                format!("ok:sparse={}", u8::from((attrs & 0x200) != 0))
+                            }
+                            Err(e) => {
+                                format!("werr={}", e.raw_os_error().unwrap_or(-1))
+                            }
+                        }
+                    }
+                }
+                Err(e) => format!("oerr={}", e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, result)
+        }
+        [mode, target, out] if mode == "sparse-check" => {
+            let result = (|| -> std::io::Result<String> {
+                let mut file = fs::File::open(target)?;
+                let len = file.metadata()?.len();
+                let mut first = [0u8; 4];
+                file.read_exact(&mut first)?;
+                let mut mid = [0u8; 4];
+                file.seek(SeekFrom::Start(65_536))?;
+                file.read_exact(&mut mid)?;
+                let mut last = [0u8; 4];
+                file.seek(SeekFrom::Start(len.saturating_sub(4)))?;
+                file.read_exact(&mut last)?;
+                let path_w = to_wide(target);
+                let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
+                Ok(format!(
+                    "{}:{}:{}:{}:{}",
+                    len,
+                    hex_bytes(&first),
+                    hex_bytes(&mid),
+                    hex_bytes(&last),
+                    u8::from((attrs & 0x200) != 0)
+                ))
+            })();
+            let text = match result {
+                Ok(value) => value,
+                Err(e) => format!("err={}", e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, text)
         }
         [mode, target, value, out] if mode == "open-write" => {
             let result = match fs::OpenOptions::new().write(true).open(target) {

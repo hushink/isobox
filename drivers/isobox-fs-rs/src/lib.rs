@@ -1396,6 +1396,8 @@ unsafe fn copy_file_contents(
             )
         };
         if status >= 0 {
+            let host_attrs =
+                u32::from_le_bytes([basic[32], basic[33], basic[34], basic[35]]);
             let _ = unsafe {
                 flt::FltSetInformationFile(
                     virtual_instance,
@@ -1405,6 +1407,25 @@ unsafe fn copy_file_contents(
                     4, // FileBasicInformation
                 )
             };
+            if host_attrs & 0x200 != 0 {
+                let set = 1u8;
+                let mut length_returned = 0u32;
+                let status = unsafe {
+                    flt::FltFsControlFile(
+                        virtual_instance,
+                        virt_object,
+                        0x0009_00C4, // FSCTL_SET_SPARSE
+                        &set as *const u8 as *mut c_void,
+                        1,
+                        null_mut(),
+                        0,
+                        &mut length_returned,
+                    )
+                };
+                if status < 0 {
+                    result = Err(status);
+                }
+            }
         }
     }
     unsafe {
