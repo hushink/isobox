@@ -20,9 +20,9 @@ use wdk_sys::ntddk::{
     CmCallbackGetKeyObjectIDEx, CmCallbackReleaseKeyObjectIDEx, CmRegisterCallbackEx,
     CmSetCallbackObjectContext, CmUnRegisterCallback, ExGetPreviousMode,
     KeAcquireSpinLockRaiseToDpc, KeGetCurrentIrql, KeInitializeSpinLock, KeReleaseSpinLock,
-    ObReferenceObjectByHandle, ProbeForWrite, PsGetCurrentThreadId, ZwClose, ZwCreateKey,
-    ZwDeleteValueKey, ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey, ZwOpenKeyEx, ZwQueryKey,
-    ZwQueryValueKey, ZwSetValueKey,
+    ObReferenceObjectByHandle, ProbeForRead, ProbeForWrite, PsGetCurrentThreadId, ZwClose,
+    ZwCreateKey, ZwDeleteValueKey, ZwEnumerateKey, ZwEnumerateValueKey, ZwOpenKey, ZwOpenKeyEx,
+    ZwQueryKey, ZwQueryValueKey, ZwSetValueKey,
 };
 use wdk_sys::{
     HANDLE, KSPIN_LOCK, LARGE_INTEGER, NTSTATUS, OBJECT_ATTRIBUTES, PULONG, PUNICODE_STRING, PVOID,
@@ -49,6 +49,7 @@ const REG_OPENED_EXISTING_KEY: u32 = 2;
 const REG_CREATED_NEW_KEY: u32 = 1;
 const REG_BINARY: u32 = 3;
 const KEY_VALUE_BASIC_INFORMATION: i32 = 0;
+const KEY_VALUE_FULL_INFORMATION: i32 = 1;
 const KEY_BASIC_INFORMATION: i32 = 0;
 const KEY_FULL_INFORMATION: i32 = 2;
 
@@ -1193,6 +1194,251 @@ unsafe fn key_subkey_count(path: &[u16]) -> u32 {
     }
 }
 
+unsafe fn query_key_at(path: &[u16], class: i32) -> Result<Vec<u8>, NTSTATUS> {
+    let handle = unsafe { reg_open_path(path, KEY_READ) }?;
+    let res = unsafe { query_key_kernel(handle, class) };
+    unsafe { close_handle(handle) };
+    res
+}
+
+unsafe fn query_full_value(path: &[u16], name: &[u16]) -> Result<(u32, Vec<u8>), NTSTATUS> {
+    let handle = unsafe { reg_open_path(path, KEY_QUERY_VALUE) }?;
+    let res = unsafe { query_value_kernel(handle, name, KEY_VALUE_FULL_INFORMATION) };
+    unsafe { close_handle(handle) };
+    let buf = res?;
+    if buf.len() < 20 {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    let typ = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let offset = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+    let length = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+    let Some(end) = offset.checked_add(length) else {
+        return Err(STATUS_UNSUCCESSFUL);
+    };
+    if end > buf.len() {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+    Ok((typ, buf[offset..end].to_vec()))
+}
+
+fn merged_subkey_names(ctx: &RegObjectCtx) -> Vec<Vec<u16>> {
+    let mut merged = unsafe { enum_key_names_path(&ctx.virtual_native) }.unwrap_or_default();
+    let tombstones = unsafe { enum_key_names_path(&ctx.tombstone_native) }.unwrap_or_default();
+    if !key_tombstoned(&ctx.tombstone_native) {
+        if let Some(host) = unsafe { enum_key_names_path(&ctx.host_native) } {
+            for name in host {
+                if merged.iter().any(|m| names_eq_ci(m, &name)) {
+                    continue;
+                }
+                if tombstones.iter().any(|t| names_eq_ci(t, &name)) {
+                    continue;
+                }
+                merged.push(name);
+            }
+        }
+    }
+    merged
+}
+
+fn merged_value_names(ctx: &RegObjectCtx) -> Vec<Vec<u16>> {
+    let mut merged = unsafe { enum_value_names_path(&ctx.virtual_native) }.unwrap_or_default();
+    let tombstones = unsafe { enum_value_names_path(&ctx.value_tomb_native) }.unwrap_or_default();
+    if !key_tombstoned(&ctx.tombstone_native) {
+        if let Some(host) = unsafe { enum_value_names_path(&ctx.host_native) } {
+            for name in host {
+                if merged.iter().any(|m| names_eq_ci(m, &name)) {
+                    continue;
+                }
+                if tombstones.iter().any(|t| names_eq_ci(t, &name)) {
+                    continue;
+                }
+                merged.push(name);
+            }
+        }
+    }
+    merged
+}
+
+fn max_name_bytes(names: &[Vec<u16>]) -> u32 {
+    names
+        .iter()
+        .map(|name| (name.len().saturating_mul(2)) as u32)
+        .max()
+        .unwrap_or(0)
+}
+
+unsafe fn reg_pre_query_key(argument2: PVOID) -> NTSTATUS {
+    let info = argument2 as *mut wdk_sys::REG_QUERY_KEY_INFORMATION;
+    if info.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let info = unsafe { &mut *info };
+    let ctx_ptr = info.ObjectContext as *const RegObjectCtx;
+    if ctx_ptr.is_null() {
+        return STATUS_SUCCESS;
+    }
+    if info.KeyInformationClass != KEY_FULL_INFORMATION {
+        return STATUS_SUCCESS;
+    }
+    let ctx = unsafe { &*ctx_ptr };
+    let host_hidden = key_tombstoned(&ctx.tombstone_native);
+    let host_buf = if host_hidden {
+        None
+    } else {
+        unsafe { query_key_at(&ctx.host_native, KEY_FULL_INFORMATION) }.ok()
+    };
+    let virtual_buf = unsafe { query_key_at(&ctx.virtual_native, KEY_FULL_INFORMATION) }.ok();
+    let Some(mut data) = host_buf.or(virtual_buf) else {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    };
+    if data.len() < 44 {
+        data.resize(44, 0);
+    }
+    let subkeys = merged_subkey_names(ctx);
+    let values = merged_value_names(ctx);
+    let mut max_value_data = 0u32;
+    for name in &values {
+        let res = if value_exists_in(&ctx.virtual_native, name) {
+            unsafe { query_full_value(&ctx.virtual_native, name) }
+        } else {
+            unsafe { query_full_value(&ctx.host_native, name) }
+        };
+        if let Ok((_, value)) = res {
+            max_value_data = max_value_data.max(value.len() as u32);
+        }
+    }
+    data[20..24].copy_from_slice(&(subkeys.len() as u32).to_le_bytes());
+    data[24..28].copy_from_slice(&max_name_bytes(&subkeys).to_le_bytes());
+    data[32..36].copy_from_slice(&(values.len() as u32).to_le_bytes());
+    data[36..40].copy_from_slice(&max_name_bytes(&values).to_le_bytes());
+    data[40..44].copy_from_slice(&max_value_data.to_le_bytes());
+    unsafe { complete_buffer(info.KeyInformation, info.Length, info.ResultLength, &data) }
+}
+
+unsafe fn read_u32_pointer(ptr: PULONG) -> Result<u32, NTSTATUS> {
+    if ptr.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if is_user_previous_mode() {
+        unsafe { ProbeForRead(ptr as *const c_void, 4, 1) };
+    }
+    Ok(unsafe { *ptr })
+}
+
+unsafe fn reg_pre_query_multiple_value(argument2: PVOID) -> NTSTATUS {
+    let info = argument2 as *mut wdk_sys::REG_QUERY_MULTIPLE_VALUE_KEY_INFORMATION;
+    if info.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let info = unsafe { &mut *info };
+    let ctx_ptr = info.ObjectContext as *const RegObjectCtx;
+    if ctx_ptr.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let ctx = unsafe { &*ctx_ptr };
+    let count = info.EntryCount as usize;
+    if info.ValueEntries.is_null() || info.ValueBuffer.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if count == 0 {
+        return STATUS_CALLBACK_BYPASS;
+    }
+    if count > 4096 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let entries_bytes = match count.checked_mul(size_of::<wdk_sys::KEY_VALUE_ENTRY>()) {
+        Some(v) => v,
+        None => return STATUS_INVALID_PARAMETER,
+    };
+    if is_user_previous_mode() {
+        unsafe { ProbeForRead(info.ValueEntries as *const c_void, entries_bytes as u64, 1) };
+    }
+    let mut entries: Vec<wdk_sys::KEY_VALUE_ENTRY> = Vec::with_capacity(count);
+    for index in 0..count {
+        entries.push(unsafe { core::ptr::read_unaligned(info.ValueEntries.add(index)) });
+    }
+    let mut names: Vec<Vec<u16>> = Vec::with_capacity(count);
+    for entry in &entries {
+        if entry.ValueName.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if is_user_previous_mode() {
+            unsafe {
+                ProbeForRead(
+                    entry.ValueName as *const c_void,
+                    size_of::<UNICODE_STRING>() as u64,
+                    1,
+                )
+            };
+            let us = unsafe { &*entry.ValueName };
+            if us.Length > 0 && !us.Buffer.is_null() {
+                unsafe { ProbeForRead(us.Buffer as *const c_void, us.Length as u64, 1) };
+            }
+        }
+        let Some(name) = (unsafe { read_unicode_name(entry.ValueName) }) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        names.push(name);
+    }
+    let capacity = match unsafe { read_u32_pointer(info.BufferLength) } {
+        Ok(v) => v,
+        Err(_) if info.BufferLength.is_null() => 0,
+        Err(status) => return status,
+    };
+    let host_hidden = key_tombstoned(&ctx.tombstone_native);
+    let mut resolved: Vec<(u32, Vec<u8>)> = Vec::with_capacity(count);
+    for name in &names {
+        let virtual_found = value_exists_in(&ctx.virtual_native, name);
+        let found = if virtual_found {
+            match unsafe { query_full_value(&ctx.virtual_native, name) } {
+                Ok(v) => Ok(v),
+                Err(status) => Err(status),
+            }
+        } else if value_tombstoned(&ctx.value_tomb_native, name) || host_hidden {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        } else {
+            unsafe { query_full_value(&ctx.host_native, name) }
+        };
+        match found {
+            Ok(v) => resolved.push(v),
+            Err(status) => return status,
+        }
+    }
+    let mut blob: Vec<u8> = Vec::new();
+    for (index, (typ, data)) in resolved.iter().enumerate() {
+        entries[index].DataLength = data.len() as u32;
+        entries[index].DataOffset = match u32::try_from(blob.len()) {
+            Ok(v) => v,
+            Err(_) => return STATUS_INVALID_PARAMETER,
+        };
+        entries[index].Type = *typ;
+        blob.extend_from_slice(data);
+    }
+    let total = match u32::try_from(blob.len()) {
+        Ok(v) => v,
+        Err(_) => return STATUS_INVALID_PARAMETER,
+    };
+    if is_user_previous_mode() {
+        unsafe { ProbeForWrite(info.ValueEntries as *mut c_void, entries_bytes as u64, 1) };
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(entries.as_ptr(), info.ValueEntries, count);
+    }
+    unsafe { write_result_length(info.RequiredBufferLength, total) };
+    if capacity < total {
+        unsafe { write_result_length(info.BufferLength, total) };
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if total > 0 {
+        if is_user_previous_mode() {
+            unsafe { ProbeForWrite(info.ValueBuffer, total as u64, 1) };
+        }
+        unsafe { core::ptr::copy_nonoverlapping(blob.as_ptr(), info.ValueBuffer as *mut u8, total as usize) };
+    }
+    unsafe { write_result_length(info.BufferLength, total) };
+    STATUS_CALLBACK_BYPASS
+}
+
 unsafe fn reg_pre_set_value(argument2: PVOID) -> NTSTATUS {
     let info = argument2 as *mut wdk_sys::REG_SET_VALUE_KEY_INFORMATION;
     if info.is_null() {
@@ -1312,6 +1558,10 @@ unsafe extern "C" fn registry_callback(
         RegNt::RegNtPreCreateKeyEx => unsafe { reg_pre_create_open(argument2, true) },
         RegNt::RegNtPreOpenKeyEx => unsafe { reg_pre_create_open(argument2, false) },
         RegNt::RegNtPreQueryValueKey => unsafe { reg_pre_query_value(argument2) },
+        RegNt::RegNtPreQueryKey => unsafe { reg_pre_query_key(argument2) },
+        RegNt::RegNtPreQueryMultipleValueKey => unsafe {
+            reg_pre_query_multiple_value(argument2)
+        },
         RegNt::RegNtPreEnumerateValueKey => unsafe { reg_pre_enumerate_value(argument2) },
         RegNt::RegNtPreEnumerateKey => unsafe { reg_pre_enumerate_key(argument2) },
         RegNt::RegNtPreSetValueKey => unsafe { reg_pre_set_value(argument2) },
