@@ -88,7 +88,7 @@ sc.exe delete isobox-fs
 ## 待完成
 
 - P2 目录删除/rename 语义；跨卷目录合并的额外 VM 验证；性能与并发压力测试。
-- P3 真实 box 集成：helper 需确保盒账户对 `<box_dir>\virtual` 有写权限并管理其生命周期。
+- P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
 - P4 `CmRegisterCallbackEx` + `STATUS_CALLBACK_BYPASS` 注册表透明重定向回调。
 - P5 ICMP WFP callout 驱动与 ICMP echo 归属验证。
 - 并发/多盒/压力测试（单盒 deny + virtualize 已通过 Driver Verifier Standard Flags 验证）。

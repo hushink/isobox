@@ -14,6 +14,11 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [features]
 os-tests = []
 
+[[bin]]
+name = "isobox-virt-probe"
+path = "src/bin/isobox-virt-probe.rs"
+required-features = ["os-tests"]
+
 [dependencies]
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }

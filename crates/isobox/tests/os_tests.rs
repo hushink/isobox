@@ -16,6 +16,7 @@ use isobox::helper_ops::{
 use isobox::{
     BoxId, EventKind, InboundPolicy, Isobox, IsoboxError, Mapping, MappingAccess, NetworkMode,
     NetworkPolicy, Policy, RegistryMapping, ResourceLimits, StartSpec, UiRestrictions,
+    VirtualizationPolicy, WriteStrategy,
 };
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
@@ -2205,6 +2206,130 @@ fn sandbox_account_cannot_create_windows_service() {
         !query.status.success(),
         "service must not exist after sandbox create attempt"
     );
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+struct DirGuard(PathBuf);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn real_box_virtualizes_unmapped_writes_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    // Simulate an ordinary host directory: readable by the sandbox account
+    // but not writable, and not explicitly mapped in the box policy.
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-host-{}",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let existing = host.join("existing.txt");
+    std::fs::write(&existing, "host-original").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    // Stage the GUI-subsystem probe outside the box so the sandbox account
+    // can execute it without a console window (works in headless VM sessions).
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-os-{}",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let virtual_root = api.store().layout().box_dir(&rec.id).join("virtual");
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+
+    run_probe(format!("write \"{}\" \"sandbox-write\"", existing.display()));
+    let new_host = host.join("new.txt");
+    run_probe(format!("write \"{}\" \"new-virtual\"", new_host.display()));
+    let readback_path = profile.join("readback.txt");
+    run_probe(format!(
+        "read-to \"{}\" \"{}\"",
+        existing.display(),
+        readback_path.display()
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&readback_path).unwrap_or_default(),
+        "sandbox-write"
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "host-original");
+    assert!(!new_host.exists(), "host must not receive new file");
+    let host_rel = host.strip_prefix(r"C:\").unwrap();
+    let v_existing = virtual_root.join("C").join(host_rel).join("existing.txt");
+    let v_new = virtual_root.join("C").join(host_rel).join("new.txt");
+    assert!(v_existing.is_file(), "missing {}", v_existing.display());
+    assert!(std::fs::read_to_string(&v_existing).unwrap().contains("sandbox-write"));
+    assert!(v_new.is_file(), "missing {}", v_new.display());
+    assert!(
+        isobox::helper_ops::sid_has_ace(&virtual_root, &sid).unwrap(),
+        "virtual store must grant sandbox account access"
+    );
+
+    let delprobe = profile.join("delprobe.txt");
+    run_probe(format!(
+        "delete-probe \"{}\" \"{}\"",
+        existing.display(),
+        delprobe.display()
+    ));
+    assert_eq!(std::fs::read_to_string(&delprobe).unwrap_or_default(), "GONE");
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "host-original");
+    assert!(!v_existing.exists(), "virtual file must be removed");
+    let tombstone = virtual_root
+        .join(".tombstones")
+        .join("C")
+        .join(host_rel)
+        .join("existing.txt");
+    assert!(tombstone.is_file(), "missing {}", tombstone.display());
+    println!("SUMMARY|real-box-virtualize|ok");
 
     api.delete_box(&rec.id).unwrap();
     guard.disarm();

@@ -1,8 +1,8 @@
 use isobox::MappingAccess;
 use isobox::helper::HelperCommand;
 use isobox::helper_ops::{
-    acl_grant_sid, acl_revoke_sid, execute, registry_acl_grant_sid, registry_acl_revoke_sid,
-    registry_sid_has_ace, sid_has_ace,
+    acl_grant_sid, acl_revoke_sid, execute, prepare_virtual_store, registry_acl_grant_sid,
+    registry_acl_revoke_sid, registry_sid_has_ace, sid_has_ace,
 };
 use isobox::{BoxId, NetworkMode, NetworkPolicy};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,47 @@ fn acl_grant_and_revoke_on_owned_file() {
     acl_revoke_sid(&file, FAKE_SID).unwrap();
     assert!(!sid_has_ace(&file, FAKE_SID).unwrap());
     acl_revoke_sid(&file, FAKE_SID).unwrap();
+}
+
+#[test]
+fn prepare_virtual_store_creates_dir_with_inherited_sandbox_access() {
+    let tmp = TempDir::new();
+    let box_dir = tmp.0.join("box");
+    std::fs::create_dir_all(&box_dir).unwrap();
+
+    let virtual_dir = prepare_virtual_store(&box_dir, FAKE_SID).unwrap();
+    assert_eq!(virtual_dir, box_dir.join("virtual"));
+    assert!(virtual_dir.is_dir());
+    assert!(sid_has_ace(&virtual_dir, FAKE_SID).unwrap());
+
+    let file = virtual_dir.join("probe.txt");
+    std::fs::write(&file, "x").unwrap();
+    assert!(
+        sid_has_ace(&file, FAKE_SID).unwrap(),
+        "new virtual files must inherit sandbox access"
+    );
+    let sub = virtual_dir.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    assert!(
+        sid_has_ace(&sub, FAKE_SID).unwrap(),
+        "new virtual dirs must inherit sandbox access"
+    );
+
+    // Idempotent on repeat apply.
+    assert_eq!(
+        prepare_virtual_store(&box_dir, FAKE_SID).unwrap(),
+        virtual_dir
+    );
+    assert!(sid_has_ace(&virtual_dir, FAKE_SID).unwrap());
+}
+
+#[test]
+fn prepare_virtual_store_rejects_non_directory_target() {
+    let tmp = TempDir::new();
+    let box_dir = tmp.0.join("box");
+    std::fs::create_dir_all(&box_dir).unwrap();
+    std::fs::write(box_dir.join("virtual"), "not a dir").unwrap();
+    assert!(prepare_virtual_store(&box_dir, FAKE_SID).is_err());
 }
 
 #[test]

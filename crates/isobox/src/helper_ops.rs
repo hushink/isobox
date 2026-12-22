@@ -139,6 +139,9 @@ pub fn execute(command: &HelperCommand) -> Result<(), String> {
             registry_mappings,
         } => {
             let sid = lookup_account_sid(box_id.as_str())?;
+            if policy.files {
+                prepare_virtual_store(box_dir, &sid)?;
+            }
             crate::driver::apply_virtualization_policy(
                 &crate::driver::KernelDriverClient,
                 box_id,
@@ -257,6 +260,61 @@ fn grant_tree_access(path: &Path, sid: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Ensure `<box_dir>\virtual` exists and grant the sandbox account full
+/// access with inheritance. The minifilter reparses sandbox file creates to
+/// paths under this directory, so the sandbox account must be able to create
+/// and modify files/directories there while staying unable to touch the rest
+/// of the box directory (policy.toml, profile, snapshots).
+pub fn prepare_virtual_store(box_dir: &Path, sid: &str) -> Result<PathBuf, String> {
+    let virtual_dir = box_dir.join("virtual");
+    match fs::symlink_metadata(&virtual_dir) {
+        Ok(meta) => {
+            if is_reparse(&meta) {
+                return Err(format!(
+                    "virtual store {} must not be a reparse point",
+                    virtual_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "virtual store {} is not a directory",
+                    virtual_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&virtual_dir).map_err(|e| {
+                format!("create virtual store {}: {e}", virtual_dir.display())
+            })?;
+            let meta = fs::symlink_metadata(&virtual_dir).map_err(|e| {
+                format!("stat virtual store {}: {e}", virtual_dir.display())
+            })?;
+            if is_reparse(&meta) || !meta.is_dir() {
+                return Err(format!(
+                    "virtual store {} is not a plain directory",
+                    virtual_dir.display()
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "stat virtual store {}: {e}",
+                virtual_dir.display()
+            ));
+        }
+    }
+    let _ = apply_explicit_access(&virtual_dir, sid, REVOKE_ACCESS, 0, NO_INHERITANCE);
+    apply_explicit_access(
+        &virtual_dir,
+        sid,
+        GRANT_ACCESS,
+        PROFILE_FULL_ACCESS,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    )
+    .map_err(|e| format!("grant virtual store {}: {e}", virtual_dir.display()))?;
+    Ok(virtual_dir)
 }
 
 /// `CreateProcessWithLogonW` always creates new profiles under
