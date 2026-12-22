@@ -513,6 +513,68 @@ fn run(args: &[String]) -> std::io::Result<()> {
             };
             fs::write(out, result)
         }
+        [mode, target, out] if mode == "hold-delete-list" => {
+            let path_w = to_wide(target);
+            let handle = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    0x0001_0000, // DELETE
+                    7,
+                    std::ptr::null(),
+                    3,
+                    0x0200_0000, // FILE_FLAG_BACKUP_SEMANTICS
+                    std::ptr::null_mut(),
+                )
+            };
+            let result = if handle == (-1isize as *mut c_void) {
+                let e = std::io::Error::last_os_error();
+                format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1))
+            } else {
+                let result = match fs::read_dir(target) {
+                    Ok(entries) => {
+                        let mut names: Vec<String> = entries
+                            .filter_map(|entry| entry.ok())
+                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            .collect();
+                        names.sort();
+                        names.join(",")
+                    }
+                    Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+                };
+                unsafe { CloseHandle(handle) };
+                result
+            };
+            fs::write(out, result)
+        }
+        [mode, target, value, out] if mode == "hold-delete-write" => {
+            let path_w = to_wide(target);
+            let handle = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    0x0001_0000, // DELETE
+                    7,
+                    std::ptr::null(),
+                    3,
+                    0x80,
+                    std::ptr::null_mut(),
+                )
+            };
+            let result = if handle == (-1isize as *mut c_void) {
+                let e = std::io::Error::last_os_error();
+                format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1))
+            } else {
+                let result = match fs::OpenOptions::new().write(true).open(target) {
+                    Ok(mut file) => match file.write_all(value.as_bytes()).and_then(|_| file.sync_all()) {
+                        Ok(()) => "ok".to_string(),
+                        Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+                    },
+                    Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+                };
+                unsafe { CloseHandle(handle) };
+                result
+            };
+            fs::write(out, result)
+        }
         [mode, target, out] if mode == "hold-delete-read" => {
             let path_w = to_wide(target);
             let handle = unsafe {

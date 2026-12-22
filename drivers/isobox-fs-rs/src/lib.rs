@@ -1439,24 +1439,33 @@ unsafe fn copy_up_host_file_if_missing(
     volume: &VolumeMap,
     host_path: &[u16],
     virtual_path: &[u16],
+    overwrite_empty_placeholder: bool,
 ) -> Result<(), NTSTATUS> {
     if host_instance.is_null() {
         return Ok(());
     }
     let virtual_kind = unsafe { probe_kind(null_mut(), virtual_path) }?;
-    if virtual_kind.is_some() {
-        return Ok(());
+    match virtual_kind {
+        None => {}
+        Some(false) if overwrite_empty_placeholder => {}
+        Some(_) => return Ok(()),
     }
     let host_kind = unsafe { probe_kind(host_instance, host_path) }?;
     if host_kind != Some(false) {
         return Ok(());
     }
-    if unsafe { tombstone_blocks(policy, volume, host_path) }? {
+    if !overwrite_empty_placeholder && unsafe { tombstone_blocks(policy, volume, host_path) }? {
         return Ok(());
     }
     let Some(box_instance) = (unsafe { instance_for_policy_box(policy) }) else {
         return Err(STATUS_UNSUCCESSFUL);
     };
+    if overwrite_empty_placeholder
+        && !unsafe { virtual_file_is_empty(box_instance, virtual_path) }
+    {
+        unsafe { flt::FltObjectDereference(box_instance as *mut c_void) };
+        return Ok(());
+    }
     let copied = unsafe { copy_file_contents(host_instance, host_path, box_instance, virtual_path) };
     unsafe { flt::FltObjectDereference(box_instance as *mut c_void) };
     copied
@@ -2754,6 +2763,7 @@ unsafe fn virtualize_with_name(
                             volume,
                             host_base,
                             virtual_base,
+                            false,
                         )
                     }
                     .is_err()
@@ -2763,9 +2773,21 @@ unsafe fn virtualize_with_name(
                 }
             }
             let disposition = (options >> 24) & 0xFF;
+            let overwrite_empty_placeholder = DELETE_OPENS
+                .pending_uncommitted(&delete_open_key(&vpath))
+                .map_or(false, |state| {
+                    state.created_virtual && state.created_tombstone && !state.virtual_is_dir
+                });
             if matches!(disposition, 1 | 3)
                 && unsafe {
-                    copy_up_host_file_if_missing(policy, instance, volume, host_path, &vpath)
+                    copy_up_host_file_if_missing(
+                        policy,
+                        instance,
+                        volume,
+                        host_path,
+                        &vpath,
+                        overwrite_empty_placeholder,
+                    )
                 }
                 .is_err()
             {
