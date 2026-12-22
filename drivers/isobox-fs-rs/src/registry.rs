@@ -56,6 +56,7 @@ const KEY_VALUE_FULL_INFORMATION: i32 = 1;
 const KEY_BASIC_INFORMATION: i32 = 0;
 const KEY_FULL_INFORMATION: i32 = 2;
 const KEY_NAME_INFORMATION_CLASS: i32 = 3;
+const KEY_CACHED_INFORMATION_CLASS: i32 = 4;
 
 const REG_ALTITUDE: [u16; 6] = [
     b'3' as u16, b'7' as u16, b'0' as u16, b'0' as u16, b'0' as u16, b'0' as u16,
@@ -1305,6 +1306,21 @@ fn max_name_bytes(names: &[Vec<u16>]) -> u32 {
         .unwrap_or(0)
 }
 
+fn max_value_data_len(ctx: &RegObjectCtx, values: &[Vec<u16>]) -> u32 {
+    let mut max_value_data = 0u32;
+    for name in values {
+        let res = if value_exists_in(&ctx.virtual_native, name) {
+            unsafe { query_full_value(&ctx.virtual_native, name) }
+        } else {
+            unsafe { query_full_value(&ctx.host_native, name) }
+        };
+        if let Ok((_, value)) = res {
+            max_value_data = max_value_data.max(value.len() as u32);
+        }
+    }
+    max_value_data
+}
+
 unsafe fn reg_pre_query_key(argument2: PVOID) -> NTSTATUS {
     let info = argument2 as *mut wdk_sys::REG_QUERY_KEY_INFORMATION;
     if info.is_null() {
@@ -1327,40 +1343,45 @@ unsafe fn reg_pre_query_key(argument2: PVOID) -> NTSTATUS {
             complete_buffer(info.KeyInformation, info.Length, info.ResultLength, &data)
         };
     }
-    if info.KeyInformationClass != KEY_FULL_INFORMATION {
+    if info.KeyInformationClass != KEY_FULL_INFORMATION
+        && info.KeyInformationClass != KEY_CACHED_INFORMATION_CLASS
+    {
         return STATUS_SUCCESS;
     }
+    let class = info.KeyInformationClass;
     let host_hidden = key_tombstoned(&ctx.tombstone_native);
     let host_buf = if host_hidden {
         None
     } else {
-        unsafe { query_key_at(&ctx.host_native, KEY_FULL_INFORMATION) }.ok()
+        unsafe { query_key_at(&ctx.host_native, class) }.ok()
     };
-    let virtual_buf = unsafe { query_key_at(&ctx.virtual_native, KEY_FULL_INFORMATION) }.ok();
+    let virtual_buf = unsafe { query_key_at(&ctx.virtual_native, class) }.ok();
     let Some(mut data) = host_buf.or(virtual_buf) else {
         return STATUS_OBJECT_NAME_NOT_FOUND;
     };
-    if data.len() < 44 {
-        data.resize(44, 0);
+    let min_len = if class == KEY_FULL_INFORMATION { 44 } else { 40 };
+    if data.len() < min_len {
+        data.resize(min_len, 0);
     }
     let subkeys = merged_subkey_names(ctx);
     let values = merged_value_names(ctx);
-    let mut max_value_data = 0u32;
-    for name in &values {
-        let res = if value_exists_in(&ctx.virtual_native, name) {
-            unsafe { query_full_value(&ctx.virtual_native, name) }
+    let max_value_data = max_value_data_len(ctx, &values);
+    let (subkeys_off, max_sub_off, values_off, max_val_name_off, max_val_data_off) =
+        if class == KEY_FULL_INFORMATION {
+            (20, 24, 32, 36, 40)
         } else {
-            unsafe { query_full_value(&ctx.host_native, name) }
+            (12, 16, 20, 24, 28)
         };
-        if let Ok((_, value)) = res {
-            max_value_data = max_value_data.max(value.len() as u32);
-        }
-    }
-    data[20..24].copy_from_slice(&(subkeys.len() as u32).to_le_bytes());
-    data[24..28].copy_from_slice(&max_name_bytes(&subkeys).to_le_bytes());
-    data[32..36].copy_from_slice(&(values.len() as u32).to_le_bytes());
-    data[36..40].copy_from_slice(&max_name_bytes(&values).to_le_bytes());
-    data[40..44].copy_from_slice(&max_value_data.to_le_bytes());
+    data[subkeys_off..subkeys_off + 4]
+        .copy_from_slice(&(subkeys.len() as u32).to_le_bytes());
+    data[max_sub_off..max_sub_off + 4]
+        .copy_from_slice(&max_name_bytes(&subkeys).to_le_bytes());
+    data[values_off..values_off + 4]
+        .copy_from_slice(&(values.len() as u32).to_le_bytes());
+    data[max_val_name_off..max_val_name_off + 4]
+        .copy_from_slice(&max_name_bytes(&values).to_le_bytes());
+    data[max_val_data_off..max_val_data_off + 4]
+        .copy_from_slice(&max_value_data.to_le_bytes());
     unsafe { complete_buffer(info.KeyInformation, info.Length, info.ResultLength, &data) }
 }
 
