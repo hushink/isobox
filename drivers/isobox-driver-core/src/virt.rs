@@ -420,6 +420,43 @@ pub fn opened_dos_path(raw: &[u16]) -> Option<&[u16]> {
     }
 }
 
+/// Map a native virtual-store path (`<box_dir>\virtual\<Drive>\...`) back to
+/// the corresponding DOS host path. Returns `None` outside the virtual root
+/// or when the first component is not a drive letter (e.g. `.tombstones`).
+pub fn virtual_path_to_dos(virtual_root: &[u16], nt_path: &[u16]) -> Option<Vec<u16>> {
+    let root = normalize_nt_path(virtual_root)?;
+    let path = normalize_nt_path(nt_path)?;
+    if !nt_starts_with_volume(path, root) || path.len() <= root.len() {
+        return None;
+    }
+    let rest = &path[root.len()..];
+    if rest.is_empty() || !is_sep(rest[0]) {
+        return None;
+    }
+    let rest = &rest[1..];
+    if rest.is_empty() || !path_is_drive_letter(rest[0]) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rest.len() + 3);
+    out.push(fold_char(rest[0]));
+    out.push(b':' as u16);
+    out.push(b'\\' as u16);
+    if rest.len() > 1 {
+        if !is_sep(rest[1]) {
+            return None;
+        }
+        let rel = &rest[2..];
+        if rel.is_empty() || is_sep(rel[0]) {
+            return None;
+        }
+        for &c in rel {
+            out.push(if is_sep(c) { b'\\' as u16 } else { c });
+        }
+    }
+    make_path_view(&out)?;
+    Some(out)
+}
+
 pub fn build_virtual_path_nt(
     box_dir: &[u16],
     drive_letter: u8,
@@ -599,6 +636,52 @@ mod tests {
         let ro_file = w(r"C:\Data\RO\x");
         assert_eq!(route_path(&deny, &ro_file, Access::Write), Route::DenyReadOnly);
         assert_eq!(route_path(&deny, &prof, Access::Write), Route::Box);
+    }
+
+    #[test]
+    fn maps_virtual_store_paths_back_to_dos_paths() {
+        let root = w(r"\Device\HarddiskVolume3\boxes\ibx_0123456789ab\virtual");
+        assert_eq!(
+            text(&virtual_path_to_dos(
+                &root,
+                &w(r"\Device\HarddiskVolume3\boxes\ibx_0123456789ab\virtual\C\dir\file.txt")
+            )
+            .unwrap()),
+            r"C:\dir\file.txt"
+        );
+        assert_eq!(
+            text(&virtual_path_to_dos(
+                &root,
+                &w(r"\device\harddiskvolume3\BOXES\IBX_0123456789AB\VIRTUAL\d")
+            )
+            .unwrap()),
+            r"D:\"
+        );
+        assert!(virtual_path_to_dos(
+            &root,
+            &w(r"\Device\HarddiskVolume3\boxes\ibx_0123456789ab\virtual\.tombstones\C\x")
+        )
+        .is_none());
+        assert!(virtual_path_to_dos(
+            &root,
+            &w(r"\Device\HarddiskVolume3\boxes\ibx_0123456789ab\virtual\C\..\x")
+        )
+        .is_none());
+        assert!(virtual_path_to_dos(
+            &root,
+            &w(r"\Device\HarddiskVolume3\boxes\ibx_0123456789ab\other\C\file.txt")
+        )
+        .is_none());
+        assert!(virtual_path_to_dos(
+            &root,
+            &w(r"\Device\HarddiskVolume3\boxes\ibx_0123456789ab\virtual\C\\file.txt")
+        )
+        .is_none());
+        assert!(virtual_path_to_dos(
+            &root,
+            &w(r"\Device\HarddiskVolume3\boxes\ibx_0123456789ab\virtual")
+        )
+        .is_none());
     }
 
     #[test]

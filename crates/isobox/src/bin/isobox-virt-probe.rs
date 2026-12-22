@@ -151,6 +151,41 @@ fn run(args: &[String]) -> std::io::Result<()> {
             let result = if deleted && !exists { "GONE" } else { "STILL" };
             fs::write(out, result)
         }
+        [mode, source, target, out] if mode == "rename" => {
+            let result = match fs::rename(source, target) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, result)
+        }
+        [mode, target, out] if mode == "rmdir" => {
+            let result = match fs::remove_dir(target) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, result)
+        }
+        [mode, target, out] if mode == "mkdir" => {
+            let result = match fs::create_dir(target) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, result)
+        }
+        [mode, target, out] if mode == "list" => {
+            let result = match fs::read_dir(target) {
+                Ok(entries) => {
+                    let mut names: Vec<String> = entries
+                        .filter_map(|entry| entry.ok())
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect();
+                    names.sort();
+                    names.join("\n")
+                }
+                Err(e) => format!("err:{:?}", e.kind()),
+            };
+            fs::write(out, result)
+        }
         [mode, target, out] if mode == "ping-v4" => {
             fs::write(out, if ping_v4(target, 600) { "ok" } else { "blocked" })
         }

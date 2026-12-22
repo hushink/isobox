@@ -2677,3 +2677,308 @@ fn real_box_virtualizes_unmapped_writes_with_driver() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_virtualizes_rename_and_directory_delete_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-rename-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-rename-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let src = host.join("src.txt");
+    std::fs::write(&src, "host-rename-content").unwrap();
+    let hostdir = host.join("hostdir");
+    std::fs::create_dir_all(&hostdir).unwrap();
+    std::fs::write(hostdir.join("inner.txt"), "host-dir-inner").unwrap();
+    let hostdel = host.join("host-del");
+    std::fs::create_dir_all(&hostdel).unwrap();
+    std::fs::write(hostdel.join("inner.txt"), "host-del-inner").unwrap();
+    let host_empty = host.join("host-empty");
+    std::fs::create_dir_all(&host_empty).unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-rename-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let virtual_root = api.store().layout().box_dir(&rec.id).join("virtual");
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+    let list_sandbox = |path: &Path, out_name: &str| -> String {
+        action(
+            format!(
+                "list \"{}\" \"{}\"",
+                path.display(),
+                profile.join(out_name).display()
+            ),
+            out_name,
+        )
+    };
+    let host_rel = host.strip_prefix(r"C:\").unwrap().to_path_buf();
+    let v_rel = virtual_root.join("C").join(&host_rel);
+    let t_rel = virtual_root.join(".tombstones").join("C").join(&host_rel);
+
+    // Rename of an unmapped host file: virtual target gets a copy, host stays intact.
+    let renamed = host.join("renamed.txt");
+    let rename_result = action(
+        format!(
+            "rename \"{}\" \"{}\" \"{}\"",
+            src.display(),
+            renamed.display(),
+            profile.join("rename1.txt").display()
+        ),
+        "rename1.txt",
+    );
+    assert_eq!(rename_result, "ok");
+    assert_eq!(
+        read_sandbox(&renamed, "read-renamed.txt").as_deref(),
+        Some("host-rename-content")
+    );
+    assert!(
+        read_sandbox(&src, "read-src.txt").is_none(),
+        "renamed source must be hidden from the sandbox"
+    );
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "host-rename-content");
+    assert!(!renamed.exists(), "host must not gain the rename target");
+    assert_eq!(
+        std::fs::read_to_string(v_rel.join("renamed.txt")).unwrap(),
+        "host-rename-content"
+    );
+    assert!(t_rel.join("src.txt").exists(), "missing source tombstone");
+
+    // Rename of an unmapped host directory: recursive copy-up into virtual store.
+    let hostdir_renamed = host.join("hostdir-renamed");
+    assert_eq!(
+        action(
+            format!(
+                "rename \"{}\" \"{}\" \"{}\"",
+                hostdir.display(),
+                hostdir_renamed.display(),
+                profile.join("rename2.txt").display()
+            ),
+            "rename2.txt"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        read_sandbox(&hostdir_renamed.join("inner.txt"), "read-dir-renamed.txt")
+            .as_deref(),
+        Some("host-dir-inner")
+    );
+    assert!(read_sandbox(&hostdir.join("inner.txt"), "read-dir-old.txt").is_none());
+    assert_eq!(
+        std::fs::read_to_string(hostdir.join("inner.txt")).unwrap(),
+        "host-dir-inner"
+    );
+    assert!(!hostdir_renamed.exists());
+    assert_eq!(
+        std::fs::read_to_string(v_rel.join("hostdir-renamed").join("inner.txt")).unwrap(),
+        "host-dir-inner"
+    );
+    assert!(t_rel.join("hostdir").exists(), "missing directory tombstone");
+
+    // Rename of a purely virtual file within the virtual store.
+    let virt_new = host.join("virt-new.txt");
+    let virt_moved = host.join("virt-moved.txt");
+    run_probe(format!("write \"{}\" \"virtual-rename-content\"", virt_new.display()));
+    assert_eq!(
+        action(
+            format!(
+                "rename \"{}\" \"{}\" \"{}\"",
+                virt_new.display(),
+                virt_moved.display(),
+                profile.join("rename3.txt").display()
+            ),
+            "rename3.txt"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        read_sandbox(&virt_moved, "read-virt-moved.txt").as_deref(),
+        Some("virtual-rename-content")
+    );
+    assert!(read_sandbox(&virt_new, "read-virt-old.txt").is_none());
+    assert!(!virt_new.exists());
+    assert!(!virt_moved.exists());
+    assert_eq!(
+        std::fs::read_to_string(v_rel.join("virt-moved.txt")).unwrap(),
+        "virtual-rename-content"
+    );
+
+    // Directory delete virtualizes by hiding the host directory via a tombstone.
+    assert_eq!(
+        action(
+            format!(
+                "rmdir \"{}\" \"{}\"",
+                hostdel.display(),
+                profile.join("rmdir1.txt").display()
+            ),
+            "rmdir1.txt"
+        ),
+        "ok"
+    );
+    let listing = list_sandbox(&host, "list-after-delete.txt");
+    assert!(!listing.lines().any(|name| name == "host-del"), "{listing}");
+    assert_eq!(
+        std::fs::read_to_string(hostdel.join("inner.txt")).unwrap(),
+        "host-del-inner"
+    );
+    assert!(t_rel.join("host-del").exists());
+    assert_eq!(
+        action(
+            format!(
+                "rmdir \"{}\" \"{}\"",
+                host_empty.display(),
+                profile.join("rmdir2.txt").display()
+            ),
+            "rmdir2.txt"
+        ),
+        "ok"
+    );
+    assert!(host_empty.is_dir());
+    let listing = list_sandbox(&host, "list-after-empty.txt");
+    assert!(!listing.lines().any(|name| name == "host-empty"), "{listing}");
+    assert!(t_rel.join("host-empty").exists());
+
+    // Virtual directory delete removes the virtual directory only.
+    let vdir = host.join("vdir");
+    assert_eq!(
+        action(
+            format!(
+                "mkdir \"{}\" \"{}\"",
+                vdir.display(),
+                profile.join("mkdir1.txt").display()
+            ),
+            "mkdir1.txt"
+        ),
+        "ok"
+    );
+    run_probe(format!("write \"{}\" \"vdir-content\"", vdir.join("inside.txt").display()));
+    let virt_for_dir = host.join("virt-for-dir.txt");
+    run_probe(format!(
+        "write \"{}\" \"virt-dir-rename-content\"",
+        virt_for_dir.display()
+    ));
+    assert_eq!(
+        action(
+            format!(
+                "rename \"{}\" \"{}\" \"{}\"",
+                virt_for_dir.display(),
+                vdir.join("moved.txt").display(),
+                profile.join("rename4.txt").display()
+            ),
+            "rename4.txt"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        read_sandbox(&vdir.join("moved.txt"), "read-vdir-moved.txt").as_deref(),
+        Some("virt-dir-rename-content")
+    );
+    assert!(read_sandbox(&virt_for_dir, "read-virt-for-dir-old.txt").is_none());
+    assert!(!virt_for_dir.exists());
+    assert_eq!(
+        std::fs::read_to_string(v_rel.join("vdir").join("moved.txt")).unwrap(),
+        "virt-dir-rename-content"
+    );
+    assert_ne!(
+        action(
+            format!(
+                "rmdir \"{}\" \"{}\"",
+                vdir.display(),
+                profile.join("rmdir3.txt").display()
+            ),
+            "rmdir3.txt"
+        ),
+        "ok",
+        "non-empty virtual directory deletion must fail"
+    );
+    let _ = std::fs::remove_file(profile.join("del-vdir.txt"));
+    run_probe(format!(
+        "delete-probe \"{}\" \"{}\"",
+        vdir.join("inside.txt").display(),
+        profile.join("del-vdir.txt").display()
+    ));
+    let _ = std::fs::remove_file(profile.join("del-vdir-moved.txt"));
+    run_probe(format!(
+        "delete-probe \"{}\" \"{}\"",
+        vdir.join("moved.txt").display(),
+        profile.join("del-vdir-moved.txt").display()
+    ));
+    assert_eq!(
+        action(
+            format!(
+                "rmdir \"{}\" \"{}\"",
+                vdir.display(),
+                profile.join("rmdir4.txt").display()
+            ),
+            "rmdir4.txt"
+        ),
+        "ok"
+    );
+    assert!(!vdir.exists(), "host must not have the virtual directory");
+    let listing = list_sandbox(&host, "list-after-vdir.txt");
+    assert!(!listing.lines().any(|name| name == "vdir"), "{listing}");
+
+    println!("SUMMARY|real-box-rename-delete|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

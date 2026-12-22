@@ -24,11 +24,11 @@ use wdk_sys::ntddk::{
 use wdk_sys::{
     DRIVER_OBJECT, IO_NO_INCREMENT, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE,
     IRP_MJ_DEVICE_CONTROL, KSPIN_LOCK, NTSTATUS, PCUNICODE_STRING, PEPROCESS, PIRP, PVOID,
-    STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_NAME_TOO_LONG,
     STATUS_NOT_A_DIRECTORY, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL, TOKEN_USER,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_NOT_SUPPORTED, STATUS_REPARSE, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, TOKEN_USER,
 };
 
 #[allow(
@@ -56,8 +56,15 @@ const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
 const FLT_FILE_NAME_OPENED: u32 = 0x0000_0002;
 const FLT_FILE_NAME_QUERY_DEFAULT: u32 = 0x0000_0100;
 const IRP_MJ_OPERATION_END: u8 = 0x80;
+const IRP_MJ_SET_INFORMATION_MAJOR: u8 = 0x06;
 const IRP_MJ_DIRECTORY_CONTROL_MAJOR: u8 = 0x0c;
 const IRP_MN_QUERY_DIRECTORY: u8 = 0x01;
+const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13;
+const FILE_RENAME_INFORMATION_EX_CLASS: u32 = 65;
+const FILE_DELETE_ACCESS: u32 = 0x0001_0000;
+const FILE_READ_DATA: u32 = 0x0000_0001;
+const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const SL_RESTART_SCAN: u8 = 0x01;
 const SL_RETURN_SINGLE_ENTRY: u8 = 0x02;
 const APC_LEVEL_IRQL: u8 = 1;
@@ -325,11 +332,18 @@ struct SyncWrapper<T>(T);
 // SAFETY: only immutable WDK registration tables are stored in this wrapper.
 unsafe impl<T> Sync for SyncWrapper<T> {}
 
-static CALLBACKS: SyncWrapper<[flt::FLT_OPERATION_REGISTRATION; 4]> = SyncWrapper([
+static CALLBACKS: SyncWrapper<[flt::FLT_OPERATION_REGISTRATION; 5]> = SyncWrapper([
     flt::FLT_OPERATION_REGISTRATION {
         MajorFunction: IRP_MJ_CREATE as u8,
         Flags: 0,
         PreOperation: Some(isobox_pre_create),
+        PostOperation: None,
+        Reserved1: null_mut(),
+    },
+    flt::FLT_OPERATION_REGISTRATION {
+        MajorFunction: IRP_MJ_SET_INFORMATION_MAJOR,
+        Flags: 0,
+        PreOperation: Some(isobox_pre_set_info),
         PostOperation: None,
         Reserved1: null_mut(),
     },
@@ -367,9 +381,9 @@ static REGISTRATION: SyncWrapper<flt::FLT_REGISTRATION> = SyncWrapper(flt::FLT_R
     InstanceQueryTeardownCallback: None,
     InstanceTeardownStartCallback: None,
     InstanceTeardownCompleteCallback: None,
-    GenerateFileNameCallback: None,
-    NormalizeNameComponentCallback: None,
-    NormalizeContextCleanupCallback: None,
+    GenerateFileNameCallback: Some(isobox_generate_file_name),
+    NormalizeNameComponentCallback: Some(isobox_normalize_name_component),
+    NormalizeContextCleanupCallback: Some(isobox_normalize_context_cleanup),
     TransactionNotificationCallback: None,
     NormalizeNameComponentExCallback: None,
     SectionNotificationCallback: None,
@@ -912,6 +926,35 @@ unsafe fn build_virt_path(
     Some(out)
 }
 
+unsafe fn tombstone_blocks(
+    policy: &Policy,
+    volume: &VolumeMap,
+    host_path: &[u16],
+) -> Result<bool, NTSTATUS> {
+    let mut end = host_path.len();
+    while end > volume.nt_name.len() {
+        if let Some(tpath) = unsafe {
+            build_virt_path(policy, volume.drive, &volume.nt_name, &host_path[..end], true)
+        } {
+            match unsafe { probe_kind(null_mut(), &tpath) } {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => {}
+                Err(status) if is_missing_status(status) => {}
+                Err(status) => return Err(status),
+            }
+        }
+        let mut prev = end.saturating_sub(1);
+        while prev > 0 && host_path[prev] != b'\\' as u16 {
+            prev -= 1;
+        }
+        if prev == 0 {
+            break;
+        }
+        end = prev;
+    }
+    Ok(false)
+}
+
 struct ResolvedHostPath<'a> {
     volume: &'a VolumeMap,
     nt_path: Vec<u16>,
@@ -942,6 +985,853 @@ fn resolve_host_path<'a>(policy: &'a Policy, raw: &[u16]) -> Option<ResolvedHost
     })
 }
 
+fn fold_unit(c: u16) -> u16 {
+    if (b'a' as u16..=b'z' as u16).contains(&c) {
+        c - (b'a' as u16) + (b'A' as u16)
+    } else if c == b'/' as u16 {
+        b'\\' as u16
+    } else {
+        c
+    }
+}
+
+fn paths_eq_ci(a: &[u16], b: &[u16]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| fold_unit(x) == fold_unit(y))
+}
+
+unsafe fn delete_path_if_exists(
+    instance: flt::PFLT_INSTANCE,
+    path: &[u16],
+    is_dir: bool,
+) -> Result<(), NTSTATUS> {
+    let options = (if is_dir {
+        FILE_DIRECTORY_FILE
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    }) | FILE_SYNCHRONOUS_IO_NONALERT;
+    let (handle, file_object) = match unsafe {
+        flt_create_ex(
+            instance,
+            path,
+            FILE_DELETE_ACCESS | SYNCHRONIZE,
+            FILE_OPEN,
+            options,
+            0,
+            true,
+        )
+    } {
+        Ok(pair) => pair,
+        Err(status) if is_missing_status(status) => return Ok(()),
+        Err(status) => return Err(status),
+    };
+    let mut disposition = [1u8; 1];
+    let status = unsafe {
+        flt::FltSetInformationFile(
+            instance,
+            file_object,
+            disposition.as_mut_ptr() as *mut c_void,
+            disposition.len() as u32,
+            FILE_DISPOSITION_INFORMATION_CLASS as flt::FILE_INFORMATION_CLASS,
+        )
+    };
+    unsafe { close_dir_object(handle, file_object) };
+    if status < 0 {
+        Err(status)
+    } else {
+        Ok(())
+    }
+}
+
+unsafe fn copy_file_contents(
+    host_instance: flt::PFLT_INSTANCE,
+    host_path: &[u16],
+    virtual_instance: flt::PFLT_INSTANCE,
+    virtual_path: &[u16],
+) -> Result<(), NTSTATUS> {
+    let (host_handle, host_object) = unsafe {
+        flt_create_ex(
+            host_instance,
+            host_path,
+            FILE_READ_DATA | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            0,
+            true,
+        )
+    }?;
+    let (virt_handle, virt_object) = match unsafe {
+        flt_create_ex(
+            virtual_instance,
+            virtual_path,
+            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            5, // FILE_OVERWRITE_IF
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            FILE_ATTRIBUTE_NORMAL,
+            true,
+        )
+    } {
+        Ok(pair) => pair,
+        Err(status) => {
+            unsafe { close_dir_object(host_handle, host_object) };
+            return Err(status);
+        }
+    };
+    let mut buffer = vec![0u8; 0x10000];
+    let mut result = Ok(());
+    loop {
+        let mut read = 0u32;
+        let status = unsafe {
+            flt::FltReadFile(
+                host_instance,
+                host_object,
+                null_mut(),
+                buffer.len() as u32,
+                buffer.as_mut_ptr() as *mut c_void,
+                0,
+                &mut read,
+                None,
+                null_mut(),
+            )
+        };
+        if status == STATUS_END_OF_FILE {
+            break;
+        }
+        if status < 0 {
+            result = Err(status);
+            break;
+        }
+        if read == 0 {
+            break;
+        }
+        let mut offset = 0usize;
+        while offset < read as usize {
+            let mut written = 0u32;
+            let status = unsafe {
+                flt::FltWriteFile(
+                    virtual_instance,
+                    virt_object,
+                    null_mut(),
+                    (read as usize - offset) as u32,
+                    buffer[offset..].as_ptr() as *mut c_void,
+                    0,
+                    &mut written,
+                    None,
+                    null_mut(),
+                )
+            };
+            if status < 0 {
+                result = Err(status);
+                break;
+            }
+            if written == 0 {
+                result = Err(STATUS_UNSUCCESSFUL);
+                break;
+            }
+            offset += written as usize;
+        }
+        if result.is_err() {
+            break;
+        }
+    }
+    unsafe {
+        close_dir_object(host_handle, host_object);
+        close_dir_object(virt_handle, virt_object);
+    }
+    result
+}
+
+const MAX_COPY_DIR_DEPTH: u32 = 32;
+
+unsafe fn copy_dir_contents(
+    host_instance: flt::PFLT_INSTANCE,
+    host_path: &[u16],
+    virtual_instance: flt::PFLT_INSTANCE,
+    virtual_path: &[u16],
+) -> Result<(), NTSTATUS> {
+    unsafe { copy_dir_contents_at(host_instance, host_path, virtual_instance, virtual_path, 0) }
+}
+
+unsafe fn copy_dir_contents_at(
+    host_instance: flt::PFLT_INSTANCE,
+    host_path: &[u16],
+    virtual_instance: flt::PFLT_INSTANCE,
+    virtual_path: &[u16],
+    depth: u32,
+) -> Result<(), NTSTATUS> {
+    if depth >= MAX_COPY_DIR_DEPTH {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
+    let (host_handle, host_object) = unsafe {
+        flt_create_ex(
+            host_instance,
+            host_path,
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            0,
+            true,
+        )
+    }?;
+    let entries = unsafe {
+        query_dir_entries(
+            host_instance,
+            host_object,
+            FILE_NAMES_INFORMATION_CLASS,
+            null_mut(),
+        )
+    };
+    unsafe { close_dir_object(host_handle, host_object) };
+    for entry in entries? {
+        let Some(name) = dir_enum::entry_name(&entry, FILE_NAMES_INFORMATION_CLASS) else {
+            continue;
+        };
+        if name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16] {
+            continue;
+        }
+        let Some(host_child) = host_child_path(host_path, &name) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let Some(virtual_child) = host_child_path(virtual_path, &name) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let is_dir = match unsafe { probe_kind(host_instance, &host_child) } {
+            Ok(Some(kind)) => kind,
+            Ok(None) => continue,
+            Err(status) => return Err(status),
+        };
+        if is_dir {
+            let status = unsafe { ensure_directory(virtual_instance, &virtual_child) };
+            if status < 0 {
+                return Err(status);
+            }
+            unsafe {
+                copy_dir_contents_at(
+                    host_instance,
+                    &host_child,
+                    virtual_instance,
+                    &virtual_child,
+                    depth + 1,
+                )?
+            };
+        } else {
+            unsafe {
+                copy_file_contents(
+                    host_instance,
+                    &host_child,
+                    virtual_instance,
+                    &virtual_child,
+                )?
+            };
+        }
+    }
+    Ok(())
+}
+
+unsafe fn parse_rename_info<'a>(
+    info: *const c_void,
+    length: u32,
+    class: u32,
+) -> Option<(bool, flt::HANDLE, &'a [u16])> {
+    if info.is_null() || length < 20 {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(info as *const u8, length as usize) };
+    let root = unsafe { core::ptr::read_unaligned(bytes.as_ptr().add(8) as *const flt::HANDLE) };
+    let name_len = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+    if name_len == 0 || name_len % 2 != 0 || 20usize.checked_add(name_len)? > bytes.len() {
+        return None;
+    }
+    let replace = if class == FILE_RENAME_INFORMATION_CLASS {
+        bytes[0] != 0
+    } else {
+        let flags = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+        (flags & 1) != 0
+    };
+    let units =
+        unsafe { core::slice::from_raw_parts(bytes.as_ptr().add(20) as *const u16, name_len / 2) };
+    Some((replace, root, units))
+}
+
+unsafe fn file_object_direct_name(file_object: flt::PFILE_OBJECT) -> Option<Vec<u16>> {
+    if file_object.is_null() {
+        return None;
+    }
+    let name = unsafe { &(*file_object).FileName };
+    if name.Buffer.is_null() || name.Length == 0 || name.Length % 2 != 0 {
+        return None;
+    }
+    let raw = unsafe {
+        core::slice::from_raw_parts(name.Buffer as *const u16, name.Length as usize / 2)
+    };
+    Some(raw.to_vec())
+}
+
+fn path_starts_with_ci(path: &[u16], prefix: &[u16]) -> bool {
+    path.len() >= prefix.len()
+        && path
+            .iter()
+            .zip(prefix)
+            .all(|(&a, &b)| fold_unit(a) == fold_unit(b))
+}
+
+unsafe fn normalized_file_object_name(
+    file_object: flt::PFILE_OBJECT,
+    raw: &[u16],
+) -> Option<Vec<u16>> {
+    let filter = FILTER.load(Ordering::Acquire);
+    let mut volume_name = None;
+    if !filter.is_null() && !file_object.is_null() {
+        let mut volume: flt::PFLT_VOLUME = null_mut();
+        let status =
+            unsafe { flt::FltGetVolumeFromFileObject(filter, file_object, &mut volume) };
+        if status >= 0 && !volume.is_null() {
+            if let Ok(name) = unsafe { query_volume_name(volume) } {
+                volume_name = Some(name);
+            }
+            unsafe { flt::FltObjectDereference(volume as *mut c_void) };
+        }
+    }
+    if let Some(ref volume) = volume_name {
+        if path_starts_with_ci(raw, volume) {
+            return Some(raw.to_vec());
+        }
+    }
+    let mut rest = raw;
+    if rest.len() >= 7
+        && rest[0] == b'\\' as u16
+        && rest[1] == b'?' as u16
+        && rest[2] == b'?' as u16
+        && rest[3] == b'\\' as u16
+    {
+        rest = &rest[4..];
+    }
+    if rest.len() >= 3
+        && (b'A' as u16..=b'Z' as u16).contains(&fold_unit(rest[0]))
+        && rest[1] == b':' as u16
+        && rest[2] == b'\\' as u16
+    {
+        rest = &rest[2..];
+    }
+    if rest.first() == Some(&(b'\\' as u16)) {
+        if let Some(mut volume) = volume_name {
+            volume.extend_from_slice(rest);
+            return Some(volume);
+        }
+    }
+    Some(raw.to_vec())
+}
+
+unsafe extern "C" fn isobox_generate_file_name(
+    _instance: flt::PFLT_INSTANCE,
+    file_object: flt::PFILE_OBJECT,
+    _callback_data: flt::PFLT_CALLBACK_DATA,
+    _name_options: flt::FLT_FILE_NAME_OPTIONS,
+    cache_file_name_information: *mut flt::BOOLEAN,
+    file_name: flt::PFLT_NAME_CONTROL,
+) -> NTSTATUS {
+    if cache_file_name_information.is_null() || file_name.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(raw) = (unsafe { file_object_direct_name(file_object) }) else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    let Some(name) = (unsafe { normalized_file_object_name(file_object, &raw) }) else {
+        return STATUS_UNSUCCESSFUL;
+    };
+    let Some(bytes) = name.len().checked_mul(2) else {
+        return STATUS_NAME_TOO_LONG;
+    };
+    if bytes > (u16::MAX as usize - 2) {
+        return STATUS_NAME_TOO_LONG;
+    }
+    let status =
+        unsafe { flt::FltCheckAndGrowNameControl(file_name, (bytes + 2) as u16) };
+    if status < 0 {
+        return status;
+    }
+    let ctrl = unsafe { &mut *file_name };
+    if ctrl.Name.Buffer.is_null() || (ctrl.Name.MaximumLength as usize) < bytes {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(name.as_ptr(), ctrl.Name.Buffer, name.len());
+        ctrl.Name.Length = bytes as u16;
+        if (ctrl.Name.MaximumLength as usize) >= bytes + 2 {
+            *ctrl.Name.Buffer.add(name.len()) = 0;
+        }
+        *cache_file_name_information = 1;
+    }
+    STATUS_SUCCESS
+}
+
+unsafe extern "C" fn isobox_normalize_name_component(
+    _instance: flt::PFLT_INSTANCE,
+    _parent_directory: flt::PCUNICODE_STRING,
+    _volume_name_length: u16,
+    component: flt::PCUNICODE_STRING,
+    expand_component_name: flt::PFILE_NAMES_INFORMATION,
+    expand_component_name_length: u32,
+    _flags: flt::FLT_NORMALIZE_NAME_FLAGS,
+    _normalization_context: *mut PVOID,
+) -> NTSTATUS {
+    if component.is_null() || expand_component_name.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let comp = unsafe { &*component };
+    if comp.Buffer.is_null() || comp.Length % 2 != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let needed = 12usize.saturating_add(comp.Length as usize);
+    if (expand_component_name_length as usize) < needed {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    unsafe {
+        (*expand_component_name).NextEntryOffset = 0;
+        (*expand_component_name).FileIndex = 0;
+        (*expand_component_name).FileNameLength = comp.Length as u32;
+        core::ptr::copy_nonoverlapping(
+            comp.Buffer,
+            (*expand_component_name).FileName.as_mut_ptr(),
+            comp.Length as usize / 2,
+        );
+    }
+    STATUS_SUCCESS
+}
+
+unsafe extern "C" fn isobox_normalize_context_cleanup(_normalization_context: *mut PVOID) {}
+
+unsafe fn resolve_direct_file_name<'a>(
+    policy: &'a Policy,
+    file_object: flt::PFILE_OBJECT,
+) -> Option<ResolvedHostPath<'a>> {
+    let raw = unsafe { file_object_direct_name(file_object) }?;
+    if let Some(resolved) = resolve_host_path(policy, &raw) {
+        return Some(resolved);
+    }
+    if raw.first() == Some(&(b'\\' as u16)) {
+        for volume in &policy.volumes {
+            let mut full = Vec::with_capacity(volume.nt_name.len() + raw.len());
+            full.extend_from_slice(&volume.nt_name);
+            full.extend_from_slice(&raw);
+            if let Some(resolved) = resolve_host_path(policy, &full) {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn resolve_file_object_path<'a>(
+    policy: &'a Policy,
+    instance: flt::PFLT_INSTANCE,
+    file_object: flt::PFILE_OBJECT,
+) -> Option<ResolvedHostPath<'a>> {
+    if let Some(resolved) = unsafe { resolve_direct_file_name(policy, file_object) } {
+        return Some(resolved);
+    }
+    let info = unsafe { query_name_info_unsafe(file_object, instance) }?;
+    let resolved = {
+        let name = unsafe { &(*info).Name };
+        if name.Buffer.is_null() {
+            None
+        } else {
+            let raw = unsafe {
+                core::slice::from_raw_parts(name.Buffer as *const u16, name.Length as usize / 2)
+            };
+            resolve_host_path(policy, raw)
+        }
+    };
+    unsafe { flt::FltReleaseFileNameInformation(info) };
+    resolved
+}
+
+unsafe fn resolve_root_handle_path<'a>(
+    policy: &'a Policy,
+    root: flt::HANDLE,
+) -> Option<ResolvedHostPath<'a>> {
+    let mut object: *mut c_void = null_mut();
+    let status = unsafe {
+        flt::ObReferenceObjectByHandle(
+            root,
+            0,
+            *flt::IoFileObjectType,
+            1,
+            &mut object,
+            null_mut(),
+        )
+    };
+    if status < 0 || object.is_null() {
+        return None;
+    }
+    let resolved =
+        unsafe { resolve_direct_file_name(policy, object as flt::PFILE_OBJECT) };
+    unsafe { flt::ObfDereferenceObject(object) };
+    resolved
+}
+
+unsafe fn handle_virtual_rename(
+    policy: &Policy,
+    box_instance: flt::PFLT_INSTANCE,
+    host_instance: flt::PFLT_INSTANCE,
+    target_host_instance: flt::PFLT_INSTANCE,
+    src_virtual_nt: &[u16],
+    src_host_nt: &[u16],
+    src_tombstone_nt: &[u16],
+    target_host_nt: &[u16],
+    target_virtual_nt: &[u16],
+    replace: bool,
+) -> NTSTATUS {
+    let src_is_dir = match unsafe { probe_kind(box_instance, src_virtual_nt) } {
+        Ok(Some(kind)) => kind,
+        Ok(None) => return STATUS_OBJECT_NAME_NOT_FOUND,
+        Err(status) => return status,
+    };
+    let host_kind = match unsafe { probe_kind(host_instance, src_host_nt) } {
+        Ok(kind) => kind,
+        Err(status) => return status,
+    };
+    let tombstone_kind = match unsafe { probe_kind(box_instance, src_tombstone_nt) } {
+        Ok(kind) => kind,
+        Err(status) => return status,
+    };
+    let target_virtual_kind = match unsafe { probe_kind(box_instance, target_virtual_nt) } {
+        Ok(kind) => kind,
+        Err(status) => return status,
+    };
+    let target_host_kind = match unsafe { probe_kind(target_host_instance, target_host_nt) } {
+        Ok(kind) => kind,
+        Err(status) => return status,
+    };
+    if (target_virtual_kind.is_some() || target_host_kind.is_some()) && !replace {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    if let Some(host_is_dir) = host_kind {
+        if host_is_dir != src_is_dir {
+            return STATUS_ACCESS_DENIED;
+        }
+        if tombstone_kind.is_some() {
+            let copied = if src_is_dir {
+                unsafe { copy_dir_contents(host_instance, src_host_nt, box_instance, src_virtual_nt) }
+            } else {
+                unsafe { copy_file_contents(host_instance, src_host_nt, box_instance, src_virtual_nt) }
+            };
+            if let Err(status) = copied {
+                return status;
+            }
+        }
+    }
+    if unsafe { ensure_parent_dirs(&policy.box_dir, target_virtual_nt) } < 0 {
+        return STATUS_UNSUCCESSFUL;
+    }
+    let mut created_tombstone = false;
+    if host_kind.is_some() && tombstone_kind.is_none() {
+        let status = unsafe {
+            if src_is_dir {
+                ensure_directory(box_instance, src_tombstone_nt)
+            } else {
+                ensure_file(box_instance, src_tombstone_nt)
+            }
+        };
+        if status < 0 {
+            return status;
+        }
+        created_tombstone = true;
+    }
+    let options = (if src_is_dir {
+        FILE_DIRECTORY_FILE
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    }) | FILE_SYNCHRONOUS_IO_NONALERT;
+    let (handle, file_object) = match unsafe {
+        flt_create_ex(
+            box_instance,
+            src_virtual_nt,
+            FILE_DELETE_ACCESS | SYNCHRONIZE,
+            FILE_OPEN,
+            options,
+            0,
+            true,
+        )
+    } {
+        Ok(pair) => pair,
+        Err(status) => {
+            if created_tombstone {
+                let _ = unsafe {
+                    delete_path_if_exists(box_instance, src_tombstone_nt, src_is_dir)
+                };
+            }
+            return status;
+        }
+    };
+    let name_len = target_virtual_nt.len() * 2;
+    let mut info = vec![0u8; 20 + name_len];
+    info[0] = u8::from(replace);
+    info[16..20].copy_from_slice(&(name_len as u32).to_le_bytes());
+    for (index, unit) in target_virtual_nt.iter().enumerate() {
+        let off = 20 + index * 2;
+        info[off..off + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let status = unsafe {
+        flt::FltSetInformationFile(
+            box_instance,
+            file_object,
+            info.as_mut_ptr() as *mut c_void,
+            info.len() as u32,
+            FILE_RENAME_INFORMATION_CLASS as flt::FILE_INFORMATION_CLASS,
+        )
+    };
+    unsafe { close_dir_object(handle, file_object) };
+    if status < 0 && created_tombstone {
+        let _ = unsafe { delete_path_if_exists(box_instance, src_tombstone_nt, src_is_dir) };
+    }
+    status
+}
+
+unsafe fn handle_virtual_rename_request(
+    data: flt::PFLT_CALLBACK_DATA,
+    policy: &Policy,
+    file_object: flt::PFILE_OBJECT,
+    instance: flt::PFLT_INSTANCE,
+    replace: bool,
+    root: flt::HANDLE,
+    target_raw: &[u16],
+) -> flt::FLT_PREOP_CALLBACK_STATUS {
+    let resolved_target = if root.is_null() {
+        resolve_host_path(policy, target_raw)
+    } else {
+        match unsafe { resolve_root_handle_path(policy, root) } {
+            Some(root_resolved) => {
+                let mut joined = root_resolved.nt_path.clone();
+                while joined.len() > 1 && joined.last() == Some(&(b'\\' as u16)) {
+                    joined.pop();
+                }
+                joined.push(b'\\' as u16);
+                joined.extend_from_slice(target_raw);
+                resolve_host_path(policy, &joined)
+            }
+            None => None,
+        }
+    };
+    let Some(target_resolved) = resolved_target else {
+        return unsafe { complete_status(data, STATUS_OBJECT_PATH_NOT_FOUND) };
+    };
+    let Some(source_resolved) =
+        (unsafe { resolve_file_object_path(policy, instance, file_object) })
+    else {
+        return unsafe { complete_status(data, STATUS_OBJECT_NAME_NOT_FOUND) };
+    };
+    let mapping_views: Vec<virt::VirtMapping> = policy
+        .mappings
+        .iter()
+        .map(|mapping| virt::VirtMapping {
+            path: &mapping.dos_path,
+            access: mapping.access,
+        })
+        .collect();
+    let system_drive: &[u16] = policy.box_dir_dos.get(..2).unwrap_or(&[]);
+    let cfg = virt::VirtConfig {
+        box_dir: &policy.box_dir_dos,
+        profile_dir: &policy.profile_dir_dos,
+        system_drive,
+        mappings: &mapping_views,
+        files_enabled: true,
+        deny_writes: false,
+    };
+    let source_virtual =
+        precreate::path_within(&policy.virtual_root, &source_resolved.nt_path);
+    let source_route = virt::route_path(&cfg, &source_resolved.dos_path, virt::Access::Write);
+    let target_in_virtual =
+        precreate::path_within(&policy.virtual_root, &target_resolved.nt_path);
+    let target_dos: Vec<u16>;
+    let target_host_nt: Vec<u16>;
+    let target_virtual_nt: Vec<u16>;
+    let target_volume: &VolumeMap;
+    if target_in_virtual {
+        let Some(dos) =
+            virt::virtual_path_to_dos(&policy.virtual_root, &target_resolved.nt_path)
+        else {
+            return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+        };
+        let drive = dos
+            .first()
+            .copied()
+            .map(|c| (c as u8).to_ascii_uppercase())
+            .unwrap_or(0);
+        let Some(volume) = policy
+            .volumes
+            .iter()
+            .find(|volume| volume.drive.to_ascii_uppercase() == drive)
+        else {
+            return unsafe { complete_status(data, STATUS_OBJECT_PATH_NOT_FOUND) };
+        };
+        let Some(host_nt) = virt::dos_path_to_nt(&dos, &volume.nt_name) else {
+            return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
+        };
+        target_dos = dos;
+        target_host_nt = host_nt;
+        target_virtual_nt = target_resolved.nt_path.clone();
+        target_volume = volume;
+    } else {
+        let Some(virt_nt) = build_virt_path(
+            policy,
+            target_resolved.volume.drive,
+            &target_resolved.volume.nt_name,
+            &target_resolved.nt_path,
+            false,
+        ) else {
+            return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
+        };
+        target_dos = target_resolved.dos_path.clone();
+        target_host_nt = target_resolved.nt_path.clone();
+        target_virtual_nt = virt_nt;
+        target_volume = target_resolved.volume;
+    }
+    let target_route = virt::route_path(&cfg, &target_dos, virt::Access::Write);
+    if !source_virtual {
+        if matches!(source_route, virt::Route::Host | virt::Route::Box)
+            && matches!(target_route, virt::Route::Host | virt::Route::Box)
+        {
+            return flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    }
+    if !matches!(target_route, virt::Route::VirtualWrite) {
+        return unsafe { complete_status(data, STATUS_NOT_SUPPORTED) };
+    }
+    let Some(source_dos) =
+        virt::virtual_path_to_dos(&policy.virtual_root, &source_resolved.nt_path)
+    else {
+        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    };
+    if paths_eq_ci(&source_dos, &target_dos) {
+        return unsafe { complete_status(data, STATUS_SUCCESS) };
+    }
+    let source_drive = source_dos
+        .first()
+        .copied()
+        .map(|c| (c as u8).to_ascii_uppercase())
+        .unwrap_or(0);
+    let Some(source_volume) = policy
+        .volumes
+        .iter()
+        .find(|volume| volume.drive.to_ascii_uppercase() == source_drive)
+    else {
+        return unsafe { complete_status(data, STATUS_OBJECT_PATH_NOT_FOUND) };
+    };
+    let Some(source_host_nt) = virt::dos_path_to_nt(&source_dos, &source_volume.nt_name) else {
+        return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
+    };
+    let Some(source_tombstone_nt) = build_virt_path(
+        policy,
+        source_volume.drive,
+        &source_volume.nt_name,
+        &source_host_nt,
+        true,
+    ) else {
+        return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
+    };
+    let Some(box_instance) = (unsafe { instance_for_policy_box(policy) }) else {
+        return unsafe { complete_status(data, STATUS_UNSUCCESSFUL) };
+    };
+    let Some(host_instance) = (unsafe {
+        instance_for_drive(source_volume.drive as u16)
+    }) else {
+        unsafe { flt::FltObjectDereference(box_instance as *mut c_void) };
+        return unsafe { complete_status(data, STATUS_UNSUCCESSFUL) };
+    };
+    let Some(target_host_instance) = (unsafe {
+        instance_for_drive(target_volume.drive as u16)
+    }) else {
+        unsafe {
+            flt::FltObjectDereference(host_instance as *mut c_void);
+            flt::FltObjectDereference(box_instance as *mut c_void);
+        }
+        return unsafe { complete_status(data, STATUS_UNSUCCESSFUL) };
+    };
+    let status = unsafe {
+        handle_virtual_rename(
+            policy,
+            box_instance,
+            host_instance,
+            target_host_instance,
+            &source_resolved.nt_path,
+            &source_host_nt,
+            &source_tombstone_nt,
+            &target_host_nt,
+            &target_virtual_nt,
+            replace,
+        )
+    };
+    unsafe {
+        flt::FltObjectDereference(target_host_instance as *mut c_void);
+        flt::FltObjectDereference(host_instance as *mut c_void);
+        flt::FltObjectDereference(box_instance as *mut c_void);
+    }
+    unsafe { complete_status(data, status) }
+}
+
+unsafe extern "C" fn isobox_pre_set_info(
+    data: flt::PFLT_CALLBACK_DATA,
+    flt_objects: flt::PCFLT_RELATED_OBJECTS,
+    _completion_context: *mut PVOID,
+) -> flt::FLT_PREOP_CALLBACK_STATUS {
+    let no_callback = flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
+    if data.is_null()
+        || flt_objects.is_null()
+        || POLICY_COUNT.load(Ordering::Acquire) == 0
+        || unsafe { KeGetCurrentIrql() } != wdk_sys::PASSIVE_LEVEL as u8
+    {
+        return no_callback;
+    }
+    let (class, info_buffer, info_len) = unsafe {
+        let iopb = (*data).Iopb;
+        if iopb.is_null() {
+            return no_callback;
+        }
+        let info = (*iopb).Parameters.SetFileInformation;
+        (
+            info.FileInformationClass as u32,
+            info.InfoBuffer,
+            info.Length,
+        )
+    };
+    if class != FILE_RENAME_INFORMATION_CLASS && class != FILE_RENAME_INFORMATION_EX_CLASS {
+        return no_callback;
+    }
+    let mut sid_buf = [0u8; sid::SID_MAX_BYTES];
+    let Some(sid_len) = (unsafe { current_process_sid(&mut sid_buf) }) else {
+        return no_callback;
+    };
+    let Some(policy) = POLICIES.lookup_by_sid(&sid_buf[..sid_len]) else {
+        return no_callback;
+    };
+    if (policy.flags & wire::WIRE_FLAG_FILES) == 0
+        || (policy.flags & wire::WIRE_FLAG_DENY_WRITES) != 0
+    {
+        return no_callback;
+    }
+    let Some((replace, root, target_raw)) =
+        (unsafe { parse_rename_info(info_buffer, info_len, class) })
+    else {
+        return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
+    };
+    let (instance, file_object) = unsafe { ((*flt_objects).Instance, (*flt_objects).FileObject) };
+    if instance.is_null() || file_object.is_null() {
+        return unsafe { complete_status(data, STATUS_UNSUCCESSFUL) };
+    }
+    unsafe {
+        handle_virtual_rename_request(
+            data,
+            &policy,
+            file_object,
+            instance,
+            replace,
+            root,
+            target_raw,
+        )
+    }
+}
+
 unsafe fn virtualize_with_name(
     data: flt::PFLT_CALLBACK_DATA,
     flt_objects: flt::PCFLT_RELATED_OBJECTS,
@@ -968,9 +1858,6 @@ unsafe fn virtualize_with_name(
         return no_callback;
     }
     let iopb = unsafe { (*data).Iopb };
-    if (unsafe { (*iopb).OperationFlags } & SL_OPEN_TARGET_DIRECTORY) != 0 {
-        return unsafe { deny_pre_create(data) };
-    }
 
     let mut mapping_views = Vec::with_capacity(policy.mappings.len());
     for mapping in &policy.mappings {
@@ -1000,6 +1887,50 @@ unsafe fn virtualize_with_name(
     match route {
         virt::Route::Host | virt::Route::Box => no_callback,
         virt::Route::VirtualWrite => {
+            let sl_open_target = !iopb.is_null()
+                && (unsafe { (*iopb).OperationFlags } & SL_OPEN_TARGET_DIRECTORY) != 0;
+            if sl_open_target {
+                let host_visible = if instance.is_null() {
+                    false
+                } else {
+                    match unsafe { probe_kind(instance, host_path) } {
+                        Ok(Some(true)) => match unsafe { tombstone_blocks(policy, volume, host_path) }
+                        {
+                            Ok(false) => true,
+                            Ok(true) => false,
+                            Err(_) => return unsafe { deny_pre_create(data) },
+                        },
+                        Ok(_) => false,
+                        Err(_) => return unsafe { deny_pre_create(data) },
+                    }
+                };
+                if host_visible {
+                    let sc = unsafe { (*iopb).Parameters.Create.SecurityContext };
+                    if !sc.is_null() {
+                        unsafe {
+                            (*sc).DesiredAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+                            flt::FltSetCallbackDataDirty(data);
+                        }
+                    }
+                    return no_callback;
+                }
+                let Some(mut vpath) = (unsafe {
+                    build_virt_path(policy, volume.drive, &volume.nt_name, host_path, false)
+                }) else {
+                    return unsafe { deny_pre_create(data) };
+                };
+                return match unsafe { probe_kind(null_mut(), &vpath) } {
+                    Ok(Some(true)) => unsafe { redirect_create(data, &mut vpath) }
+                        .unwrap_or_else(|| unsafe { deny_pre_create(data) }),
+                    Ok(Some(false)) => {
+                        unsafe { complete_status(data, STATUS_NOT_A_DIRECTORY) }
+                    }
+                    Ok(None) => {
+                        unsafe { complete_status(data, STATUS_OBJECT_PATH_NOT_FOUND) }
+                    }
+                    Err(_) => unsafe { deny_pre_create(data) },
+                };
+            }
             let Some(mut vpath) =
                 (unsafe { build_virt_path(policy, volume.drive, &volume.nt_name, host_path, false) })
             else {
@@ -1013,7 +1944,9 @@ unsafe fn virtualize_with_name(
         }
         virt::Route::VirtualDelete => {
             let create_options = options & 0x00FF_FFFF;
-            if create_options & FILE_DIRECTORY_FILE != 0 || instance.is_null() {
+            let force_dir = create_options & FILE_DIRECTORY_FILE != 0;
+            let forbid_dir = create_options & FILE_NON_DIRECTORY_FILE != 0;
+            if instance.is_null() {
                 return unsafe { deny_pre_create(data) };
             }
             let Some(mut vpath) =
@@ -1029,9 +1962,22 @@ unsafe fn virtualize_with_name(
                 Ok(kind) => kind,
                 Err(_) => return unsafe { deny_pre_create(data) },
             };
-            if virtual_kind == Some(true) || host_kind == Some(true) {
-                return unsafe { deny_pre_create(data) };
+            if force_dir {
+                if virtual_kind == Some(false) || host_kind == Some(false) {
+                    return unsafe { complete_status(data, STATUS_NOT_A_DIRECTORY) };
+                }
+            } else if forbid_dir {
+                if virtual_kind == Some(true) || host_kind == Some(true) {
+                    return unsafe { complete_status(data, STATUS_FILE_IS_A_DIRECTORY) };
+                }
             }
+            let is_dir = if force_dir {
+                true
+            } else if forbid_dir {
+                false
+            } else {
+                virtual_kind.or(host_kind).unwrap_or(false)
+            };
             let virtual_exists = virtual_kind.is_some();
             let host_exists = host_kind.is_some();
             if !virtual_exists && !host_exists {
@@ -1046,15 +1992,27 @@ unsafe fn virtualize_with_name(
                 if unsafe { ensure_parent_dirs(&policy.box_dir, &tpath) } < 0 {
                     return unsafe { deny_pre_create(data) };
                 }
-                if unsafe { ensure_file(null_mut(), &tpath) } < 0 {
+                let status = if host_kind == Some(true) {
+                    unsafe { ensure_directory(null_mut(), &tpath) }
+                } else {
+                    unsafe { ensure_file(null_mut(), &tpath) }
+                };
+                if status < 0 {
                     return unsafe { deny_pre_create(data) };
                 }
             }
-            if unsafe { ensure_parent_dirs(&policy.box_dir, &vpath) } < 0 {
-                return unsafe { deny_pre_create(data) };
-            }
-            if unsafe { ensure_file(null_mut(), &vpath) } < 0 {
-                return unsafe { deny_pre_create(data) };
+            if !virtual_exists {
+                if unsafe { ensure_parent_dirs(&policy.box_dir, &vpath) } < 0 {
+                    return unsafe { deny_pre_create(data) };
+                }
+                let status = if is_dir {
+                    unsafe { ensure_directory(null_mut(), &vpath) }
+                } else {
+                    unsafe { ensure_file(null_mut(), &vpath) }
+                };
+                if status < 0 {
+                    return unsafe { deny_pre_create(data) };
+                }
             }
             unsafe { redirect_create(data, &mut vpath) }
                 .unwrap_or_else(|| unsafe { deny_pre_create(data) })
@@ -1072,7 +2030,14 @@ unsafe fn virtualize_with_name(
                             return unsafe { deny_pre_create(data) };
                         }
                         match unsafe { probe_kind(instance, host_path) } {
-                            Ok(Some(true)) => no_callback,
+                            Ok(Some(true)) => {
+                                match unsafe { tombstone_blocks(policy, volume, host_path) } {
+                                    Ok(true) => unsafe { redirect_create(data, &mut vpath) }
+                                        .unwrap_or_else(|| unsafe { deny_pre_create(data) }),
+                                    Ok(false) => no_callback,
+                                    Err(_) => unsafe { deny_pre_create(data) },
+                                }
+                            }
                             Ok(_) => unsafe { redirect_create(data, &mut vpath) }
                                 .unwrap_or_else(|| unsafe { deny_pre_create(data) }),
                             Err(_) => unsafe { deny_pre_create(data) },
@@ -1083,16 +2048,11 @@ unsafe fn virtualize_with_name(
                     }
                 }
                 Ok(None) => {
-                    let Some(tpath) = (unsafe {
-                        build_virt_path(policy, volume.drive, &volume.nt_name, host_path, true)
-                    }) else {
-                        return unsafe { deny_pre_create(data) };
-                    };
-                    match unsafe { probe_kind(null_mut(), &tpath) } {
-                        Ok(Some(_)) => {
+                    match unsafe { tombstone_blocks(policy, volume, host_path) } {
+                        Ok(true) => {
                             unsafe { complete_status(data, STATUS_OBJECT_NAME_NOT_FOUND) }
                         }
-                        Ok(None) => no_callback,
+                        Ok(false) => no_callback,
                         Err(_) => unsafe { deny_pre_create(data) },
                     }
                 }
@@ -1429,8 +2389,7 @@ unsafe fn query_name_info_unsafe(
     None
 }
 
-unsafe fn instance_for_policy_box(policy: &Policy) -> Option<flt::PFLT_INSTANCE> {
-    let letter = *policy.box_dir_dos.first()?;
+unsafe fn instance_for_drive(letter: u16) -> Option<flt::PFLT_INSTANCE> {
     let is_alpha = (b'A' as u16..=b'Z' as u16).contains(&letter)
         || (b'a' as u16..=b'z' as u16).contains(&letter);
     if !is_alpha {
@@ -1461,6 +2420,11 @@ unsafe fn instance_for_policy_box(policy: &Policy) -> Option<flt::PFLT_INSTANCE>
     } else {
         Some(instance)
     }
+}
+
+unsafe fn instance_for_policy_box(policy: &Policy) -> Option<flt::PFLT_INSTANCE> {
+    let letter = *policy.box_dir_dos.first()?;
+    unsafe { instance_for_drive(letter) }
 }
 
 unsafe fn prepare_dir_merge(

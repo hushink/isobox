@@ -4,16 +4,19 @@
 
 ## 已实现
 
-- 以 altitude 为基础注册 minifilter（`FltRegisterFilter` / `FltStartFiltering` / `FltUnregisterFilter`），注册 `IRP_MJ_CREATE`、`IRP_MJ_DIRECTORY_CONTROL` 与 `IRP_MJ_CLEANUP` 回调；并以 `CmRegisterCallbackEx` 注册注册表回调（altitude 370000）。
+- 以 altitude 为基础注册 minifilter（`FltRegisterFilter` / `FltStartFiltering` / `FltUnregisterFilter`），注册 `IRP_MJ_CREATE`、`IRP_MJ_SET_INFORMATION`、`IRP_MJ_DIRECTORY_CONTROL` 与 `IRP_MJ_CLEANUP` 回调；并以 `CmRegisterCallbackEx` 注册注册表回调（altitude 370000）。
 - 创建控制设备 `\Device\IsoboxControl` / 符号链接 `\DosDevices\IsoboxControl`，SDDL 仅允许 `SYSTEM` 与 `Administrators` 完全访问。
-- 处理 IOCTL `0x0022A004`（`SET_BOX_POLICY`）、`0x0022A008`（`REMOVE_BOX`）与 `0x0022A00C`（`SET_ICMP_POLICY`）；前两者载荷与 `crates/isobox/src/driver.rs` 的协议 v2 一致（UTF-16LE、文件/注册表映射列表、strategy 标志），ICMP 策略使用独立的版本 1 线格式（box_id、SID、mode、CIDR 列表）。
+- 处理 IOCTL `0x0022A004`（`SET_BOX_POLICY`）、`0x0022A008`（`REMOVE_BOX`）、`0x0022A00C`（`SET_ICMP_POLICY`）与 `0x0022A010`（`QUERY_DRIVER_VERSION`）；前两者载荷与 `crates/isobox/src/driver.rs` 的协议 v2 一致（UTF-16LE、文件/注册表映射列表、strategy 标志），ICMP 策略使用独立的版本 1 线格式（box_id、SID、mode、CIDR 列表），版本查询返回协议版本 2 与 ICMP 协议版本 1。
+- 驱动安装/卸载与版本校验由 helper 完成：以 helper 同级的 `isobox-fs.sys` 为源（校验普通非 reparse 文件与路径不可被普通用户写入），通过 SCM 注册 `isobox-fs` 服务（`FSFilter Activity Monitor`、依赖 `FltMgr`、altitude 370000），复制到 `System32\drivers` 后启动并查询版本；启用 `virtualization.files` 时自动确保驱动运行；服务运行中镜像不一致拒绝静默升级；`--uninstall-driver` 停止并删除服务与镜像。
 - 策略按调用方二进制 SID 匹配；`IRP_MJ_CREATE` pre 回调实现 **deny 策略**：识别写类 create，把策略路径经 `FltGetVolumeFromName`/`FltGetVolumeName` 转为 NT 设备路径，允许盒 profile 与读写映射、拒绝未映射/盒内部/只读映射/系统关键路径的写与删除。
 - `virtualize` 策略（`files` 且非 `deny_writes`）：
   - 未映射写入重定向到 `<box_dir>\virtual\<Drive>\...`（经 `IoReplaceFileObjectName` + `STATUS_REPARSE`），并按需创建虚拟父目录；盒内部/只读映射仍拒绝，profile/读写映射直通；
   - 未映射读取：虚拟文件优先 → 墓碑隐藏（`STATUS_OBJECT_NAME_NOT_FOUND`）→ 宿主回退；
   - 未映射删除：删除虚拟副本；若宿主存在同名文件则创建 `<box_dir>\virtual\.tombstones\<Drive>\...` 墓碑，宿主文件保持不变；
   - 虚拟存储路径内部 I/O 使用直通白名单，避免自身重定向递归；规范化名称查询失败时回退 `FLT_FILE_NAME_OPENED`（支持宿主父目录尚不存在的深层新路径）；
-  - 目录创建重定向；`IRP_MJ_DIRECTORY_CONTROL` pre/post 合并宿主与虚拟目录条目并过滤墓碑，按目录文件句柄在 `IRP_MJ_CLEANUP` 清理状态；同时支持 bulk 多条目查询与 Win32 `FindFirstFileW`/`FindNextFileW` 的 `SL_RETURN_SINGLE_ENTRY` 模式（跨多次查询从 backlog/pending 逐个输出，并在 `STATUS_NO_MORE_FILES` 时继续返回虚拟条目）；虚拟/墓碑目录查询使用盒目录所在卷的 filter instance（`FltGetVolumeFromName` + `FltGetVolumeInstanceFromName`）；目录删除、rename 目标打开等操作 fail-closed。
+  - 目录创建重定向；`IRP_MJ_DIRECTORY_CONTROL` pre/post 合并宿主与虚拟目录条目并过滤墓碑，按目录文件句柄在 `IRP_MJ_CLEANUP` 清理状态；同时支持 bulk 多条目查询与 Win32 `FindFirstFileW`/`FindNextFileW` 的 `SL_RETURN_SINGLE_ENTRY` 模式（跨多次查询从 backlog/pending 逐个输出，并在 `STATUS_NO_MORE_FILES` 时继续返回虚拟条目）；虚拟/墓碑目录查询使用盒目录所在卷的 filter instance（`FltGetVolumeFromName` + `FltGetVolumeInstanceFromName`）；
+  - 删除支持文件与目录：按 `FILE_DIRECTORY_FILE`/`FILE_NON_DIRECTORY_FILE` 及宿主/虚拟类型校验返回 `STATUS_NOT_A_DIRECTORY`/`STATUS_FILE_IS_A_DIRECTORY`，为宿主目录创建目录墓碑与虚拟占位；虚拟读对目录墓碑祖先隐藏宿主子树；虚拟写清除同名墓碑；
+  - `IRP_MJ_SET_INFORMATION` 拦截 `FileRenameInformation`(10)/`FileRenameInformationEx`(65)，优先从 `FileObject->FileName`（含卷相对路径与 `RootDirectory` 句柄解析）确定源/目标路径；虚拟源仅允许虚拟目标（VirtualWrite），宿主源 rename 在源已有墓碑时先 copy-up 文件或递归目录内容，创建源墓碑并在虚拟层用 `FltSetInformationFile` 完成 rename；目标冲突按 replace 位返回 `STATUS_OBJECT_NAME_COLLISION`，跨层/越界 fail-closed；`SL_OPEN_TARGET_DIRECTORY` 目标父目录打开按宿主可见性降权直通或重定向到虚拟目录，支持 rename 到虚拟目录内；按 Filter Verifier 要求注册 name provider 回调（`GenerateFileName`/`NormalizeNameComponent`/上下文清理），支持重定向后文件对象名称查询。
 - 注册表虚拟化（启用策略且 `strategy = "virtualize"` 时生效；`strategy = "deny"` 时未映射写/删返回 `STATUS_ACCESS_DENIED`、读走宿主）：
   - `RegNtPreCreateKeyEx`/`RegNtPreOpenKeyEx` 将 HKLM/HKCR 未映射键路由到 `\Registry\User\<sid>\Software\IsoboxVirtual\{Keys,.tombstones,ValueTombstones}\HKLM\...`（在沙盒账户自己的 HKCU hive 内，随盒 profile 快照/删除）；支持相对 `CompleteName`（通过 `CmCallbackGetKeyObjectIDEx` 拼接 `RootObject` 路径）；显式 `registry_mappings` 优先（只读映射拒绝写/删，读写映射直通宿主）；HKCU 自有 hive 直通；根键的 `MAXIMUM_ALLOWED` 探测直通避免破坏 Win32 预定义根句柄转换；
   - 虚拟键句柄通过 `CmSetCallbackObjectContext` 附加路径上下文并在 `RegNtCallbackObjectContextCleanup` 释放；`RegNtPreQueryValueKey`/`RegNtPreEnumerateValueKey`/`RegNtPreEnumerateKey` 合并虚拟与宿主值/子键并过滤值墓碑/键墓碑；`RegNtPreSetValueKey` 清除值墓碑；`RegNtPreDeleteValueKey` 删除虚拟值或创建值墓碑；`RegNtPreDeleteKey` 在无子键时创建键墓碑并交由系统删除虚拟键；删除宿主可见键后重建同名虚拟键时旧宿主值/子键保持隐藏；
@@ -53,6 +56,7 @@
 - 真实盒 os-test（helper 创建 `<box_dir>\virtual` 并授予继承 ACL）在启用注册表虚拟化驱动下复测通过。
 - ICMP callout（`run-icmp` 测试矩阵）针对沙盒标准用户与宿主验证通过：畸形/版本错误/带 CIDR 的 deny 策略被拒绝；`deny-all` 阻断 IPv4 `127.0.0.1`/`127.0.0.2` 与 IPv6 `::1` 的 ping 而宿主 ping 不受影响；`allow-list 127.0.0.2/32` 仅放行该地址并阻断 `127.0.0.1` 与 `::1`；`allow-list 127.0.0.0/8` 放行 IPv4 回环；`allow-list ::1/128` 仅放行 IPv6 回环；`deny-all -> allow-all` 更新与 `REMOVE_BOX` 后恢复放行；进程创建通知缓存命中且无 token 查询失败。真实盒 os-test（helper 下发策略 + GUI 子系统探测进程）验证 allow-all/deny-all/CIDR/域名 `localhost` 解析地址/IPv4/IPv6 策略及 TCP/UDP 回环过滤回归全部通过；无驱动时 deny-all 下 ICMP 按 v1 保持放行、TCP 过滤仍生效，API 发出 `PolicyWarning` 事件并在 helper 响应中携带降级告警。
 - Driver Verifier（Standard Flags：Special pool、Force IRQL checking、Pool tracking、I/O verification、Deadlock detection、Security checks、Miscellaneous checks、DDI compliance checks）针对 `isobox-fs.sys` 启用后重启并重跑 deny + virtualize + ICMP 测试（含 `sc stop`/`sc start` 后重载再跑 ICMP）全部通过，Verifier 记录 load 2 / unload 2，无 bugcheck；随后已重置 Verifier 并重启。
+- 后续回归（2026-12-22）：真实盒 os-test `real_box_virtualizes_rename_and_directory_delete_with_driver` 在 VM 通过，覆盖未映射宿主文件/目录 rename（递归 copy-up 与源墓碑）、虚拟文件及虚拟目录内 rename、目录删除（含空目录）墓碑与枚举隐藏、虚拟目录创建/非空删除失败/清空删除；P3 文件虚拟化回归、helper 驱动安装/卸载与版本查询、P5 ICMP 策略回归均通过；上述 rename/目录删除（含 name provider 回调）、P3 与 ICMP 测试在开启 Driver Verifier Standard Flags 后重跑全部通过且无 bugcheck（随后已 `/reset` 并重启）。
 - 测试账号、用户目录、测试目录、服务、驱动文件、注册表测试键与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
 ## 构建
@@ -98,7 +102,7 @@ sc.exe delete isobox-fs
 
 ## 待完成
 
-- P2 目录删除/rename 语义；跨卷目录合并的额外 VM 验证；性能与并发压力测试。
+- P2 剩余硬化：跨卷目录合并/rename 的额外 VM 验证；文件边界（direct/paging IO、oplock、TxF、hardlink、sparse、ADS、reparse/junction 逃逸、元数据/时间戳/ACL）、性能基线与并发/多盒/恶意路径压力测试。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
 - P4 注册表虚拟化扩展：`RegQueryInfoKey` 合并计数、rename/安全描述符/事务/`QueryMultipleValueKey` 拦截、多用户/恶意指针缓冲加固与并发压力测试。
 - P5 ICMP callout 加固：驱动加载前已存在进程的 PID->SID 预热/补录、多盒策略并发更新压力测试、入站/非 echo ICMP 语义扩展（当前不承诺）。
