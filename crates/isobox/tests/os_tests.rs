@@ -5493,3 +5493,156 @@ fn real_box_virtualizes_cross_volume_host_paths_with_driver() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_isolates_concurrent_multibox_virtual_writes_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec_a = api.create_box("virt-multibox-a", &policy).unwrap();
+    let mut guard_a = BoxGuard::new(&api, rec_a.id.clone());
+    let rec_b = api.create_box("virt-multibox-b", &policy).unwrap();
+    let mut guard_b = BoxGuard::new(&api, rec_b.id.clone());
+    let sid_a = lookup_account_sid(rec_a.id.as_str()).unwrap();
+    let sid_b = lookup_account_sid(rec_b.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-multibox-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let host_file = host.join("host.txt");
+    std::fs::write(&host_file, "host-base").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid_a, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid_b, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-multibox-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    for sid in [&sid_a, &sid_b] {
+        isobox::helper_ops::acl_grant_sid(&stage, sid, MappingAccess::ReadOnly).unwrap();
+        isobox::helper_ops::acl_grant_sid(&probe_exe, sid, MappingAccess::ReadOnly).unwrap();
+    }
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid_a, MappingAccess::ReadOnly)
+            .unwrap();
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid_b, MappingAccess::ReadOnly)
+            .unwrap();
+    }
+
+    let profile_a = api.store().layout().profile_dir(&rec_a.id);
+    let profile_b = api.store().layout().profile_dir(&rec_b.id);
+    let run_probe = |id: &BoxId, args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(id, &spec).unwrap().wait();
+    };
+    let read_in = |id: &BoxId, profile: &Path, path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(
+            id,
+            format!("read-to \"{}\" \"{}\"", path.display(), out.display()),
+        );
+        std::fs::read_to_string(&out).ok()
+    };
+
+    let spec_a = StartSpec::new(&probe_exe).args(format!(
+        "burst \"{}\" \"A\" \"{}\"",
+        host.display(),
+        profile_a.join("burst.txt").display()
+    ));
+    let spec_b = StartSpec::new(&probe_exe).args(format!(
+        "burst \"{}\" \"B\" \"{}\"",
+        host.display(),
+        profile_b.join("burst.txt").display()
+    ));
+    let session_a = api.start_session(&rec_a.id, &spec_a).unwrap();
+    let session_b = api.start_session(&rec_b.id, &spec_b).unwrap();
+    session_a.wait();
+    session_b.wait();
+    assert_eq!(
+        std::fs::read_to_string(profile_a.join("burst.txt"))
+            .unwrap_or_default()
+            .trim(),
+        "ok"
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile_b.join("burst.txt"))
+            .unwrap_or_default()
+            .trim(),
+        "ok"
+    );
+
+    let persist = host.join("persist.txt");
+    assert_eq!(
+        read_in(&rec_a.id, &profile_a, &persist, "a-persist.txt").as_deref(),
+        Some("A")
+    );
+    assert_eq!(
+        read_in(&rec_b.id, &profile_b, &persist, "b-persist.txt").as_deref(),
+        Some("B")
+    );
+    assert!(read_in(
+        &rec_a.id,
+        &profile_a,
+        &host.join("only-B.txt"),
+        "a-only-b.txt"
+    )
+    .is_none());
+    assert!(read_in(
+        &rec_b.id,
+        &profile_b,
+        &host.join("only-A.txt"),
+        "b-only-a.txt"
+    )
+    .is_none());
+    assert_eq!(
+        read_in(&rec_a.id, &profile_a, &host_file, "a-host.txt").as_deref(),
+        Some("host-base")
+    );
+    assert_eq!(
+        read_in(&rec_b.id, &profile_b, &host_file, "b-host.txt").as_deref(),
+        Some("host-base")
+    );
+    assert_eq!(std::fs::read_to_string(&host_file).unwrap(), "host-base");
+    assert!(!host.join("only-A.txt").exists());
+    assert!(!host.join("only-B.txt").exists());
+    assert!(!persist.exists());
+
+    println!("SUMMARY|real-box-multibox-concurrency|ok");
+    api.delete_box(&rec_a.id).unwrap();
+    guard_a.disarm();
+    api.delete_box(&rec_b.id).unwrap();
+    guard_b.disarm();
+}

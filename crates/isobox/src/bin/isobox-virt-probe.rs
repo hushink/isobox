@@ -304,6 +304,58 @@ fn run(args: &[String]) -> std::io::Result<()> {
             file.write_all(value.as_bytes())?;
             file.sync_all()
         }
+        [mode, target, tag, out] if mode == "burst" => {
+            let result = (|| -> Result<(), String> {
+                let base = std::path::PathBuf::from(target);
+                let tag_owned = tag.to_string();
+                let mut workers = Vec::new();
+                for tid in 0..5usize {
+                    let dir = base.clone();
+                    let worker_tag = tag_owned.clone();
+                    workers.push(std::thread::spawn(move || -> Result<(), String> {
+                        let unique = dir.join(format!("f-{worker_tag}-{tid}.txt"));
+                        let shared = dir.join(format!("shared-{worker_tag}-{tid}.txt"));
+                        for iter in 0..20usize {
+                            let expect = format!("{worker_tag}-{tid}-{iter}");
+                            fs::write(&unique, &expect)
+                                .map_err(|e| format!("write-unique:{e:?}:{:?}", e.raw_os_error()))?;
+                            let got = fs::read_to_string(&unique)
+                                .map_err(|e| format!("read-unique:{e:?}:{:?}", e.raw_os_error()))?;
+                            if got != expect {
+                                return Err(format!("unique-mismatch:{got}"));
+                            }
+                            fs::remove_file(&unique)
+                                .map_err(|e| format!("delete-unique:{e:?}:{:?}", e.raw_os_error()))?;
+                            fs::write(&shared, &worker_tag)
+                                .map_err(|e| format!("write-shared:{e:?}:{:?}", e.raw_os_error()))?;
+                            let got = fs::read_to_string(&shared)
+                                .map_err(|e| format!("read-shared:{e:?}:{:?}", e.raw_os_error()))?;
+                            if got != worker_tag {
+                                return Err(format!("shared-mismatch:{got}"));
+                            }
+                        }
+                        Ok(())
+                    }));
+                }
+                for worker in workers {
+                    match worker.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(message)) => return Err(message),
+                        Err(_) => return Err("worker-panicked".to_string()),
+                    }
+                }
+                fs::write(base.join(format!("only-{tag}.txt")), tag)
+                    .map_err(|e| format!("write-only:{e:?}:{:?}", e.raw_os_error()))?;
+                fs::write(base.join("persist.txt"), tag)
+                    .map_err(|e| format!("write-persist:{e:?}:{:?}", e.raw_os_error()))?;
+                Ok(())
+            })();
+            let text = match result {
+                Ok(()) => "ok".to_string(),
+                Err(message) => format!("err:{message}"),
+            };
+            fs::write(out, text)
+        }
         [mode, target, out] if mode == "sparse-create" => {
             let result = match fs::OpenOptions::new()
                 .read(true)
