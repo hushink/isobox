@@ -104,6 +104,116 @@ unsafe extern "system" {
     fn RollbackTransaction(transaction: *mut c_void) -> i32;
 }
 
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegCreateKeyExW(
+        hkey: *mut c_void,
+        subkey: *const u16,
+        reserved: u32,
+        class: *const u16,
+        options: u32,
+        access: u32,
+        security: *const c_void,
+        result: *mut *mut c_void,
+        disposition: *mut u32,
+    ) -> i32;
+    fn RegOpenKeyExW(
+        hkey: *mut c_void,
+        subkey: *const u16,
+        options: u32,
+        access: u32,
+        result: *mut *mut c_void,
+    ) -> i32;
+    fn RegSetValueExW(
+        hkey: *mut c_void,
+        name: *const u16,
+        reserved: u32,
+        typ: u32,
+        data: *const u8,
+        bytes: u32,
+    ) -> i32;
+    fn RegQueryValueExW(
+        hkey: *mut c_void,
+        name: *const u16,
+        reserved: *mut u32,
+        typ: *mut u32,
+        data: *mut u8,
+        bytes: *mut u32,
+    ) -> i32;
+    fn RegDeleteValueW(hkey: *mut c_void, name: *const u16) -> i32;
+    fn RegDeleteKeyW(hkey: *mut c_void, subkey: *const u16) -> i32;
+    fn RegCloseKey(hkey: *mut c_void) -> i32;
+}
+
+const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
+const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+const KEY_READ: u32 = 0x0002_0019;
+const REG_SZ: u32 = 1;
+const REG_KEY_PATH: &str = r"SOFTWARE\IsBoxRegMultibox";
+
+unsafe fn reg_set_sz(hkey: *mut c_void, name: &str, value: &str) -> i32 {
+    let name_w = to_wide(name);
+    let value_w = to_wide(value);
+    unsafe {
+        RegSetValueExW(
+            hkey,
+            name_w.as_ptr(),
+            0,
+            REG_SZ,
+            value_w.as_ptr() as *const u8,
+            ((value_w.len() - 1) * 2) as u32,
+        )
+    }
+}
+
+unsafe fn reg_get_sz(hkey: *mut c_void, name: &str) -> Result<String, i32> {
+    let name_w = to_wide(name);
+    let mut typ = 0u32;
+    let mut size = 512u32;
+    let mut buffer = vec![0u16; 256];
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut typ,
+            buffer.as_mut_ptr() as *mut u8,
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return Err(rc);
+    }
+    if typ != REG_SZ {
+        return Err(-1);
+    }
+    let units = (size as usize / 2).min(buffer.len());
+    let mut len = units;
+    while len > 0 && buffer[len - 1] == 0 {
+        len -= 1;
+    }
+    Ok(String::from_utf16_lossy(&buffer[..len]))
+}
+
+fn reg_open_root(access: u32) -> Result<*mut c_void, i32> {
+    let path_w = to_wide(REG_KEY_PATH);
+    let mut hkey = std::ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            path_w.as_ptr(),
+            0,
+            access,
+            &mut hkey,
+        )
+    };
+    if rc != 0 {
+        Err(rc)
+    } else {
+        Ok(hkey)
+    }
+}
+
 #[repr(C)]
 struct Overlapped {
     internal: usize,
@@ -693,6 +803,179 @@ fn run(args: &[String]) -> std::io::Result<()> {
                     Err(message) => format!("err:{message}"),
                 },
             )
+        }
+        [mode, tag, out] if mode == "reg-burst" => {
+            let result = (|| -> Result<(), String> {
+                let path_w = to_wide(REG_KEY_PATH);
+                let mut hkey = std::ptr::null_mut();
+                let mut disp = 0u32;
+                let rc = unsafe {
+                    RegCreateKeyExW(
+                        HKEY_LOCAL_MACHINE,
+                        path_w.as_ptr(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        KEY_ALL_ACCESS,
+                        std::ptr::null(),
+                        &mut hkey,
+                        &mut disp,
+                    )
+                };
+                if rc != 0 {
+                    return Err(format!("create={rc}"));
+                }
+                unsafe { RegCloseKey(hkey) };
+                let tag_owned = tag.to_string();
+                let mut workers = Vec::new();
+                for tid in 0..4usize {
+                    let worker_tag = tag_owned.clone();
+                    workers.push(std::thread::spawn(move || -> Result<(), String> {
+                        let key_w = to_wide(REG_KEY_PATH);
+                        for iter in 0..15usize {
+                            let mut h = std::ptr::null_mut();
+                            let mut disp = 0u32;
+                            let rc = unsafe {
+                                RegCreateKeyExW(
+                                    HKEY_LOCAL_MACHINE,
+                                    key_w.as_ptr(),
+                                    0,
+                                    std::ptr::null(),
+                                    0,
+                                    KEY_ALL_ACCESS,
+                                    std::ptr::null(),
+                                    &mut h,
+                                    &mut disp,
+                                )
+                            };
+                            if rc != 0 {
+                                return Err(format!("open={rc}"));
+                            }
+                            let name = format!("Val-{worker_tag}-{tid}");
+                            let value = format!("{worker_tag}-{tid}-{iter}");
+                            if unsafe { reg_set_sz(h, &name, &value) } != 0 {
+                                unsafe { RegCloseKey(h) };
+                                return Err("set".to_string());
+                            }
+                            let got = unsafe { reg_get_sz(h, &name) };
+                            if got.as_deref() != Ok(value.as_str()) {
+                                unsafe { RegCloseKey(h) };
+                                return Err(format!("get={got:?}"));
+                            }
+                            let shared = format!("Shared-{worker_tag}");
+                            if unsafe { reg_set_sz(h, &shared, &worker_tag) } != 0 {
+                                unsafe { RegCloseKey(h) };
+                                return Err("set-shared".to_string());
+                            }
+                            let got = unsafe { reg_get_sz(h, &shared) };
+                            if got.as_deref() != Ok(worker_tag.as_str()) {
+                                unsafe { RegCloseKey(h) };
+                                return Err(format!("get-shared={got:?}"));
+                            }
+                            let sub_name = format!("Sub-{worker_tag}-{tid}");
+                            let sub_w = to_wide(&sub_name);
+                            let mut sub = std::ptr::null_mut();
+                            let mut disp2 = 0u32;
+                            let rc = unsafe {
+                                RegCreateKeyExW(
+                                    h,
+                                    sub_w.as_ptr(),
+                                    0,
+                                    std::ptr::null(),
+                                    0,
+                                    KEY_ALL_ACCESS,
+                                    std::ptr::null(),
+                                    &mut sub,
+                                    &mut disp2,
+                                )
+                            };
+                            if rc != 0 {
+                                unsafe { RegCloseKey(h) };
+                                return Err(format!("sub-create={rc}"));
+                            }
+                            if unsafe { reg_set_sz(sub, "SubVal", &worker_tag) } != 0 {
+                                unsafe {
+                                    RegCloseKey(sub);
+                                    RegCloseKey(h);
+                                }
+                                return Err("sub-set".to_string());
+                            }
+                            unsafe { RegCloseKey(sub) };
+                            let rc = unsafe { RegDeleteKeyW(h, sub_w.as_ptr()) };
+                            if rc != 0 {
+                                unsafe { RegCloseKey(h) };
+                                return Err(format!("sub-delete={rc}"));
+                            }
+                            let del_w = to_wide(&name);
+                            let rc = unsafe { RegDeleteValueW(h, del_w.as_ptr()) };
+                            if rc != 0 {
+                                unsafe { RegCloseKey(h) };
+                                return Err(format!("del={rc}"));
+                            }
+                            unsafe { RegCloseKey(h) };
+                        }
+                        Ok(())
+                    }));
+                }
+                for worker in workers {
+                    match worker.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(message)) => return Err(message),
+                        Err(_) => return Err("worker-panicked".to_string()),
+                    }
+                }
+                let mut h = std::ptr::null_mut();
+                let mut disp = 0u32;
+                let rc = unsafe {
+                    RegCreateKeyExW(
+                        HKEY_LOCAL_MACHINE,
+                        path_w.as_ptr(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        KEY_ALL_ACCESS,
+                        std::ptr::null(),
+                        &mut h,
+                        &mut disp,
+                    )
+                };
+                if rc != 0 {
+                    return Err(format!("final-open={rc}"));
+                }
+                let rc = unsafe { reg_set_sz(h, "Persist", &tag_owned) };
+                if rc != 0 {
+                    unsafe { RegCloseKey(h) };
+                    return Err(format!("persist={rc}"));
+                }
+                let only_name = format!("Only-{}", tag_owned);
+                let rc = unsafe { reg_set_sz(h, &only_name, &tag_owned) };
+                unsafe { RegCloseKey(h) };
+                if rc != 0 {
+                    return Err(format!("only={rc}"));
+                }
+                Ok(())
+            })();
+            fs::write(
+                out,
+                match result {
+                    Ok(()) => "ok".to_string(),
+                    Err(message) => format!("err:{message}"),
+                },
+            )
+        }
+        [mode, name, out] if mode == "reg-get" => {
+            let text = match reg_open_root(KEY_READ) {
+                Ok(h) => {
+                    let result = unsafe { reg_get_sz(h, name) };
+                    unsafe { RegCloseKey(h) };
+                    match result {
+                        Ok(value) => value,
+                        Err(rc) => format!("err={rc}"),
+                    }
+                }
+                Err(rc) => format!("err={rc}"),
+            };
+            fs::write(out, text)
         }
         [mode, target, out] if mode == "oplock-l2" => {
             let result = (|| -> Result<(), String> {

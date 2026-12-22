@@ -66,6 +66,7 @@
 - 注册表基本/节点查询回归（2026-12-22）：VM 注册表矩阵新增 `reg_virt_basic_node_info` 与 `reg_host_basic_node_info_merged`（`NtQueryKey` class 0/1：宿主带 Class 键在虚拟覆盖句柄下返回宿主 LastWriteTime/TitleIndex/Class 与叶名，纯虚拟键返回虚拟存储元数据），测试通过并确认清理。
 - 注册表其余信息类回归（2026-12-23）：VM 注册表矩阵新增 `reg_virt_extra_key_info`、`reg_host_extra_key_info` 与 `reg_host_key_flags_volatile_merged`（class 5–8 查询成功、宿主 `REG_OPTION_VOLATILE` 键在虚拟覆盖句柄下返回宿主 `KEY_FLAGS_INFORMATION` 的标志位），测试通过并确认清理。
 - 注册表 hive 操作 fail-closed 回归（2026-12-23）：VM 注册表矩阵以管理员当前用户 SID 建立临时策略并启用 `SeBackupPrivilege`/`SeRestorePrivilege`，验证 `RegSaveKey`/`RegRestoreKey`/`RegLoadKey`/`RegReplaceKey`/`RegUnLoadKey` 均由驱动返回 `Access Denied`、策略移除后清理恢复；测试通过并确认清理。
+- 多盒并发注册表虚拟化回归（2026-12-23）：真实盒 os-test `real_box_isolates_concurrent_multibox_registry_virtualization_with_driver` 在 VM 通过，两个盒并发各 4 线程 × 15 轮创建/写值/读写/子键创建删除与共享值操作，各盒虚拟键持久化值相互隔离、跨盒键不可见、宿主 `HKLM\SOFTWARE\IsBoxRegMultibox` 保持不存在。
 - 注册表无效用户缓冲区回归（2026-12-23）：VM 注册表矩阵新增 `reg_query_key_invalid_buffer`、`reg_query_value_invalid_buffer`、`reg_query_multi_invalid_buffer`，沙盒进程以未映射用户地址调用 `NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 均由内核探测返回 `STATUS_ACCESS_VIOLATION`，驱动无崩溃且宿主不变；测试通过并确认清理。
 - TxF 事务 fail-closed 回归（2026-12-22）：真实盒 os-test `real_box_fails_closed_transactional_file_creates_with_driver` 在 VM 通过，覆盖 `CreateFileTransactedW` 对宿主已有文件与新建路径（CREATE_ALWAYS + 写入 + Commit）均返回 `ERROR_NOT_SUPPORTED`、宿主与沙盒读视图保持原状且不产生虚拟文件。
 - 目录墓碑标记冲突修复（2026-12-22）：真实盒 os-test `real_box_does_not_confuse_host_marker_name_with_directory_tombstone_with_driver` 在 VM 通过，覆盖宿主目录内名为 `.__isobox_dir_tombstone__` 的文件被虚拟删除后仅隐藏该文件、父目录其它文件读取与枚举不受影响；目录墓碑标记改为墓碑目录上的隐藏 ADS 流 `:$isobox_dir_tombstone`，rename/目录删除回归通过。
@@ -125,7 +126,7 @@ sc.exe delete isobox-fs
 
 - P2 剩余硬化：ACL/完整元数据保真、性能基线与更长时/恶意路径压力测试（reparse/junction、硬链接 profile 白名单与宿主 fail-closed、ADS、内存映射写入、打开写入 copy-up、时间戳/属性 copy-up、稀疏文件属性/内容与空洞分配保留、跨卷 host 路径与 rename、多盒并发隔离、oplock Level 2 与 Level 1/Batch/Filter + ack、TxF 事务 fail-closed 已通过 VM 验证）。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
-- P4 注册表虚拟化扩展：完整事务提交/回滚语义（当前按设计 fail-closed 返回 `STATUS_NOT_SUPPORTED`）、多用户注册表并发压力与其余 API/畸形指针矩阵（`NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 未映射输出缓冲已在 VM 验证由内核探测返回 `STATUS_ACCESS_VIOLATION`；`KEY_INFORMATION` class 0–9 已处理，class 9 返回系统不支持的原始状态；hive load/save/restore/replace/unload 对策略 SID 已显式 fail-closed）。
+- P4 注册表虚拟化扩展：完整事务提交/回滚语义（当前按设计 fail-closed 返回 `STATUS_NOT_SUPPORTED`）、更长时多用户注册表并发压力与其余 API/畸形指针矩阵（`NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 未映射输出缓冲已在 VM 验证由内核探测返回 `STATUS_ACCESS_VIOLATION`；`KEY_INFORMATION` class 0–9 已处理，class 9 返回系统不支持的原始状态；hive load/save/restore/replace/unload 对策略 SID 已显式 fail-closed；多盒并发虚拟键隔离已验证）。
 - P5 ICMP callout 加固：更长时多盒策略并发更新/高频 ping 压力、入站/非 echo ICMP 语义扩展（当前不承诺；多盒基础并发更新隔离已通过 VM 验证）。
 - 文件虚拟化：ACL/完整元数据保真（HIDDEN/SYSTEM 属性与时间戳已验证；ACL/所有权不复制，虚拟文件使用盒虚拟目录继承 ACL）、更长时/恶意路径压力、性能基线；正式 EV/WHQL/Attestation 签名与发布安装器待完成。
 

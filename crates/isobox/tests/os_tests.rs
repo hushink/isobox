@@ -6097,3 +6097,118 @@ fn network_policy_isolates_multibox_icmp_under_concurrent_updates_with_driver() 
     api.delete_box(&rec_b.id).unwrap();
     guard_b.disarm();
 }
+
+#[test]
+fn real_box_isolates_concurrent_multibox_registry_virtualization_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec_a = api.create_box("virt-regmultibox-a", &policy).unwrap();
+    let mut guard_a = BoxGuard::new(&api, rec_a.id.clone());
+    let rec_b = api.create_box("virt-regmultibox-b", &policy).unwrap();
+    let mut guard_b = BoxGuard::new(&api, rec_b.id.clone());
+    let sid_a = lookup_account_sid(rec_a.id.as_str()).unwrap();
+    let sid_b = lookup_account_sid(rec_b.id.as_str()).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-regmultibox-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    for sid in [&sid_a, &sid_b] {
+        isobox::helper_ops::acl_grant_sid(&stage, sid, MappingAccess::ReadOnly).unwrap();
+        isobox::helper_ops::acl_grant_sid(&probe_exe, sid, MappingAccess::ReadOnly).unwrap();
+    }
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid_a, MappingAccess::ReadOnly)
+            .unwrap();
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid_b, MappingAccess::ReadOnly)
+            .unwrap();
+    }
+
+    let profile_a = api.store().layout().profile_dir(&rec_a.id);
+    let profile_b = api.store().layout().profile_dir(&rec_b.id);
+    let spec_a = StartSpec::new(&probe_exe).args(format!(
+        "reg-burst \"A\" \"{}\"",
+        profile_a.join("reg-burst.txt").display()
+    ));
+    let spec_b = StartSpec::new(&probe_exe).args(format!(
+        "reg-burst \"B\" \"{}\"",
+        profile_b.join("reg-burst.txt").display()
+    ));
+    let session_a = api.start_session(&rec_a.id, &spec_a).unwrap();
+    let session_b = api.start_session(&rec_b.id, &spec_b).unwrap();
+    session_a.wait();
+    session_b.wait();
+    assert_eq!(
+        std::fs::read_to_string(profile_a.join("reg-burst.txt"))
+            .unwrap_or_default()
+            .trim(),
+        "ok"
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile_b.join("reg-burst.txt"))
+            .unwrap_or_default()
+            .trim(),
+        "ok"
+    );
+
+    let read_reg = |id: &BoxId, profile: &Path, name: &str, out: &str| -> String {
+        let out_path = profile.join(out);
+        let _ = std::fs::remove_file(&out_path);
+        let spec = StartSpec::new(&probe_exe).args(format!(
+            "reg-get \"{}\" \"{}\"",
+            name,
+            out_path.display()
+        ));
+        api.start_session(id, &spec).unwrap().wait();
+        std::fs::read_to_string(&out_path)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    assert_eq!(read_reg(&rec_a.id, &profile_a, "Persist", "a-persist.txt"), "A");
+    assert_eq!(read_reg(&rec_b.id, &profile_b, "Persist", "b-persist.txt"), "B");
+    assert_eq!(read_reg(&rec_a.id, &profile_a, "Only-A", "a-only.txt"), "A");
+    assert_eq!(read_reg(&rec_b.id, &profile_b, "Only-B", "b-only.txt"), "B");
+    assert!(read_reg(&rec_a.id, &profile_a, "Only-B", "a-cross.txt").starts_with("err="));
+    assert!(read_reg(&rec_b.id, &profile_b, "Only-A", "b-cross.txt").starts_with("err="));
+    let host_query = std::process::Command::new("reg")
+        .args(["query", r"HKLM\SOFTWARE\IsBoxRegMultibox"])
+        .status()
+        .unwrap();
+    assert!(!host_query.success(), "host registry must remain untouched");
+
+    println!("SUMMARY|real-box-multibox-registry|ok");
+    api.delete_box(&rec_a.id).unwrap();
+    guard_a.disarm();
+    api.delete_box(&rec_b.id).unwrap();
+    guard_b.disarm();
+}
