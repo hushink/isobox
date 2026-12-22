@@ -1344,9 +1344,10 @@ unsafe fn reg_pre_query_key(argument2: PVOID) -> NTSTATUS {
             complete_buffer(info.KeyInformation, info.Length, info.ResultLength, &data)
         };
     }
-    if info.KeyInformationClass == KEY_BASIC_INFORMATION
-        || info.KeyInformationClass == KEY_NODE_INFORMATION_CLASS
-    {
+    if matches!(
+        info.KeyInformationClass,
+        KEY_BASIC_INFORMATION | KEY_NODE_INFORMATION_CLASS | 5..=9
+    ) {
         let class = info.KeyInformationClass;
         let host_hidden = key_tombstoned(&ctx.tombstone_native);
         let host_buf = if host_hidden {
@@ -1354,10 +1355,14 @@ unsafe fn reg_pre_query_key(argument2: PVOID) -> NTSTATUS {
         } else {
             unsafe { query_key_at(&ctx.host_native, class) }.ok()
         };
-        let Some(data) =
-            host_buf.or_else(|| unsafe { query_key_at(&ctx.virtual_native, class) }.ok())
-        else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+        let data = match host_buf {
+            Some(data) => Ok(data),
+            None => unsafe { query_key_at(&ctx.virtual_native, class) },
+        };
+        let data = match data {
+            Ok(data) => data,
+            Err(status) if class >= 5 => return status,
+            Err(_) => return STATUS_OBJECT_NAME_NOT_FOUND,
         };
         return unsafe {
             complete_buffer(info.KeyInformation, info.Length, info.ResultLength, &data)
