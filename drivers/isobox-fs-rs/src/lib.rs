@@ -1287,8 +1287,18 @@ unsafe fn copy_dir_contents(
     host_path: &[u16],
     virtual_instance: flt::PFLT_INSTANCE,
     virtual_path: &[u16],
+    tombstone_path: &[u16],
 ) -> Result<(), NTSTATUS> {
-    unsafe { copy_dir_contents_at(host_instance, host_path, virtual_instance, virtual_path, 0) }
+    unsafe {
+        copy_dir_contents_at(
+            host_instance,
+            host_path,
+            virtual_instance,
+            virtual_path,
+            tombstone_path,
+            0,
+        )
+    }
 }
 
 unsafe fn copy_dir_contents_at(
@@ -1296,6 +1306,7 @@ unsafe fn copy_dir_contents_at(
     host_path: &[u16],
     virtual_instance: flt::PFLT_INSTANCE,
     virtual_path: &[u16],
+    tombstone_path: &[u16],
     depth: u32,
 ) -> Result<(), NTSTATUS> {
     if depth >= MAX_COPY_DIR_DEPTH {
@@ -1334,15 +1345,33 @@ unsafe fn copy_dir_contents_at(
         let Some(virtual_child) = host_child_path(virtual_path, &name) else {
             return Err(STATUS_INVALID_PARAMETER);
         };
+        let Some(tombstone_child) = host_child_path(tombstone_path, &name) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        match unsafe { tombstone_kind_at(virtual_instance, &tombstone_child) } {
+            Ok(Some(_)) => continue,
+            Ok(None) => {}
+            Err(status) => return Err(status),
+        }
+        let virtual_kind = match unsafe { probe_kind(virtual_instance, &virtual_child) } {
+            Ok(kind) => kind,
+            Err(status) => return Err(status),
+        };
         let is_dir = match unsafe { probe_kind(host_instance, &host_child) } {
             Ok(Some(kind)) => kind,
             Ok(None) => continue,
             Err(status) => return Err(status),
         };
         if is_dir {
-            let status = unsafe { ensure_directory(virtual_instance, &virtual_child) };
-            if status < 0 {
-                return Err(status);
+            match virtual_kind {
+                Some(false) => continue,
+                Some(true) => {}
+                None => {
+                    let status = unsafe { ensure_directory(virtual_instance, &virtual_child) };
+                    if status < 0 {
+                        return Err(status);
+                    }
+                }
             }
             unsafe {
                 copy_dir_contents_at(
@@ -1350,10 +1379,14 @@ unsafe fn copy_dir_contents_at(
                     &host_child,
                     virtual_instance,
                     &virtual_child,
+                    &tombstone_child,
                     depth + 1,
                 )?
             };
         } else {
+            if virtual_kind.is_some() {
+                continue;
+            }
             unsafe {
                 copy_file_contents(
                     host_instance,
@@ -1883,9 +1916,28 @@ unsafe fn handle_virtual_rename(
         }
         if tombstone_kind.is_some() {
             let copied = if src_is_dir {
-                unsafe { copy_dir_contents(host_instance, src_host_nt, box_instance, src_virtual_nt) }
+                unsafe {
+                    copy_dir_contents(
+                        host_instance,
+                        src_host_nt,
+                        box_instance,
+                        src_virtual_nt,
+                        src_tombstone_nt,
+                    )
+                }
+            } else if pending.is_some_and(|state| state.created_virtual)
+                && unsafe { virtual_file_is_empty(box_instance, src_virtual_nt) }
+            {
+                unsafe {
+                    copy_file_contents(
+                        host_instance,
+                        src_host_nt,
+                        box_instance,
+                        src_virtual_nt,
+                    )
+                }
             } else {
-                unsafe { copy_file_contents(host_instance, src_host_nt, box_instance, src_virtual_nt) }
+                Ok(())
             };
             if let Err(status) = copied {
                 return status;
