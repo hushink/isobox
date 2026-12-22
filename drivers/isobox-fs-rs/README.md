@@ -10,7 +10,7 @@
 - 驱动安装/卸载与版本校验由 helper 完成：以 helper 同级的 `isobox-fs.sys` 为源（校验普通非 reparse 文件与路径不可被普通用户写入），通过 SCM 注册 `isobox-fs` 服务（`FSFilter Activity Monitor`、依赖 `FltMgr`、altitude 370000），复制到 `System32\drivers` 后启动并查询版本；启用 `virtualization.files` 时自动确保驱动运行；服务运行中镜像不一致拒绝静默升级；`--uninstall-driver` 停止并删除服务与镜像。
 - 策略按调用方二进制 SID 匹配；`IRP_MJ_CREATE` pre 回调实现 **deny 策略**：识别写类 create，把策略路径经 `FltGetVolumeFromName`/`FltGetVolumeName` 转为 NT 设备路径，允许盒 profile 与读写映射、拒绝未映射/盒内部/只读映射/系统关键路径的写与删除。
 - `virtualize` 策略（`files` 且非 `deny_writes`）：
-  - 未映射写入重定向到 `<box_dir>\virtual\<Drive>\...`（经 `IoReplaceFileObjectName` + `STATUS_REPARSE`），并按需创建虚拟父目录；盒内部/只读映射仍拒绝，profile/读写映射直通；打开已有宿主文件写入（`FILE_OPEN`/`FILE_OPEN_IF`）时先 copy-up 宿主内容及 `FileBasicInformation`（时间戳/属性）再重定向；宿主稀疏文件（`FILE_ATTRIBUTE_SPARSE_FILE`）copy-up 后通过 `FltFsControlFile(FSCTL_SET_SPARSE)` 在虚拟文件上恢复稀疏属性，并按块跳过全零区间（显式偏移写非零块 + `FileEndOfFileInformation`），保留稀疏空洞不占虚拟存储空间；ADS 写入前先按需 copy-up 宿主基础文件内容，ADS 创建/覆盖/删除均在虚拟层完成，宿主不变；
+  - 未映射写入重定向到 `<box_dir>\virtual\<Drive>\...`（经 `IoReplaceFileObjectName` + `STATUS_REPARSE`），并按需创建虚拟父目录；盒内部/只读映射仍拒绝，profile/读写映射直通；打开已有宿主文件写入（`FILE_OPEN`/`FILE_OPEN_IF`）时先 copy-up 宿主内容及 `FileBasicInformation`（时间戳/属性）再重定向；copy-up 通过 `FltQuerySecurityObject` 读取宿主 OWNER/GROUP/DACL，构造自相对保护 DACL（保留宿主 ACE 并在最前注入沙盒 SID 的 `FILE_ALL_ACCESS` ACE）后经 `FltSetSecurityObject` 写入虚拟文件（宿主 OWNER/GROUP 若因沙盒令牌权限不足则回退保留虚拟默认值，DACL 失败则 copy-up 失败）；宿主稀疏文件（`FILE_ATTRIBUTE_SPARSE_FILE`）copy-up 后通过 `FltFsControlFile(FSCTL_SET_SPARSE)` 在虚拟文件上恢复稀疏属性，并按块跳过全零区间（显式偏移写非零块 + `FileEndOfFileInformation`），保留稀疏空洞不占虚拟存储空间；ADS 写入前先按需 copy-up 宿主基础文件内容，ADS 创建/覆盖/删除均在虚拟层完成，宿主不变；
   - 未映射读取：虚拟文件优先 → 墓碑隐藏（`STATUS_OBJECT_NAME_NOT_FOUND`）→ 宿主回退；
   - 未映射删除：删除虚拟副本；若宿主存在同名文件则创建 `<box_dir>\virtual\.tombstones\<Drive>\...` 墓碑，宿主文件保持不变；
   - 虚拟存储路径内部 I/O 使用直通白名单，避免自身重定向递归；规范化名称查询失败时回退 `FLT_FILE_NAME_OPENED`（支持宿主父目录尚不存在的深层新路径）；
@@ -77,6 +77,7 @@
 - Oplock 回归（2026-12-22）：真实盒 os-test `real_box_virtualizes_oplock_level2_on_redirected_file_with_driver` 在 VM 通过，覆盖重定向虚拟文件句柄请求 `FSCTL_REQUEST_OPLOCK_LEVEL_2`（OVERLAPPED 异步 pending）、另一写入句柄修改触发 break 完成事件、写入落在虚拟层且宿主文件不变。
 - Legacy oplock 级别回归（2026-12-23）：真实盒 os-test `real_box_virtualizes_legacy_oplock_levels_with_ack_with_driver` 在 VM 通过，覆盖虚拟文件句柄请求 `FSCTL_REQUEST_OPLOCK_LEVEL_1`/`FSCTL_REQUEST_BATCH_OPLOCK`/`FSCTL_REQUEST_FILTER_OPLOCK`（OVERLAPPED 异步 pending）、另一写入句柄触发 break、`FSCTL_OPLOCK_BREAK_ACKNOWLEDGE` 确认后触发打开完成、宿主文件不变。
 - 宿主属性 copy-up 回归（2026-12-22）：真实盒 os-test `real_box_preserves_hidden_and_system_attributes_on_copyup_with_driver` 在 VM 通过，覆盖宿主 `HIDDEN|SYSTEM` 属性文件打开写入 copy-up 后虚拟层保留属性与宿主原内容基线、宿主文件属性/内容不变。
+- 宿主 DACL copy-up 回归（2026-12-23）：真实盒 os-test `real_box_copies_host_dacl_on_copyup_and_grants_sandbox_access_with_driver` 在 VM 通过，覆盖宿主受限 ACL 文件打开写入 copy-up 后虚拟文件保留宿主全部 ACE 并在首部注入沙盒 SID full-control ACE（沙盒可写入）、宿主 DACL 与内容不变；copy-up/ADS/稀疏/rename 合并回归通过。
 - 多盒 ICMP 并发策略回归（2026-12-23）：真实盒 os-test `network_policy_isolates_multibox_icmp_under_concurrent_updates_with_driver` 在 VM 通过，两个盒并行线程并发更新各自 ICMP 策略（deny-all / allow-all）后同时 ping `127.0.0.1`，结果为 A 阻断、B 放行且互不影响，随后交换策略再次验证。
 - ICMP 非 echo 语义回归（2026-12-23）：`isobox-driver-core` 新增 `is_policy_icmp_v4/v6` 主体类型分类测试（echo/router solicitation/timestamp/information/address mask 与 ICMPv6 node information query 受策略约束，错误/应答/ND/MLD 放行），驱动 callout 使用该分类；真实盒 os-test `raw_non_echo_icmp_queries_are_denied_for_standard_sandbox_with_driver` 验证标准沙盒账户 raw ICMP timestamp 请求无论 allow-all/deny-all 均由 Windows 返回 `WSAEACCES`（10013）。
 - 全量 Driver Verifier 复扫（2026-12-23，Standard Flags）：注册表矩阵（含 class 0/1/2/3/4 查询）、ICMP 矩阵（含预热与重载）与 22 项真实盒文件虚拟化 os-test（删除/重建/替换、rename copy-up 合并、reparse/junction 与硬链接边界、未提交 DELETE 回滚/窗口写入与目录枚举、ADS、mmap、TxF fail-closed、目录墓碑 ADS 标记、稀疏文件虚拟化/copy-up、跨卷 Q: 路径与 rename、多盒并发隔离、oplock Level 2、隐藏/系统属性 copy-up）全部通过，Verifier 记录 load 25 / unload 25，无 bugcheck；随后已 `/reset`、重启，并清理测试账号/用户目录/临时目录/测试目录/服务/驱动/证书/旧 minidump，复核无残留。
@@ -125,7 +126,7 @@ sc.exe delete isobox-fs
 
 ## 待完成
 
-- P2 剩余硬化：ACL/完整元数据保真、性能基线与更长时/恶意路径压力测试（reparse/junction、硬链接 profile 白名单与宿主 fail-closed、ADS、内存映射写入、打开写入 copy-up、时间戳/属性 copy-up、稀疏文件属性/内容与空洞分配保留、跨卷 host 路径与 rename、多盒并发隔离、oplock Level 2 与 Level 1/Batch/Filter + ack、TxF 事务 fail-closed 已通过 VM 验证）。
+- P2 剩余硬化：所有权/SACL 审计保真（需 `SeRestorePrivilege`/`SeSecurityPrivilege`；DACL 已复制并注入沙盒 ACE）、性能基线与更长时/恶意路径压力测试（reparse/junction、硬链接 profile 白名单与宿主 fail-closed、ADS、内存映射写入、打开写入 copy-up、时间戳/属性 copy-up、DACL copy-up、稀疏文件属性/内容与空洞分配保留、跨卷 host 路径与 rename、多盒并发隔离、oplock Level 2 与 Level 1/Batch/Filter + ack、TxF 事务 fail-closed 已通过 VM 验证）。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
 - P4 注册表虚拟化扩展：完整事务提交/回滚语义（当前按设计 fail-closed 返回 `STATUS_NOT_SUPPORTED`）、更长时多用户注册表并发压力与其余 API/畸形指针矩阵（`NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 未映射输出缓冲已在 VM 验证由内核探测返回 `STATUS_ACCESS_VIOLATION`；`KEY_INFORMATION` class 0–9 已处理，class 9 返回系统不支持的原始状态；hive load/save/restore/replace/unload 对策略 SID 已显式 fail-closed；多盒并发虚拟键隔离已验证）。
 - P5 ICMP callout 加固：更长时多盒策略并发更新/高频 ping 压力、入站 ICMP 过滤（Windows ICMP echo responder 属内核/System，无沙盒 SID 归属，当前不承诺；非 echo 查询类型策略主体分类已实现，标准沙盒 raw 发送由 OS 拒绝）。

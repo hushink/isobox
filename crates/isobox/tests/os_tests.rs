@@ -6214,6 +6214,162 @@ fn real_box_isolates_concurrent_multibox_registry_virtualization_with_driver() {
 }
 
 #[test]
+fn real_box_copies_host_dacl_on_copyup_and_grants_sandbox_access_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-acl-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-acl-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let icacls = std::process::Command::new("icacls")
+        .arg(&host)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-18:(OI)(CI)F",
+        ])
+        .status()
+        .unwrap();
+    assert!(icacls.success());
+    let acl_file = host.join("acl.txt");
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+    std::fs::write(&acl_file, "host-acl").unwrap();
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let setup_out = tmp.0.join("acl-host-setup.txt");
+    let status = std::process::Command::new(&source_probe)
+        .arg("dacl")
+        .arg(&acl_file)
+        .arg(&setup_out)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let host_sddl_before = std::fs::read_to_string(&setup_out).unwrap().trim().to_string();
+    assert!(
+        host_sddl_before.contains("D:") && host_sddl_before.contains(&sid),
+        "host SDDL: {host_sddl_before}"
+    );
+
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-acl-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    assert_eq!(
+        action(
+            format!(
+                "open-write \"{}\" \"PATCH\" \"{}\"",
+                acl_file.display(),
+                profile.join("acl-open-write.txt").display()
+            ),
+            "acl-open-write.txt",
+        ),
+        "ok"
+    );
+    assert_eq!(
+        read_sandbox(&acl_file, "acl-read.txt").as_deref(),
+        Some("PATCHacl")
+    );
+    let virtual_sddl = action(
+        format!(
+            "dacl \"{}\" \"{}\"",
+            acl_file.display(),
+            profile.join("acl-virtual.txt").display()
+        ),
+        "acl-virtual.txt",
+    );
+    let host_aces: Vec<&str> = host_sddl_before
+        .split('(')
+        .skip(1)
+        .filter_map(|part| part.split(')').next())
+        .collect();
+    assert!(!host_aces.is_empty(), "host SDDL: {host_sddl_before}");
+    for ace in &host_aces {
+        assert!(
+            virtual_sddl.contains(ace),
+            "virtual SDDL missing host ACE {ace}: host={host_sddl_before} virtual={virtual_sddl}"
+        );
+    }
+    assert_ne!(virtual_sddl, host_sddl_before);
+    assert!(virtual_sddl.contains(&sid), "virtual SDDL: {virtual_sddl}");
+    let host_check = tmp.0.join("acl-host-check.txt");
+    let status = std::process::Command::new(&source_probe)
+        .arg("dacl")
+        .arg(&acl_file)
+        .arg(&host_check)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(
+        std::fs::read_to_string(&host_check).unwrap().trim(),
+        host_sddl_before
+    );
+    assert_eq!(std::fs::read_to_string(&acl_file).unwrap(), "host-acl");
+
+    println!("SUMMARY|real-box-copyup-acl|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
 fn raw_non_echo_icmp_queries_are_denied_for_standard_sandbox_with_driver() {
     require_admin();
     let tmp = TempRoot::new();

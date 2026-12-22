@@ -1291,7 +1291,144 @@ unsafe fn delete_path_if_exists(
     }
 }
 
+unsafe fn copy_host_security_descriptor(
+    host_instance: flt::PFLT_INSTANCE,
+    host_object: flt::PFILE_OBJECT,
+    virtual_instance: flt::PFLT_INSTANCE,
+    virt_object: flt::PFILE_OBJECT,
+    policy: &Policy,
+) -> Result<(), NTSTATUS> {
+    if policy.sid_size == 0 || policy.sid_size > policy.sid.len() {
+        return Ok(());
+    }
+    let query_info = 0x1u32 | 0x2 | 0x4; // OWNER | GROUP | DACL
+    let mut cap = 0x1000usize;
+    let mut buffer;
+    let mut needed = 0u32;
+    loop {
+        buffer = vec![0u8; cap];
+        let status = unsafe {
+            flt::FltQuerySecurityObject(
+                host_instance,
+                host_object,
+                query_info,
+                buffer.as_mut_ptr() as *mut c_void,
+                cap as u32,
+                &mut needed,
+            )
+        };
+        if status >= 0 {
+            break;
+        }
+        if status == wdk_sys::STATUS_BUFFER_TOO_SMALL || needed as usize > cap {
+            let next = (needed as usize).max(cap.saturating_mul(2));
+            if next > 0x10000 {
+                return Ok(());
+            }
+            cap = next;
+            continue;
+        }
+        return Ok(());
+    }
+    let len = if needed > 0 && (needed as usize) <= buffer.len() {
+        needed as usize
+    } else {
+        buffer.len()
+    };
+    let bytes = &buffer[..len];
+    if bytes.len() < 20 || bytes[0] != 1 {
+        return Ok(());
+    }
+    let control = u16::from_le_bytes([bytes[2], bytes[3]]);
+    if control & 0x8000 == 0 {
+        return Ok(());
+    }
+    let owner_off = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let group_off = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let dacl_off = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    if dacl_off == 0 || dacl_off + 8 > bytes.len() {
+        return Ok(());
+    }
+    let dacl_bytes = &bytes[dacl_off..];
+    let acl_size = u16::from_le_bytes([dacl_bytes[2], dacl_bytes[3]]) as usize;
+    if acl_size < 8 || acl_size > dacl_bytes.len() {
+        return Ok(());
+    }
+    let old_acl = &dacl_bytes[..acl_size];
+    let old_ace_count = u16::from_le_bytes([old_acl[4], old_acl[5]]);
+    let sid = &policy.sid[..policy.sid_size];
+    let sid_padded = (sid.len() + 3) & !3;
+    let ace_size = 8 + sid_padded;
+    let new_acl_size = 8 + ace_size + (acl_size - 8);
+    if new_acl_size > u16::MAX as usize {
+        return Ok(());
+    }
+    let mut new_acl = vec![0u8; new_acl_size];
+    new_acl[0] = 2; // ACL_REVISION
+    new_acl[2..4].copy_from_slice(&(new_acl_size as u16).to_le_bytes());
+    new_acl[4..6].copy_from_slice(&(old_ace_count.wrapping_add(1)).to_le_bytes());
+    new_acl[8] = 0; // ACCESS_ALLOWED_ACE_TYPE
+    new_acl[10..12].copy_from_slice(&(ace_size as u16).to_le_bytes());
+    new_acl[12..16].copy_from_slice(&0x001F_01FFu32.to_le_bytes());
+    new_acl[16..16 + sid.len()].copy_from_slice(sid);
+    new_acl[8 + ace_size..].copy_from_slice(&old_acl[8..]);
+
+    let mut out = vec![0u8; 20];
+    out[0] = 1;
+    let new_control = 0x8000u16 | 0x0004u16 | 0x1000u16;
+    let mut sec_info = 0x4u32 | 0x8000_0000;
+    if owner_off != 0 && owner_off + 8 <= bytes.len() {
+        let count = bytes[owner_off + 1] as usize;
+        let sid_len = 8 + 4 * count;
+        if owner_off + sid_len <= bytes.len() {
+            let new_off = out.len() as u32;
+            out.extend_from_slice(&bytes[owner_off..owner_off + sid_len]);
+            out[4..8].copy_from_slice(&new_off.to_le_bytes());
+            sec_info |= 0x1;
+        }
+    }
+    if group_off != 0 && group_off + 8 <= bytes.len() {
+        let count = bytes[group_off + 1] as usize;
+        let sid_len = 8 + 4 * count;
+        if group_off + sid_len <= bytes.len() {
+            let new_off = out.len() as u32;
+            out.extend_from_slice(&bytes[group_off..group_off + sid_len]);
+            out[8..12].copy_from_slice(&new_off.to_le_bytes());
+            sec_info |= 0x2;
+        }
+    }
+    let dacl_new_off = out.len() as u32;
+    out.extend_from_slice(&new_acl);
+    out[16..20].copy_from_slice(&dacl_new_off.to_le_bytes());
+    out[2..4].copy_from_slice(&new_control.to_le_bytes());
+    let status = unsafe {
+        flt::FltSetSecurityObject(
+            virtual_instance,
+            virt_object,
+            sec_info,
+            out.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status >= 0 {
+        return Ok(());
+    }
+    let dacl_only = sec_info & (0x4 | 0x8000_0000 | 0x2000_0000);
+    let status = unsafe {
+        flt::FltSetSecurityObject(
+            virtual_instance,
+            virt_object,
+            dacl_only,
+            out.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if status < 0 {
+        return Err(status);
+    }
+    Ok(())
+}
+
 unsafe fn copy_file_contents(
+    policy: &Policy,
     host_instance: flt::PFLT_INSTANCE,
     host_path: &[u16],
     virtual_instance: flt::PFLT_INSTANCE,
@@ -1301,7 +1438,7 @@ unsafe fn copy_file_contents(
         flt_create_ex(
             host_instance,
             host_path,
-            FILE_READ_DATA | 0x0080 | SYNCHRONIZE,
+            FILE_READ_DATA | 0x0080 | 0x0002_0000 | SYNCHRONIZE,
             FILE_OPEN,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             0,
@@ -1312,7 +1449,7 @@ unsafe fn copy_file_contents(
         flt_create_ex(
             virtual_instance,
             virtual_path,
-            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | 0x0100 | SYNCHRONIZE,
+            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | 0x0100 | 0x0004_0000 | SYNCHRONIZE,
             5, // FILE_OVERWRITE_IF
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             FILE_ATTRIBUTE_NORMAL,
@@ -1488,6 +1625,19 @@ unsafe fn copy_file_contents(
             }
         }
     }
+    if result.is_ok() {
+        if let Err(status) = unsafe {
+            copy_host_security_descriptor(
+                host_instance,
+                host_object,
+                virtual_instance,
+                virt_object,
+                policy,
+            )
+        } {
+            result = Err(status);
+        }
+    }
     unsafe {
         close_dir_object(host_handle, host_object);
         close_dir_object(virt_handle, virt_object);
@@ -1547,7 +1697,7 @@ unsafe fn copy_up_host_file_if_missing(
         unsafe { flt::FltObjectDereference(box_instance as *mut c_void) };
         return Ok(());
     }
-    let copied = unsafe { copy_file_contents(host_instance, host_path, box_instance, virtual_path) };
+    let copied = unsafe { copy_file_contents(policy, host_instance, host_path, box_instance, virtual_path) };
     unsafe { flt::FltObjectDereference(box_instance as *mut c_void) };
     copied
 }
@@ -1555,6 +1705,7 @@ unsafe fn copy_up_host_file_if_missing(
 const MAX_COPY_DIR_DEPTH: u32 = 32;
 
 unsafe fn copy_dir_contents(
+    policy: &Policy,
     host_instance: flt::PFLT_INSTANCE,
     host_path: &[u16],
     virtual_instance: flt::PFLT_INSTANCE,
@@ -1563,6 +1714,7 @@ unsafe fn copy_dir_contents(
 ) -> Result<(), NTSTATUS> {
     unsafe {
         copy_dir_contents_at(
+            policy,
             host_instance,
             host_path,
             virtual_instance,
@@ -1574,6 +1726,7 @@ unsafe fn copy_dir_contents(
 }
 
 unsafe fn copy_dir_contents_at(
+    policy: &Policy,
     host_instance: flt::PFLT_INSTANCE,
     host_path: &[u16],
     virtual_instance: flt::PFLT_INSTANCE,
@@ -1647,6 +1800,7 @@ unsafe fn copy_dir_contents_at(
             }
             unsafe {
                 copy_dir_contents_at(
+                    policy,
                     host_instance,
                     &host_child,
                     virtual_instance,
@@ -1661,6 +1815,7 @@ unsafe fn copy_dir_contents_at(
             }
             unsafe {
                 copy_file_contents(
+                    policy,
                     host_instance,
                     &host_child,
                     virtual_instance,
@@ -2190,6 +2345,7 @@ unsafe fn handle_virtual_rename(
             let copied = if src_is_dir {
                 unsafe {
                     copy_dir_contents(
+                        policy,
                         host_instance,
                         src_host_nt,
                         box_instance,
@@ -2202,6 +2358,7 @@ unsafe fn handle_virtual_rename(
             {
                 unsafe {
                     copy_file_contents(
+                        policy,
                         host_instance,
                         src_host_nt,
                         box_instance,

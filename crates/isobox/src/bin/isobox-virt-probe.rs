@@ -143,6 +143,24 @@ unsafe extern "system" {
     fn RegDeleteValueW(hkey: *mut c_void, name: *const u16) -> i32;
     fn RegDeleteKeyW(hkey: *mut c_void, subkey: *const u16) -> i32;
     fn RegCloseKey(hkey: *mut c_void) -> i32;
+    fn GetNamedSecurityInfoW(
+        object_name: *const u16,
+        object_type: u32,
+        security_info: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        security_descriptor: *mut *mut c_void,
+    ) -> u32;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        security_descriptor: *mut c_void,
+        revision: u32,
+        security_info: u32,
+        string: *mut *mut u16,
+        string_len: *mut u32,
+    ) -> i32;
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
 }
 
 const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
@@ -607,6 +625,65 @@ fn run(args: &[String]) -> std::io::Result<()> {
             let text = match result {
                 Ok(text) => text,
                 Err(e) => format!("err={}", e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, text)
+        }
+        [mode, target, out] if mode == "dacl" => {
+            let path_w = to_wide(target);
+            let mut owner = std::ptr::null_mut();
+            let mut group = std::ptr::null_mut();
+            let mut dacl = std::ptr::null_mut();
+            let mut sacl = std::ptr::null_mut();
+            let mut sd = std::ptr::null_mut();
+            let rc = unsafe {
+                GetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    1, // SE_FILE_OBJECT
+                    7, // OWNER | GROUP | DACL
+                    &mut owner,
+                    &mut group,
+                    &mut dacl,
+                    &mut sacl,
+                    &mut sd,
+                )
+            };
+            let text = if rc != 0 {
+                format!("err={rc}")
+            } else {
+                let mut wide = std::ptr::null_mut();
+                let mut len = 0u32;
+                let ok = unsafe {
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                        sd,
+                        1, // SDDL_REVISION_1
+                        7,
+                        &mut wide,
+                        &mut len,
+                    )
+                };
+                let text = if ok == 0 || wide.is_null() {
+                    format!(
+                        "err={}",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                    )
+                } else {
+                    let mut units = Vec::new();
+                    let mut index = 0usize;
+                    loop {
+                        let unit = unsafe { *wide.add(index) };
+                        if unit == 0 {
+                            break;
+                        }
+                        units.push(unit);
+                        index += 1;
+                    }
+                    String::from_utf16_lossy(&units)
+                };
+                if !wide.is_null() {
+                    unsafe { LocalFree(wide as *mut c_void) };
+                }
+                unsafe { LocalFree(sd) };
+                text
             };
             fs::write(out, text)
         }

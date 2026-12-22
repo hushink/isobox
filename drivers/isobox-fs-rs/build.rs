@@ -60,6 +60,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .allowlist_function("FltQueryDirectoryFile")
         .allowlist_function("FltReadFile")
         .allowlist_function("FltQueryInformationFile")
+        .allowlist_function("FltQuerySecurityObject")
+        .allowlist_function("FltSetSecurityObject")
         .allowlist_function("FltWriteFile")
         .allowlist_function("FltFsControlFile")
         .allowlist_function("FltSetInformationFile")
