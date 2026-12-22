@@ -532,6 +532,168 @@ fn run(args: &[String]) -> std::io::Result<()> {
             };
             fs::write(out, text)
         }
+        [mode, level, target, out] if mode == "oplock-legacy" => {
+            let request_code = match level.as_str() {
+                "l1" => 0x0009_0000u32,
+                "batch" => 0x0009_0008u32,
+                "filter" => 0x0009_005Cu32,
+                _ => 0,
+            };
+            let result = (|| -> Result<(), String> {
+                if request_code == 0 {
+                    return Err("level".to_string());
+                }
+                let path_w = to_wide(target);
+                let access = if level == "filter" {
+                    0x80 | 0x0010_0000 // FILE_READ_ATTRIBUTES | SYNCHRONIZE
+                } else {
+                    0xC000_0000 // GENERIC_READ | GENERIC_WRITE
+                };
+                let handle = unsafe {
+                    CreateFileW(
+                        path_w.as_ptr(),
+                        access,
+                        7,
+                        std::ptr::null(),
+                        3,
+                        0x4000_0000, // FILE_FLAG_OVERLAPPED
+                        std::ptr::null_mut(),
+                    )
+                };
+                if handle == (-1isize as *mut c_void) {
+                    return Err(format!(
+                        "open={}",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                    ));
+                }
+                let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+                let ack_event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+                if event.is_null() || ack_event.is_null() {
+                    unsafe {
+                        CloseHandle(event);
+                        CloseHandle(ack_event);
+                        CloseHandle(handle);
+                    }
+                    return Err("event".to_string());
+                }
+                let mut overlapped = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    event,
+                };
+                let mut returned = 0u32;
+                let request = unsafe {
+                    DeviceIoControl(
+                        handle,
+                        request_code,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        &mut overlapped as *mut Overlapped as *mut c_void,
+                    )
+                };
+                let request_error =
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                if request == 0 && request_error != 997 {
+                    unsafe {
+                        CloseHandle(event);
+                        CloseHandle(ack_event);
+                        CloseHandle(handle);
+                    }
+                    return Err(format!("oplock={request_error}"));
+                }
+                let target_owned = target.to_string();
+                let trigger = std::thread::spawn(move || -> Result<(), String> {
+                    let path_w = to_wide(&target_owned);
+                    let trigger = unsafe {
+                        CreateFileW(
+                            path_w.as_ptr(),
+                            0xC000_0000,
+                            7,
+                            std::ptr::null(),
+                            3,
+                            0,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if trigger == (-1isize as *mut c_void) {
+                        return Err(format!(
+                            "trigger={}",
+                            std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                        ));
+                    }
+                    unsafe { CloseHandle(trigger) };
+                    Ok(())
+                });
+                let wait = unsafe { WaitForSingleObject(event, 3000) };
+                if wait != 0 {
+                    unsafe {
+                        CloseHandle(event);
+                        CloseHandle(ack_event);
+                        CloseHandle(handle);
+                    }
+                    let _ = trigger.join();
+                    return Err(format!("wait={wait}"));
+                }
+                if request == 0 {
+                    let mut transferred = 0u32;
+                    let _ = unsafe {
+                        GetOverlappedResult(handle, &mut overlapped, &mut transferred, 0)
+                    };
+                }
+                let mut ack_overlapped = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    event: ack_event,
+                };
+                let ack = unsafe {
+                    DeviceIoControl(
+                        handle,
+                        0x0009_000C, // FSCTL_OPLOCK_BREAK_ACKNOWLEDGE
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut returned,
+                        &mut ack_overlapped as *mut Overlapped as *mut c_void,
+                    )
+                };
+                if ack == 0 {
+                    let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                    if error != 997 {
+                        unsafe {
+                            CloseHandle(event);
+                            CloseHandle(ack_event);
+                            CloseHandle(handle);
+                        }
+                        let _ = trigger.join();
+                        return Err(format!("ack={error}"));
+                    }
+                }
+                let trigger_result = trigger
+                    .join()
+                    .map_err(|_| "trigger-panic".to_string())?;
+                unsafe {
+                    CloseHandle(event);
+                    CloseHandle(ack_event);
+                    CloseHandle(handle);
+                }
+                trigger_result
+            })();
+            fs::write(
+                out,
+                match result {
+                    Ok(()) => "ok".to_string(),
+                    Err(message) => format!("err:{message}"),
+                },
+            )
+        }
         [mode, target, out] if mode == "oplock-l2" => {
             let result = (|| -> Result<(), String> {
                 let path_w = to_wide(target);
