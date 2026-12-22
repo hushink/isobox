@@ -4341,3 +4341,154 @@ fn real_box_virtualizes_memory_mapped_writes_with_driver() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_allows_profile_hardlinks_but_blocks_host_links_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-hardlink-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-hardlink-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let host_file = host.join("host.txt");
+    std::fs::write(&host_file, "host-secret").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadWrite).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-hardlink-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let profile_src = profile.join("link-src.txt");
+    let profile_dst = profile.join("link-dst.txt");
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    assert_eq!(
+        action(
+            format!(
+                "create-write \"{}\" \"linked-original\" \"{}\"",
+                profile_src.display(),
+                profile.join("create-src.txt").display()
+            ),
+            "create-src.txt"
+        ),
+        "ok"
+    );
+    let result = action(
+        format!(
+            "hardlink \"{}\" \"{}\" \"{}\"",
+            profile_dst.display(),
+            profile_src.display(),
+            profile.join("profile-link-result.txt").display()
+        ),
+        "profile-link-result.txt",
+    );
+    assert_eq!(result, "ok", "hardlinks inside the box profile must be allowed");
+    assert_eq!(
+        read_sandbox(&profile_dst, "read-link-dst.txt").as_deref(),
+        Some("linked-original")
+    );
+    assert_eq!(
+        action(
+            format!(
+                "create-write \"{}\" \"linked-edit\" \"{}\"",
+                profile_dst.display(),
+                profile.join("edit-link-dst.txt").display()
+            ),
+            "edit-link-dst.txt"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        read_sandbox(&profile_src, "read-link-src-after-edit.txt").as_deref(),
+        Some("linked-edit")
+    );
+
+    let host_link = profile.join("host-link.txt");
+    let result = action(
+        format!(
+            "hardlink \"{}\" \"{}\" \"{}\"",
+            host_link.display(),
+            host_file.display(),
+            profile.join("host-link-result.txt").display()
+        ),
+        "host-link-result.txt",
+    );
+    assert_ne!(result, "ok", "hardlink to host file outside profile must be rejected");
+    assert!(!host_link.exists());
+    assert_eq!(std::fs::read_to_string(&host_file).unwrap(), "host-secret");
+
+    let outside_link = host.join("outside-link.txt");
+    let result = action(
+        format!(
+            "hardlink \"{}\" \"{}\" \"{}\"",
+            outside_link.display(),
+            profile_src.display(),
+            profile.join("outside-link-result.txt").display()
+        ),
+        "outside-link-result.txt",
+    );
+    assert_ne!(result, "ok", "hardlink into host path outside profile must be rejected");
+    assert!(!outside_link.exists());
+
+    println!("SUMMARY|real-box-hardlink-profile|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

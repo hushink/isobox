@@ -2436,6 +2436,60 @@ unsafe fn handle_virtual_rename_request(
     unsafe { complete_status(data, status) }
 }
 
+unsafe fn handle_link_request(
+    data: flt::PFLT_CALLBACK_DATA,
+    policy: &Policy,
+    flt_objects: flt::PCFLT_RELATED_OBJECTS,
+    class: u32,
+    info_buffer: *const c_void,
+    info_len: u32,
+) -> flt::FLT_PREOP_CALLBACK_STATUS {
+    let no_callback = flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
+    if class != FILE_LINK_INFORMATION_CLASS && class != FILE_LINK_INFORMATION_EX_CLASS {
+        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    }
+    let Some((_, root, target_raw)) =
+        (unsafe { parse_rename_info(info_buffer, info_len, class) })
+    else {
+        return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
+    };
+    let (instance, file_object) = unsafe { ((*flt_objects).Instance, (*flt_objects).FileObject) };
+    if instance.is_null() || file_object.is_null() {
+        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    }
+    let Some(source_resolved) =
+        (unsafe { resolve_file_object_path(policy, instance, file_object) })
+    else {
+        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    };
+    if !precreate::path_within(&policy.profile_dir_dos, &source_resolved.dos_path) {
+        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    }
+    let target_resolved = if root.is_null() {
+        resolve_host_path(policy, target_raw)
+    } else {
+        match unsafe { resolve_root_handle_path(policy, root) } {
+            Some(root_resolved) => {
+                let mut joined = root_resolved.nt_path.clone();
+                while joined.len() > 1 && joined.last() == Some(&(b'\\' as u16)) {
+                    joined.pop();
+                }
+                joined.push(b'\\' as u16);
+                joined.extend_from_slice(target_raw);
+                resolve_host_path(policy, &joined)
+            }
+            None => None,
+        }
+    };
+    let Some(target_resolved) = target_resolved else {
+        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    };
+    if !precreate::path_within(&policy.profile_dir_dos, &target_resolved.dos_path) {
+        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    }
+    no_callback
+}
+
 unsafe extern "C" fn isobox_pre_set_info(
     data: flt::PFLT_CALLBACK_DATA,
     flt_objects: flt::PCFLT_RELATED_OBJECTS,
@@ -2486,7 +2540,9 @@ unsafe extern "C" fn isobox_pre_set_info(
         return no_callback;
     }
     if is_link {
-        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+        return unsafe {
+            handle_link_request(data, &policy, flt_objects, class, info_buffer, info_len)
+        };
     }
     if (policy.flags & wire::WIRE_FLAG_DENY_WRITES) != 0 {
         return no_callback;
