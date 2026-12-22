@@ -55,6 +55,7 @@ const KEY_VALUE_BASIC_INFORMATION: i32 = 0;
 const KEY_VALUE_FULL_INFORMATION: i32 = 1;
 const KEY_BASIC_INFORMATION: i32 = 0;
 const KEY_FULL_INFORMATION: i32 = 2;
+const KEY_NAME_INFORMATION_CLASS: i32 = 3;
 
 const REG_ALTITUDE: [u16; 6] = [
     b'3' as u16, b'7' as u16, b'0' as u16, b'0' as u16, b'0' as u16, b'0' as u16,
@@ -294,7 +295,7 @@ fn host_dos_to_native(host_dos: &[u16]) -> Option<Vec<u16>> {
     if host_dos.len() > 4 && host_dos[4] != b'\\' as u16 {
         return None;
     }
-    let mut out: Vec<u16> = b"\\Registry\\Machine".iter().map(|&b| b as u16).collect();
+    let mut out: Vec<u16> = b"\\REGISTRY\\MACHINE".iter().map(|&b| b as u16).collect();
     out.extend_from_slice(&host_dos[4..]);
     Some(out)
 }
@@ -731,7 +732,7 @@ unsafe fn write_result_length(ptr: PULONG, value: u32) {
     if ptr.is_null() {
         return;
     }
-    if is_user_previous_mode() {
+    if is_user_previous_mode() && (ptr as usize) < 0x0000_8000_0000_0000usize {
         unsafe { ProbeForWrite(ptr as *mut c_void, 4, 1) };
     }
     unsafe { *ptr = value };
@@ -1314,10 +1315,21 @@ unsafe fn reg_pre_query_key(argument2: PVOID) -> NTSTATUS {
     if ctx_ptr.is_null() {
         return STATUS_SUCCESS;
     }
+    let ctx = unsafe { &*ctx_ptr };
+    if info.KeyInformationClass == KEY_NAME_INFORMATION_CLASS {
+        let name_bytes = ctx.host_native.len() * 2;
+        let mut data = Vec::with_capacity(4 + name_bytes);
+        data.extend_from_slice(&(name_bytes as u32).to_le_bytes());
+        for &unit in &ctx.host_native {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        return unsafe {
+            complete_buffer(info.KeyInformation, info.Length, info.ResultLength, &data)
+        };
+    }
     if info.KeyInformationClass != KEY_FULL_INFORMATION {
         return STATUS_SUCCESS;
     }
-    let ctx = unsafe { &*ctx_ptr };
     let host_hidden = key_tombstoned(&ctx.tombstone_native);
     let host_buf = if host_hidden {
         None
