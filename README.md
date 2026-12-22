@@ -1,96 +1,354 @@
 # isobox
 
-UI 无关的 Windows 高隔离沙盒库（v1）。思路参考 Sandboxie-Plus，但隔离边界完全建立在 Windows 原生安全机制上：每个沙盒对应一个独立的本地标准用户账户，配合 Job Object、WFP 网络过滤、NTFS ACL 与 DPAPI 凭据保护实现强制隔离。库本身不包含任何 UI，未来界面项目可直接依赖本项目。
+isobox 是一个 UI 无关的 Windows 高隔离沙盒库，面向需要把不可信程序运行在受控环境中的桌面应用与系统开发者，通过独立沙盒账户、Job Object、WFP 网络策略和 Rust 内核 minifilter 驱动实现进程、文件、注册表与 ICMP 隔离。
+
+从源码构建主工作区和签名驱动，把 `isobox-helper.exe` 与签名后的 `isobox-fs.sys` 放进同一个仅管理员可写的目录，然后在策略中启用 `[virtualization] files = true`。首次以该策略启动会话（或显式调用 `Isobox::ensure_driver()`）时，helper 会自动确保驱动已安装、运行并通过版本握手。
 
 ## 特性
 
-- **每盒独立账户**：`ibx_<12位hex>` 标准用户账户，随机 32 位密码由 DPAPI（CurrentUser）加密存入盒元数据；盒内 profile 目录随盒存储、可快照/回滚。
-- **会话**：`CreateProcessWithLogonW(LOGON_WITH_PROFILE)` 启动；Job Object 托管整棵进程树（kill-on-close、内存/CPU/进程数限制、UI 限制默认阻断剪贴板读写与跨进程窗口句柄）；每盒同时仅允许一个活动会话（OS 文件锁）；宿主环境仅按白名单透传系统级变量，沙盒身份/家目录变量指向盒账户与盒 profile，策略 `env` 可覆盖。
-- **文件映射**：显式只读/读写映射（按账户授 ACL；只读映射用显式 DENY 保证不可写）；支持"自动只读映射 exe 所在目录"；已授予映射记录在 `grants.json`，下次会话与删盒时差量回收。
-- **注册表映射**：显式 `HKLM` 键只读/读写映射（按沙盒账户 SID 修改键 DACL；只读在组/继承权限可写时加显式 DENY 覆盖；授权记录在 `registry_grants.json`，下次会话差量回收，删盒时回收）。
-- **网络策略**：出站默认放行、`deny-all`、IPv4/IPv6 CIDR 与精确域名白名单（域名在应用策略/会话启动时解析为 A/AAAA 地址并落实为 WFP `ALE_AUTH_CONNECT` 按账户 SID 过滤；解析失败 fail-closed，需重新应用以刷新 IP）。入站通过 `network.inbound` 配置：默认 `allow-all`，支持 `deny-all` 与 IPv4/IPv6 CIDR 白名单（按远端地址在 `ALE_AUTH_RECV_ACCEPT` 过滤沙盒监听进程的连接）。ICMP echo 出站由 v2 内核驱动 WFP callout 按沙盒 SID 与同一策略（含解析后的域名 IP）过滤，支持 `deny-all`/CIDR 白名单/`allow-all`（IPv4 与 IPv6）；驱动不可用时保留 v1 行为（TCP/UDP 过滤生效、ICMP 不拦截）并通过 helper 响应告警与 `PolicyWarning` 事件明确报告降级。
-- **快照与导出**：命名快照 / 恢复 / 重置 / 导出到显式宿主路径；不跟随 reparse point（Windows profile 遗留 junction 安全跳过）；恢复先复制到 staging 并保留原 profile DACL 后再原子交换，失败保留现有数据；元数据/策略/授权记录原子写；创建/删除/恢复/重置要求无活动会话，导出支持会话运行中执行（逐级句柄校验最终路径仍在盒 profile 内）。
-- **事件流**：内存多订阅者事件（序列号 + 时间戳）：盒/快照生命周期、会话、进程 spawn/exit、策略变更、策略降级告警（`PolicyWarning`）。
-- **提权辅助程序**：`isobox-helper.exe` 以 UAC 按需启动，固定命令集，命名管道 + nonce + 同用户调用方校验；拒绝从当前普通用户可写路径提权；高层操作通过 `Batch` 合并为单次提权调用（建盒/起会话/删盒/策略应用各一次 UAC，建盒失败也在同一次调用内回滚）。
-- **C ABI**：`crates/isobox/include/isobox.h` + `src/c_abi.rs`（产出 `isobox.dll` 导入库与静态库）；opaque handle、UTF-8 C 字符串、TOML 策略入参、JSON 结果/事件出参、错误字符串出参（`isobox_string_free` 释放）；覆盖开盒/盒 CRUD/策略/快照/重置/导出/会话控制/事件订阅轮询；FFI 边界捕获 panic。
+- **按盒隔离的身份与进程树**：每个沙盒对应独立本地标准用户账户（`ibx_` 加 12 位小写十六进制），随机密码经 DPAPI 保护；会话通过 `CreateProcessWithLogonW` 启动并由 Job Object 托管整棵进程树，支持内存、CPU 速率、进程数限制与剪贴板/窗口句柄限制，每盒同时只允许一个活动会话。
+- **不透明文件与注册表虚拟化**：启用 `virtualization.files` 后，未显式映射的文件写入/删除重定向到盒内 `<box_dir>\virtual`，注册表写入/删除重定向到沙盒账户 HKCU 下的 `\Software\IsoboxVirtual`；读与枚举按虚拟层优先并回退宿主，宿主文件与注册表保持不变。copy-up 保留文件内容、时间戳、基本属性和 DACL（注入沙盒账户访问 ACE），稀疏文件保留空洞；可用 `strategy` 改为 `deny` 直接拒绝未映射写/删。
+- **按沙盒 SID 的网络与 ICMP 策略**：WFP 按沙盒账户 SID 过滤出站/入站 TCP/UDP（`allow-all`、`deny-all`、IPv4/IPv6 CIDR 与精确域名白名单）；内核驱动在出站传输层过滤策略约束的 ICMP 查询报文，与 TCP/UDP 使用同一份网络策略。
+- **快照、导出与事件流**：支持命名快照、恢复、重置以及导出到宿主目录（导出可在会话运行中执行）；内存事件流覆盖盒/快照生命周期、会话、进程退出、策略变更与策略降级告警（`PolicyWarning`）。
+- **提权 helper 与 C ABI**：`isobox-helper.exe` 按需通过 UAC 提权，固定命令集经命名管道执行并把一次高层操作合并为一次提权；`crates/isobox` 同时产出 Rust 库、C ABI 共享库/静态库和 `isobox.h` 头文件。
 
-## 仓库结构
+## 项目结构
 
-```
-crates/isobox/          主库（lib）+ src/bin/isobox-helper.rs
-  include/isobox.h      C ABI 头文件
-  src/c_abi.rs          C ABI 导出（opaque handle、JSON/TOML 编组）
-  src/policy.rs         策略模型（TOML 序列化、校验）
-  src/mapping.rs        映射校验与有效映射计算
-  src/registry.rs       注册表映射键校验与去重
-  src/store.rs          盒定义/凭据/映射授权记录持久化
-  src/api.rs            Isobox 门面编排
-  src/snapshot.rs       快照/恢复/重置/导出
-  src/event.rs          事件模型与 EventHub
-  src/helper.rs         helper 协议与 HelperClient trait
-  src/elevated_helper.rs 真实 UAC 提权客户端
-  src/helper_ops.rs     特权操作（账户/ACL/WFP/删除/引导登录迁移 profile）
-  src/platform/         Windows 原语（加密/DPAPI、命名管道、Job、会话、环境块、进程）
-docs/design.md          设计共识
-```
+| 路径 | 作用 |
+| --- | --- |
+| `crates/isobox/` | 主库、`isobox-helper.exe`、C ABI（`include/isobox.h`）、示例与测试 |
+| `drivers/isobox-fs-rs/` | Rust WDM minifilter 驱动与构建脚本 `build.ps1` |
+| `drivers/isobox-driver-core/` | 驱动共享的 `no_std` 协议、路径路由、策略与 ICMP 判定核心 |
+| `drivers/isobox-fs/` | 旧 C 原型，仅作参考 |
+| `docs/` | 设计共识与 v2 内核隔离评审文档 |
+| `.github/workflows/ci.yml` | 宿主机格式、Clippy 与单元测试 CI（不构建驱动） |
 
-## 构建与测试
+## 环境要求
+
+- **操作系统**：Windows 10 1809+ x64 或 Windows 11 x64；不支持非 Windows 平台。
+- **主工作区**：Rust 1.95+（edition 2024）。
+- **驱动构建**：已安装 WDK（包含 `km\fltKernel.h`、`fltMgr.lib`、`wdmsec.lib`、`fwpkclnt.lib`）、MSVC x64 工具链、LibClang（`bindgen` 需要，例如 LLVM 或 Visual Studio 的 Clang 组件，并设置好 `LIBCLANG_PATH`）、nightly Rust（`drivers/isobox-fs-rs/rust-toolchain.toml` 固定为 `nightly`）和 PowerShell 7（`pwsh`）。
+- **驱动签名**：需要 Windows SDK 的 `signtool.exe`。测试签名仅用于开启测试签名的隔离 VM；生产环境需要使用受信任的内核代码签名证书。
+- **运行权限**：安装驱动、创建账户、修改 ACL 与 WFP 规则需要本机管理员权限，由 helper 通过 UAC 按需获取。
+
+## 构建主工作区
+
+`drivers/` 被排除在根 Cargo workspace 之外，因此主库与驱动分开构建。在仓库根目录执行：
 
 ```powershell
-cargo build --workspace                     # 产出 isobox.dll/.dll.lib/.lib 与 isobox-helper.exe
-cargo test -p isobox                        # 纯逻辑单元测试（无需管理员）
+cargo build --workspace --release
 ```
 
-真实 OS 集成测试需要管理员终端（会创建并清理真实账户/目录，非管理员直接报错不跳过）：
+产物位于 `target\release\`：
+
+| 产物 | 用途 |
+| --- | --- |
+| `isobox.dll` | C ABI 动态库 |
+| `isobox.dll.lib` | `isobox.dll` 的导入库 |
+| `isobox.lib` | C ABI 静态库 |
+| `isobox-helper.exe` | 提权辅助程序，需与签名后的 `isobox-fs.sys` 一起部署 |
+
+Rust 宿主也可以直接通过 path 依赖使用 `rlib`：
+
+```toml
+[dependencies]
+isobox = { path = "path/to/isobox/crates/isobox" }
+```
+
+## 编译并签名驱动
+
+### 编译
+
+需要已安装 WDK。在仓库根目录执行：
+
+```powershell
+pwsh -NoProfile -File drivers/isobox-fs-rs/build.ps1 -Configuration Release
+```
+
+构建产物为 `drivers\isobox-fs-rs\build\isobox-fs.sys`。脚本会查找 `C:\Program Files (x86)\Windows Kits\10\Include` 下最新包含 `km\fltKernel.h` 的 WDK 版本，在 `target\wdk-compat` 下建立兼容头文件/库目录并设置 `WDKContentRoot`，随后在该驱动目录运行 `cargo build --release`，再把生成的 `isobox_fs.dll` 复制为 `build\isobox-fs.sys`。加 `-Configuration Debug` 可构建 Debug 版本，输出位置不变。
+
+驱动使用独立的 nightly 工具链且不纳入根 workspace 或托管 CI；共享的纯逻辑核心测试在宿主机运行：
+
+```powershell
+Push-Location drivers/isobox-fs-rs
+cargo test --manifest-path ..\isobox-driver-core\Cargo.toml
+Pop-Location
+```
+
+### 签名
+
+生产环境必须使用受 Windows 信任的内核代码签名证书签名；当前仓库不包含正式签名证书、签名后的驱动二进制或安装器。测试签名仅用于隔离的测试 VM：
+
+1. 在测试 VM 中开启测试签名并重启（Hyper-V Gen2 需先关闭 Secure Boot）：
+
+   ```powershell
+   bcdedit /set testsigning on
+   ```
+
+2. 用测试证书签名驱动：
+
+   ```powershell
+   signtool.exe sign /fd sha256 /f <测试证书.pfx> /p <测试证书密码> drivers\isobox-fs-rs\build\isobox-fs.sys
+   ```
+
+3. 在测试 VM 的管理员终端中，把测试证书导入 `LocalMachine\Root` 与 `LocalMachine\TrustedPublisher`，使 Windows 内核加载器信任该签名：
+
+   ```powershell
+   Import-Certificate -FilePath <测试证书.cer> -CertStoreLocation Cert:\LocalMachine\Root
+   certutil.exe -addstore -f TrustedPublisher <测试证书.cer>
+   ```
+
+如果还没有测试证书，可以在隔离 VM 中生成一个 Code Signing 证书：
+
+```powershell
+$password = ConvertTo-SecureString 'change-me' -AsPlainText -Force
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -KeyExportPolicy Exportable -Subject 'CN=IsoboxTestDriver' -CertStoreLocation Cert:\CurrentUser\My
+Export-PfxCertificate -Cert $cert -FilePath C:\isobox-test.pfx -Password $password
+Export-Certificate -Cert $cert -FilePath C:\isobox-test.cer
+```
+
+不要把测试签名驱动加载到开发主机或生产机器；Windows 只会在启用测试签名的测试环境中接受这类签名。
+
+## 与 isobox 配合部署
+
+### 组件关系
+
+- `isobox-helper.exe`：由宿主库通过 UAC 按需启动，每次只执行一个固定命令或 `Batch`，无常驻服务。它负责账户、ACL、WFP 和内核驱动的安装/卸载。
+- `isobox-fs.sys`：必须与 `isobox-helper.exe` 位于同一目录。helper 从自身所在目录读取该文件作为驱动源，校验它是非重解析点的普通文件，且路径不可被普通用户写入，然后通过 SCM 安装并启动。
+- 宿主库（Rust `Isobox` 或 C ABI）：通过命名管道调用 helper；启用文件虚拟化时，helper 再通过驱动控制设备 `\\.\IsoboxControl` 下发按沙盒 SID 匹配的策略。
+
+```text
+宿主应用（isobox / C ABI）
+  │  UAC 按需启动 + 命名管道
+  ▼
+isobox-helper.exe（管理员）
+  │  同级 isobox-fs.sys → SCM 安装/启动 → 版本握手
+  ▼
+isobox-fs.sys（\\.\IsoboxControl）
+  └─ 文件/注册表虚拟化策略 + ICMP 出站策略（按 SID）
+```
+
+### 部署目录与 helper 定位
+
+把 helper 和已签名的驱动放入同一个仅管理员可写的目录，例如：
+
+```powershell
+# 管理员 PowerShell；示例目录为 C:\Program Files\isobox
+New-Item -ItemType Directory -Force 'C:\Program Files\isobox'
+Copy-Item target\release\isobox-helper.exe 'C:\Program Files\isobox\'
+Copy-Item drivers\isobox-fs-rs\build\isobox-fs.sys 'C:\Program Files\isobox\'
+```
+
+宿主应用查找 helper 的规则如下：
+
+1. 如果设置了环境变量 `ISOBOX_HELPER`，使用该绝对路径（非绝对路径会被拒绝）。
+2. 否则使用宿主可执行文件同级的 `isobox-helper.exe`。
+
+helper 文件及其父目录如果当前普通用户可写，库会拒绝提权并报错。开发时宿主编译产物位于 `target\debug`（普通用户可写）时，请把 helper 和驱动部署到受保护目录，并设置 `ISOBOX_HELPER` 指向该 helper：
+
+```powershell
+$env:ISOBOX_HELPER = 'C:\Program Files\isobox\isobox-helper.exe'
+```
+
+### 安装、升级与卸载驱动
+
+推荐由 isobox 通过 helper 自动管理驱动：
+
+- **安装/启动**：调用 `Isobox::ensure_driver()` 会显式校验同级 `isobox-fs.sys`、安装或更新服务并做版本握手；首次以 `virtualization.files = true` 的策略调用 `start_session` 时，helper 也会先查询已加载驱动的协议版本，若不可用则从同级 `isobox-fs.sys` 自动安装。
+- **服务配置**：helper 注册并校验 `isobox-fs` 服务（文件系统驱动、按需启动、`FSFilter Activity Monitor` 组、依赖 `FltMgr`、实例 `Altitude = 370000`），把镜像复制到 `%SystemRoot%\System32\drivers\isobox-fs.sys`，启动后通过 `\\.\IsoboxControl` 做版本握手（文件/注册表虚拟化协议 v2、ICMP 协议 v1）。
+- **升级**：驱动服务运行中且磁盘镜像与 helper 同级源文件不一致时，helper 拒绝静默覆盖并要求先停止旧驱动；升级后再次安装即可。
+- **卸载**：调用 `Isobox::uninstall_driver()`，helper 停止并删除 `isobox-fs` 服务及 `%SystemRoot%\System32\drivers\isobox-fs.sys`。
+
+C ABI 没有单独的驱动安装/卸载函数；使用包含 `[virtualization] files = true` 的 TOML 策略创建盒后，首次 `isobox_start_session` 会在 helper 内自动确保驱动已安装并运行。
+
+### 策略如何下发到驱动
+
+调用 `start_session` 时，策略在同一会话生命周期内冻结，helper 在一次提权调用内完成：
+
+1. 按有效文件映射和注册表映射设置/回收 ACL；
+2. 应用 WFP 网络规则（TCP/UDP 及可用的 ICMP 策略）；
+3. 若启用 `virtualization.files`，确认驱动运行，创建 `<box_dir>\virtual` 并只向沙盒账户授予继承访问权限，再把沙盒 SID、盒目录、profile、文件/注册表映射和 `strategy` 通过驱动控制设备下发。
+
+驱动按进程主令牌 SID 匹配这些策略。显式读写映射和盒 profile 保持直通，只读映射与盒内部文件拒绝写入；未映射的写入/删除按 `strategy` 虚拟化到盒内或直接拒绝。删除沙盒时，helper 回收映射 ACL 与 WFP 规则，并向驱动发送 `REMOVE_BOX` 清除该盒策略，随后删除盒目录和沙盒账户。
+
+### 驱动不可用时的行为
+
+| 情况 | 行为 |
+| --- | --- |
+| `virtualization.files = true`，但驱动缺失、安装失败或版本不匹配 | `start_session` 失败关闭，不启动沙盒进程 |
+| 未启用文件虚拟化，且网络策略要求限制 ICMP，但驱动不可用 | 保留 WFP TCP/UDP 过滤，helper 返回降级警告并发布 `PolicyWarning` 事件 |
+| 驱动拒绝请求或协议版本不匹配 | 策略应用失败 |
+| helper 同级驱动源缺失、是重解析点/非普通文件，或路径可被普通用户写入 | 安装被拒绝并返回诊断信息 |
+| 驱动未签名或证书不被当前系统信任 | SCM 启动服务失败，安装返回错误 |
+
+### 手动装载驱动（仅驱动调试）
+
+不经过 helper、直接验证驱动时，可在开启了测试签名的专用 VM 管理员终端执行：
+
+```powershell
+Copy-Item .\isobox-fs.sys "$env:SystemRoot\System32\drivers\isobox-fs.sys"
+sc.exe create isobox-fs type= filesys start= demand binPath= "\SystemRoot\System32\drivers\isobox-fs.sys"
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\isobox-fs" /v DependOnService /t REG_MULTI_SZ /d FltMgr /f
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\isobox-fs" /v Group /t REG_SZ /d "FSFilter Activity Monitor" /f
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\isobox-fs\Instances" /v DefaultInstance /t REG_SZ /d "isobox-fs Instance" /f
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\isobox-fs\Instances\isobox-fs Instance" /v Altitude /t REG_SZ /d "370000" /f
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\isobox-fs\Instances\isobox-fs Instance" /v Flags /t REG_DWORD /d 0 /f
+sc.exe start isobox-fs
+fltmc filters
+```
+
+停止并清理手动安装的驱动：
+
+```powershell
+sc.exe stop isobox-fs
+sc.exe delete isobox-fs
+Remove-Item "$env:SystemRoot\System32\drivers\isobox-fs.sys"
+```
+
+## 快速开始
+
+以下 Rust 示例在已部署 helper 与签名驱动的环境中运行。宿主可执行文件需要从受保护目录运行，或在启动前设置 `ISOBOX_HELPER` 指向受保护目录中的 helper。
+
+```rust
+use isobox::{Isobox, Policy, StartSpec, VirtualizationPolicy, WriteStrategy};
+
+fn main() -> Result<(), isobox::IsoboxError> {
+    let api = Isobox::new(r"C:\isobox-sandboxes")?;
+    let events = api.subscribe();
+
+    // 显式安装/启动/校验驱动；省略时，首次以 files = true 启动会话也会自动完成。
+    api.ensure_driver()?;
+
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("Demo", &policy)?;
+    println!("box: {}", rec.id);
+
+    if let Ok(event) = events.try_recv() {
+        println!("event: {:?}", event);
+    }
+
+    let session = api.start_session(
+        &rec.id,
+        &StartSpec::new(r"C:\Windows\System32\notepad.exe"),
+    )?;
+    println!("session pid: {}", session.pid());
+    session.wait();
+
+    api.create_snapshot(&rec.id, "clean")?;
+    api.delete_box(&rec.id)?;
+    Ok(())
+}
+```
+
+成功时会先打印盒 ID，例如 `box: ibx_0123456789ab`，随后是事件和会话 PID，例如 `session pid: 12345`。`Isobox::open_default()` 使用 `%LOCALAPPDATA%\isobox` 作为盒存储根目录。
+
+## 策略配置
+
+策略可以用 Rust 的 `Policy` 构造，也可以直接以 TOML 传给 C ABI。一个启用虚拟化、显式映射和网络白名单的示例：
+
+```toml
+auto_read_only_exe_dir = true
+
+[virtualization]
+files = true
+strategy = "virtualize"
+
+[network]
+mode = "allow-list"
+cidrs = ["127.0.0.1/32"]
+domains = ["example.com"]
+
+[network.inbound]
+mode = "deny-all"
+
+[[mappings]]
+host_path = 'C:\Shared\ReadOnly'
+access = "read-only"
+
+[[registry_mappings]]
+key = 'HKLM\SOFTWARE\Vendor\App'
+access = "read-write"
+```
+
+主要配置项与默认值：
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `mappings` | `[]` | 显式宿主路径映射，数组项为 `host_path` 与 `access`（`read-only`/`read-write`） |
+| `registry_mappings` | `[]` | 显式 `HKLM` 键映射，数组项为 `key` 与 `access` |
+| `auto_read_only_exe_dir` | `true` | 自动把被启动可执行文件所在目录作为只读映射 |
+| `virtualization.files` | `false` | 启用内核驱动文件与注册表透明虚拟化 |
+| `virtualization.strategy` | `"virtualize"` | `"virtualize"` 重定向未映射写/删；`"deny"` 拒绝未映射写/删 |
+| `network.mode` | `"allow-all"` | 出站模式：`"allow-all"`、`"deny-all"`、`"allow-list"` |
+| `network.cidrs` / `network.domains` | `[]` | 仅用于出站 `allow-list`；域名在应用策略时解析为 A/AAAA 地址，解析失败则整体失败 |
+| `network.inbound.mode` / `network.inbound.cidrs` | `"allow-all"` / `[]` | 入站 TCP/UDP 连接按远端 CIDR 过滤，不支持域名 |
+| `limits.memory_bytes` / `cpu_rate_percent` / `max_processes` | 未设置 | Job 资源限制；内存和进程数须大于 0，CPU 速率范围为 1–100 |
+| `env` | `{}` | 覆盖或追加注入沙盒的环境变量 |
+| `ui_restrictions.block_clipboard_read` / `block_clipboard_write` / `block_handles` | `true` | Job UI 限制，可逐项关闭 |
+
+会话启动时会冻结当前策略，运行中调用 `save_policy` 只持久化修改，新策略在下一次启动会话时生效。显式文件/注册表映射遵循只读写拒绝、读写直通的语义；虚拟化策略不会改变显式映射的优先级。
+
+## C ABI 与事件
+
+C 宿主使用 `crates/isobox/include/isobox.h`，链接 `isobox.dll.lib`（动态库）或 `isobox.lib`（静态库），helper 定位规则与 Rust 库相同。运行时需要部署 `isobox-helper.exe` 与签名后的 `isobox-fs.sys`；使用动态库时同时部署 `isobox.dll`。所有字符串为 UTF-8，策略以 TOML 字符串传入，结果与事件以 JSON 返回，返回的字符串用 `isobox_string_free` 释放。
+
+Rust 侧通过 `api.subscribe()` 获得 `std::sync::mpsc::Receiver<Event>`。事件流不落盘；除盒/快照/会话/进程/策略事件外，驱动不可用导致 ICMP 限制未完全执行时会发布 `PolicyWarning` 事件。快照、恢复、重置和导出使用 `create_snapshot`、`restore_snapshot`、`reset_data`、`export` 等 `Isobox` 方法，具体签名见 [`crates/isobox/src/api.rs`](crates/isobox/src/api.rs)。
+
+## 文档
+
+- [docs/design.md](docs/design.md)：v1 设计共识、盒目录布局、helper 权限模型与事件语义。
+- [docs/v2-kernel-isolation.md](docs/v2-kernel-isolation.md)：v2 文件/注册表虚拟化、ICMP callout 与驱动架构评审。
+- [drivers/isobox-fs-rs/README.md](drivers/isobox-fs-rs/README.md)：驱动实现细节与手动加载说明。
+- [crates/isobox/include/isobox.h](crates/isobox/include/isobox.h)：C ABI 完整声明。
+- [crates/isobox/examples/elevate_smoke.rs](crates/isobox/examples/elevate_smoke.rs)：交互式 UAC 提权冒烟示例。
+
+## 开发与测试
+
+宿主机格式、Clippy（包含 `os-tests` 目标编译）与单元测试：
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy -p isobox --all-targets --features os-tests -- -D warnings
+cargo test -p isobox
+```
+
+驱动共享核心的宿主机测试：
+
+```powershell
+Push-Location drivers/isobox-fs-rs
+cargo test --manifest-path ..\isobox-driver-core\Cargo.toml
+Pop-Location
+```
+
+真实操作系统集成测试必须在**管理员终端**运行，会创建并清理真实本地账户、用户目录与临时目录，非管理员会直接报错而不会跳过：
 
 ```powershell
 cargo test -p isobox --features os-tests --test os_tests -- --test-threads=1
 ```
 
-交互式 UAC 提权冒烟（手动，可选）：把 `isobox-helper.exe` 放到仅管理员可写目录（如 `C:\Program Files\isobox-smoke\`），在**非提权**终端运行：
+其中依赖内核驱动的测试（包括带 `_with_driver` 后缀的用例和驱动安装/卸载用例）只能在已开启测试签名的专用 VM 中运行：把签名后的 `isobox-fs.sys` 与 `isobox-helper.exe` 放在同一个仅管理员可写的目录，并通过 `ISOBOX_HELPER`（以及需要时 `ISOBOX_VIRT_PROBE`）指向测试用的 helper 与 `isobox-virt-probe.exe`。不要在普通开发主机或生产机器上加载测试签名驱动；普通开发主机没有测试签名驱动时，只运行不依赖驱动的用例。CI 只在 `windows-latest` 上运行格式检查、Clippy 和宿主机单元测试，不构建或加载驱动。
+
+交互式 UAC 提权冒烟：把 `isobox-helper.exe` 放入仅管理员可写目录（例如 `C:\Program Files\isobox-smoke\`），在非提权终端运行：
 
 ```powershell
 $env:ISOBOX_HELPER = 'C:\Program Files\isobox-smoke\isobox-helper.exe'
 cargo run -p isobox --example elevate_smoke
 ```
 
-## 快速使用
+## 兼容性与已知限制
 
-```rust
-use isobox::{Isobox, Policy, StartSpec};
-
-fn main() -> Result<(), isobox::IsoboxError> {
-    // 生产：helper 位于宿主 exe 同级目录或 ISOBOX_HELPER 指定路径，
-    // 且该路径必须对当前普通用户不可写（如 Program Files）。
-    let api = Isobox::new(r"D:\sandboxes")?; // 或 Isobox::open_default()（%LOCALAPPDATA%\isobox）
-    let events = api.subscribe();
-
-    let rec = api.create_box("浏览器沙盒", &Policy::default())?;
-    let session = api.start_session(
-        &rec.id,
-        &StartSpec::new(r"C:\Windows\System32\notepad.exe"),
-    )?;
-    session.wait();
-
-    api.create_snapshot(&rec.id, "clean")?;
-    api.export(&rec.id, std::path::Path::new("Documents"), std::path::Path::new(r"D:\out"))?;
-    api.delete_box(&rec.id)?;
-    let _ = events;
-    Ok(())
-}
-```
-
-部署要求：`isobox-helper.exe` 需与宿主可执行文件放在同一目录（或通过 `ISOBOX_HELPER` 指定绝对路径）。库在提权前会校验 helper 文件及其目录不可被当前普通用户写入，否则拒绝启动提权。
-
-## v1 范围与限制
-
-- 仅 Windows（开发验证于 Windows 11 x64；目标 Win10 1809+ x64）。
-- GUI 程序直接显示在当前交互桌面；同桌面下无法阻断截屏（文档告知）。
-- WFP 网络策略按沙盒账户 SID 过滤出站套接字流量（TCP/UDP 等），入站按远端地址在 `ALE_AUTH_RECV_ACCEPT` 过滤沙盒监听进程。ICMP 查询请求（v4 echo/router solicitation/timestamp/information/address mask，v6 echo/node information query）由 v2 内核驱动在 `FWPM_LAYER_OUTBOUND_TRANSPORT_V4/V6` 的 WFP callout 按 SID 与同一出站策略过滤（v4/v6 `deny-all`、CIDR/域名白名单、`allow-all`；回环同样适用；错误/应答/ND 放行，标准沙盒 raw ICMP 发送由 OS 拒绝）；限制：驱动加载时预热已有进程 PID->SID 缓存并由进程创建/退出回调维护，入站 ICMP 与非 echo ICMP 不在过滤承诺内；驱动不可用时保留 v1 行为（TCP/UDP 过滤继续生效、ICMP 不拦截）并发布 `PolicyWarning` 事件/helper warning。
-- 注册表显式映射仅支持 `HKLM`/`HKEY_LOCAL_MACHINE` 键的 ACL 授权（不支持 HKCU，沙盒内属于沙盒账户自己的 hive）；未映射键仍遵循系统默认 ACL（例如 `HKLM\SOFTWARE` 下 Users 默认只读）。映射在每次会话启动时按冻结策略落实/回收。v2 评审已确认：注册表透明重定向为必做项（按 `docs/v2-kernel-isolation.md` P4 实现）。
-- 内核驱动（v2）随主程序强制安装（评审确认），Rust 版 minifilter 位于 `drivers/isobox-fs-rs/`（共享 `no_std` 核心 `drivers/isobox-driver-core/`；已实现控制设备/策略表/协议 v2 解析/deny pre-create 回调，并已在 Hyper-V Windows 10 19044 测试签名 VM 中验证 deny 策略与 virtualize 写重定向/读回退/删除墓碑/虚拟父目录/完整目录枚举合并（虚拟+宿主合并、墓碑与通配符过滤、single-entry 跨查询）、文件与目录 rename（宿主 copy-up 合并虚拟覆盖/墓碑、保留重建文件与目录、源墓碑、虚拟目录目标、`SL_OPEN_TARGET_DIRECTORY`）、目录删除墓碑/祖先隐藏与删除后重建/替换冲突/失败 rename 回滚边界语义、未提交 DELETE 打开关闭回滚与窗口期宿主视图回退（读取/目录枚举回退，窗口期写入先 copy-up 宿主内容基线）、打开写入/ADS copy-up 与时间戳保留、稀疏文件虚拟化及宿主稀疏文件 copy-up 属性/空洞未分配布局保留、非盒卷（临时 VHD Q:）宿主路径虚拟化/删除/rename copy-up 合并及跨卷 rename 目标父目录重定向、多盒并发虚拟写隔离压力测试、多盒并发注册表虚拟化隔离测试、虚拟文件 oplock Level 2 与 Level 1/Batch/Filter + break ack 验证、宿主 HIDDEN/SYSTEM 属性与 DACL copy-up 保留验证、长路径/穿越/200 轮 soak 性能基线、多盒 ICMP 并发策略更新隔离/压力与 Windows Firewall 第三方 WFP 共存、内存映射写入虚拟化、junction 写入虚拟化与硬链接 profile 白名单/宿主拒绝边界、TxF 事务创建 fail-closed、目录墓碑改为隐藏 ADS 流标记避免宿主同名文件误判（2026-12-22），且在 Driver Verifier Standard Flags 下重跑通过无 bugcheck（含 rename/目录删除新增路径与 name provider 回调；2026-12-23 全量矩阵复扫注册表/ICMP 与 29 项 os-test，覆盖 DACL copy-up、长路径/穿越/soak、非 echo ICMP、多盒压力与防火墙共存，load 32 / unload 32 无 bugcheck）；helper 自动安装/启动/卸载驱动（同级 `isobox-fs.sys` 路径校验、SCM 服务配置、`0x0022A010` 版本握手，运行中镜像不一致拒绝静默升级），启用虚拟化时创建 `<box_dir>\virtual` 并授予沙盒账户继承 ACL，真实盒 os-test 已在 VM 通过（虚拟写/读回退/删除墓碑/宿主不变/删盒清理、rename/目录删除）；P4 注册表透明虚拟化已通过 VM 测试矩阵（虚拟存储位于沙盒 HKCU `\Software\IsoboxVirtual`，支持创建/打开重定向、读写/枚举合并、`RegQueryInfoKey`/`KEY_CACHED_INFORMATION` 合并计数、`NtQueryKey` 键名查询返回宿主原生路径及 class 0/1 基本/节点信息、class 5–9 标志/虚拟化/句柄标签/信任/层信息合并、`QueryMultipleValueKey` 合并读取、`RegRenameKey` 宿主子树 copy-up/墓碑/冲突处理、虚拟键独立安全描述符、事务 fail-closed 与 hive load/save/restore/replace/unload fail-closed、键/值墓碑、显式映射优先、HKCU 直通与 `REMOVE_BOX` 恢复）及 Driver Verifier（load 2 / unload 2 无 bugcheck；load/save 等加固待续）；P5 ICMP WFP callout 已实现并通过 VM 测试矩阵（IPv4/IPv6 deny-all/allow-list/allow-all/REMOVE_BOX/宿主不受影响）、真实盒 os-test（helper 下发策略与域名解析、TCP/UDP 回归、无驱动降级告警）及 Driver Verifier（含卸载/重载，load 2 / unload 2 无 bugcheck）；旧 C 原型 `drivers/isobox-fs/` 保留参考）；策略 `[virtualization] files = true` 已接入 helper/驱动控制协议（`\\.\IsoboxControl` IOCTL v2），`strategy` 默认 `virtualize`（可选 `deny`），驱动缺失时启用策略使会话启动明确失败（fail-closed）。
-- 不透明重定向（文件系统/注册表虚拟化）、Windows 服务/驱动沙盒、磁盘配额等为 v2 方向，详见 [docs/design.md](docs/design.md) 与 [docs/v2-kernel-isolation.md](docs/v2-kernel-isolation.md)。
-- 已实现且经管理员 os-tests 验证：账户 provision/删除与清理、profile 盒内迁移（含跨卷根目录）、读写/只读映射与 ACL 回收（含宿主私有目录显式映射及读写/只读切换）、显式 HKLM 注册表映射（读写/只读切换、覆盖组写权限的只读拒绝、去映射回收与删盒回收）、自动只读映射 exe 目录（私有宿主目录可读、只读强制、下次会话差量回收 ACL）、策略 env 注入、沙盒身份环境变量（USERNAME/HOME/LOGONSERVER 指向盒账户与盒 profile）、WFP IPv4/IPv6 回环探测（TCP 与 UDP；allow-all / deny-all / CIDR 白名单 / 域名白名单 / 恢复 allow-all）、入站过滤（默认 allow-all / deny-all / 含与不含回环的 CIDR 白名单，宿主连入沙盒监听端口）、ICMP echo 策略（驱动在 VM 下 IPv4/IPv6 deny-all / CIDR 白名单 / allow-all / 域名解析、TCP/UDP 回归与无驱动降级告警；宿主进程不受影响）、多盒网络策略互不影响且删盒只清自身规则、文件虚拟化 rename（宿主文件/目录递归 copy-up、源墓碑、虚拟文件与虚拟目录内 rename）与目录删除（目录墓碑、祖先隐藏、空/非空目录删除语义）、helper 驱动安装/版本校验/卸载、会话级内存限制与剪贴板 UI 限制、活动会话策略冻结（运行中 `save_policy` 仅持久化、下次会话生效）、快照恢复（含恢复后 profile ACL 仍可用于新会话）、真实 profile 快照/恢复/导出/删除闭环、会话运行中导出、盒内 junction 快照拒绝与重置安全清理、`StartSpec.cwd` 工作目录、重置后重新登录（profile 重新播种且 ProfileList 保持不变）、并发盒与进程树事件（含子进程 ppid 父子关系）、宿主进程崩溃后 Job kill-on-close 终止沙盒进程树、`max_processes` 限制、Job UI 句柄限制阻断跨进程窗口标题访问、`LaunchMode::Elevate`（`ShellExecuteEx runas`）路径；真实 UAC 提权路径已在受保护 Program Files helper 下由非提权宿主手工验证完整建盒/起会话/删盒（每次高层操作一次批量 helper 调用），`examples/elevate_smoke.rs` 保留单命令冒烟；C ABI（头文件 `include/isobox.h`，DLL 导出符号、JSON/TOML 编组、错误与超时语义、快照/导出及真实建盒-会话-事件-删盒闭环）已由单元测试与管理员 os-tests 验证；沙盒标准用户无法创建 Windows 服务由管理员 os-test 验证；v2 虚拟化策略/驱动线协议与 fail-closed 降级路径由单元测试（fake driver）验证，真实内核驱动待 WDK/VM。
+- **平台与桌面**：仅支持 Windows x64；GUI 程序显示在宿主当前交互桌面，同桌面下无法阻断截屏。Job UI 限制可阻断剪贴板读写与跨进程窗口句柄，但不是完整桌面隔离。
+- **驱动签名**：仓库不提供已正式签名的驱动或安装器；正常启用了驱动签名强制/Secure Boot 的系统只接受受信任签名，测试签名仅限专用测试 VM。
+- **文件虚拟化**：启用文件策略时，TxF 事务化创建 fail-closed 返回不支持；硬链接仅在源和目标都位于盒 profile 内时允许，其他硬链接创建被拒绝。copy-up 保留内容、时间戳、基本属性、DACL（并注入沙盒账户 full-control ACE）与稀疏空洞，但不强制复制宿主 OWNER/GROUP/SACL（受沙盒令牌权限限制）。
+- **注册表虚拟化**：透明重定向覆盖 `HKLM`/`HKCR`（HKCR 归并到 `HKLM\SOFTWARE\Classes`），`HKCU` 直通沙盒账户自有 hive；显式映射只接受 `HKLM`。事务化访问以及 `RegLoadKey`/`RegUnLoadKey`/`RegRestoreKey`/`RegSaveKey`/`RegReplaceKey` 对启用策略的沙盒 SID fail-closed。
+- **ICMP 与网络**：ICMP 出站策略覆盖 IPv4 type 8/10/13/15/17 与 IPv6 type 128/139 查询报文，错误/应答/ND/MLD 放行，入站 ICMP 不按沙盒 SID 过滤；标准沙盒账户的 raw ICMP 发送由 Windows 拒绝。域名白名单在策略应用时解析，DNS 地址变化后需重新应用策略或启动新会话。
+- **驱动缺失**：启用 `virtualization.files` 的会话启动失败关闭；仅配置限制性 ICMP 策略而未启用文件虚拟化时，TCP/UDP 过滤继续生效，ICMP 限制降级并发出 `PolicyWarning`。
 
 ## 许可证
 
