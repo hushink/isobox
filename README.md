@@ -304,6 +304,7 @@ Rust 侧通过 `api.subscribe()` 获得 `std::sync::mpsc::Receiver<Event>`。事
 
 - [docs/design.md](docs/design.md)：v1 设计共识、盒目录布局、helper 权限模型与事件语义。
 - [docs/v2-kernel-isolation.md](docs/v2-kernel-isolation.md)：v2 文件/注册表虚拟化、ICMP callout 与驱动架构评审。
+- [docs/v3-capabilities.md](docs/v3-capabilities.md)：面向未来 UI 适配的 v3 库扩展能力清单与优先级。
 - [drivers/isobox-fs-rs/README.md](drivers/isobox-fs-rs/README.md)：驱动实现细节与手动加载说明。
 - [crates/isobox/include/isobox.h](crates/isobox/include/isobox.h)：C ABI 完整声明。
 - [crates/isobox/examples/elevate_smoke.rs](crates/isobox/examples/elevate_smoke.rs)：交互式 UAC 提权冒烟示例。
