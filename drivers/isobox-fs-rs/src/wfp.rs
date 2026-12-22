@@ -2,6 +2,7 @@
 //! process-PID -> SID cache used to attribute packets to sandbox accounts.
 
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -13,7 +14,8 @@ use isobox_driver_core::icmp::{self, Cidr, IcmpPolicy};
 use isobox_driver_core::sid;
 use wdk_sys::ntddk::{
     ExAllocatePool2, ExFreePool, KeAcquireSpinLockRaiseToDpc, KeGetCurrentIrql, KeInitializeSpinLock,
-    KeReleaseSpinLock, PsGetCurrentProcessId, PsSetCreateProcessNotifyRoutineEx,
+    KeReleaseSpinLock, ObfDereferenceObject, PsGetCurrentProcessId, PsLookupProcessByProcessId,
+    PsSetCreateProcessNotifyRoutineEx,
 };
 use wdk_sys::{
     HANDLE, KSPIN_LOCK, NTSTATUS, PEPROCESS, PPS_CREATE_NOTIFY_INFO, STATUS_INVALID_PARAMETER,
@@ -79,6 +81,37 @@ const RPC_C_AUTHN_WINNT: u32 = 10;
 const POOL_FLAG_NON_PAGED: u64 = 0x40;
 const PROC_TAG: u32 = u32::from_le_bytes(*b"IbxP");
 const SID_MAX_BYTES: usize = sid::SID_MAX_BYTES;
+const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC000_0004u32 as i32;
+const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+const WARMUP_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+unsafe extern "system" {
+    fn ZwQuerySystemInformation(
+        SystemInformationClass: u32,
+        SystemInformation: *mut c_void,
+        SystemInformationLength: u32,
+        ReturnLength: *mut u32,
+    ) -> NTSTATUS;
+}
+
+#[repr(C)]
+struct SystemProcessInfoHead {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private_size: i64,
+    hard_fault_count: u32,
+    number_of_threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    image_name: [u8; 16],
+    base_priority: i32,
+    _pad: u32,
+    unique_process_id: usize,
+}
+
+const _: [(); 80] = [(); core::mem::offset_of!(SystemProcessInfoHead, unique_process_id)];
 const FIELD_IP_PROTOCOL: usize = 0;
 const FIELD_IP_REMOTE_ADDRESS: usize = 3;
 const FIELD_ICMP_TYPE: usize = 4;
@@ -351,6 +384,70 @@ unsafe extern "C" fn process_notify(
         }
     } else {
         unsafe { PROCESSES.remove(pid) };
+    }
+}
+
+unsafe fn warm_up_existing_processes() {
+    if unsafe { KeGetCurrentIrql() } != wdk_sys::PASSIVE_LEVEL as u8 {
+        return;
+    }
+    let mut buffer_size = 0x20000usize;
+    while buffer_size <= WARMUP_MAX_BYTES {
+        let mut buffer = vec![0u8; buffer_size];
+        let mut needed = 0u32;
+        let status = unsafe {
+            ZwQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION_CLASS,
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer.len() as u32,
+                &mut needed,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let grown = (needed as usize).saturating_add(0x10000);
+            buffer_size = grown.max(buffer_size.saturating_mul(2));
+            continue;
+        }
+        if status < 0 {
+            return;
+        }
+        let used = if needed > 0 && (needed as usize) <= buffer.len() {
+            needed as usize
+        } else {
+            buffer.len()
+        };
+        let mut offset = 0usize;
+        while offset + size_of::<SystemProcessInfoHead>() <= used {
+            let head =
+                unsafe { &*(buffer.as_ptr().add(offset) as *const SystemProcessInfoHead) };
+            let pid = head.unique_process_id as u64;
+            if pid > 4 {
+                let mut process: PEPROCESS = null_mut();
+                let status =
+                    unsafe { PsLookupProcessByProcessId(pid as HANDLE, &mut process) };
+                if status >= 0 && !process.is_null() {
+                    let mut sid_buf = [0u8; SID_MAX_BYTES];
+                    if let Some(len) =
+                        unsafe { super::query_process_sid(process, &mut sid_buf) }
+                    {
+                        unsafe { PROCESSES.insert(pid, &sid_buf[..len]) };
+                    }
+                    unsafe { ObfDereferenceObject(process as *mut c_void) };
+                }
+            }
+            let next = head.next_entry_offset as usize;
+            if next == 0 {
+                break;
+            }
+            let Some(next_offset) = offset.checked_add(next) else {
+                break;
+            };
+            if next_offset <= offset {
+                break;
+            }
+            offset = next_offset;
+        }
+        return;
     }
 }
 
@@ -701,6 +798,7 @@ pub unsafe fn register(device: *mut c_void) -> NTSTATUS {
         return status;
     }
     PROCESS_NOTIFY_REGISTERED.store(true, Ordering::Release);
+    unsafe { warm_up_existing_processes() };
     let status = unsafe { register_callouts(device) };
     if status < 0 {
         unsafe { unregister_process_notify() };
