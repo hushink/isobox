@@ -2982,3 +2982,280 @@ fn real_box_virtualizes_rename_and_directory_delete_with_driver() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_virtualizes_delete_recreate_and_replace_semantics_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-edge-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-edge-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("recreate.txt"), "host-old").unwrap();
+    let recreated_dir = host.join("recreated-dir");
+    std::fs::create_dir_all(&recreated_dir).unwrap();
+    std::fs::write(recreated_dir.join("host-child.txt"), "host-child").unwrap();
+    std::fs::write(host.join("src2.txt"), "src2-content").unwrap();
+    std::fs::write(host.join("target2.txt"), "target2-host").unwrap();
+    std::fs::write(host.join("file-over-dir.txt"), "file-content").unwrap();
+    let target_dir = host.join("target-dir");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(target_dir.join("old.txt"), "old-target").unwrap();
+    let replace_dir_src = host.join("replace-dir-src");
+    std::fs::create_dir_all(&replace_dir_src).unwrap();
+    std::fs::write(replace_dir_src.join("src.txt"), "dir-src").unwrap();
+    let replace_dir_target = host.join("replace-dir-target");
+    std::fs::create_dir_all(&replace_dir_target).unwrap();
+    std::fs::write(replace_dir_target.join("dst.txt"), "dir-dst").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-edge-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let virtual_root = api.store().layout().box_dir(&rec.id).join("virtual");
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+    let list_sandbox = |path: &Path, out_name: &str| -> String {
+        action(
+            format!(
+                "list \"{}\" \"{}\"",
+                path.display(),
+                profile.join(out_name).display()
+            ),
+            out_name,
+        )
+    };
+    let host_rel = host.strip_prefix(r"C:\").unwrap().to_path_buf();
+    let v_rel = virtual_root.join("C").join(&host_rel);
+    let t_rel = virtual_root.join(".tombstones").join("C").join(&host_rel);
+
+    // Deleting a host file then recreating the same path shows the virtual file
+    // once and keeps the host file hidden and unchanged.
+    let recreate = host.join("recreate.txt");
+    run_probe(format!(
+        "delete-probe \"{}\" \"{}\"",
+        recreate.display(),
+        profile.join("del-recreate.txt").display()
+    ));
+    assert_eq!(
+        std::fs::read_to_string(profile.join("del-recreate.txt"))
+            .unwrap_or_default()
+            .trim(),
+        "GONE"
+    );
+    assert_eq!(std::fs::read_to_string(&recreate).unwrap(), "host-old");
+    assert!(t_rel.join("recreate.txt").exists());
+    run_probe(format!("write \"{}\" \"sandbox-new\"", recreate.display()));
+    assert_eq!(
+        read_sandbox(&recreate, "read-recreated-file.txt").as_deref(),
+        Some("sandbox-new")
+    );
+    assert_eq!(std::fs::read_to_string(&recreate).unwrap(), "host-old");
+    let listing = list_sandbox(&host, "list-after-recreate-file.txt");
+    assert_eq!(
+        listing.lines().filter(|name| *name == "recreate.txt").count(),
+        1,
+        "{listing}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(v_rel.join("recreate.txt")).unwrap(),
+        "sandbox-new"
+    );
+
+    // Recreating a deleted host directory as a virtual directory must not merge
+    // the old host directory children back into the sandbox view.
+    assert_eq!(
+        action(
+            format!(
+                "rmdir \"{}\" \"{}\"",
+                recreated_dir.display(),
+                profile.join("rmdir-recreated.txt").display()
+            ),
+            "rmdir-recreated.txt"
+        ),
+        "ok"
+    );
+    assert!(recreated_dir.join("host-child.txt").is_file());
+    assert_eq!(
+        action(
+            format!(
+                "mkdir \"{}\" \"{}\"",
+                recreated_dir.display(),
+                profile.join("mkdir-recreated.txt").display()
+            ),
+            "mkdir-recreated.txt"
+        ),
+        "ok"
+    );
+    let virt_child = recreated_dir.join("virt-child.txt");
+    run_probe(format!("write \"{}\" \"virt-child\"", virt_child.display()));
+    let dir_listing = list_sandbox(&recreated_dir, "list-recreated-dir.txt");
+    assert_eq!(dir_listing.lines().collect::<Vec<_>>(), vec!["virt-child.txt"]);
+    assert!(
+        read_sandbox(&recreated_dir.join("host-child.txt"), "read-hidden-child.txt").is_none(),
+        "host child of a recreated directory must stay hidden"
+    );
+    assert_eq!(
+        read_sandbox(&virt_child, "read-virt-child.txt").as_deref(),
+        Some("virt-child")
+    );
+    assert_eq!(
+        std::fs::read_to_string(recreated_dir.join("host-child.txt")).unwrap(),
+        "host-child"
+    );
+    assert!(!virt_child.exists());
+
+    // Replacing an existing host file with a virtual rename must override the
+    // sandbox view without modifying the host target.
+    assert_eq!(
+        action(
+            format!(
+                "rename \"{}\" \"{}\" \"{}\"",
+                host.join("src2.txt").display(),
+                host.join("target2.txt").display(),
+                profile.join("rename-replace.txt").display()
+            ),
+            "rename-replace.txt"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        read_sandbox(&host.join("target2.txt"), "read-replaced-target.txt").as_deref(),
+        Some("src2-content")
+    );
+    assert!(read_sandbox(&host.join("src2.txt"), "read-replaced-source.txt").is_none());
+    assert_eq!(
+        std::fs::read_to_string(host.join("src2.txt")).unwrap(),
+        "src2-content"
+    );
+    assert_eq!(
+        std::fs::read_to_string(host.join("target2.txt")).unwrap(),
+        "target2-host"
+    );
+    assert_eq!(
+        std::fs::read_to_string(v_rel.join("target2.txt")).unwrap(),
+        "src2-content"
+    );
+    assert!(t_rel.join("src2.txt").exists());
+    let listing = list_sandbox(&host, "list-after-replace.txt");
+    assert_eq!(
+        listing.lines().filter(|name| *name == "target2.txt").count(),
+        1,
+        "{listing}"
+    );
+
+    // Native MoveFileEx refuses replacing an existing directory with either a
+    // file or another directory; virtualization must preserve that failure.
+    let file_over_dir = host.join("file-over-dir.txt");
+    let result = action(
+        format!(
+            "rename \"{}\" \"{}\" \"{}\"",
+            file_over_dir.display(),
+            target_dir.display(),
+            profile.join("rename-file-over-dir.txt").display()
+        ),
+        "rename-file-over-dir.txt",
+    );
+    if result == "ok" {
+        eprintln!(
+            "EDGE-DBG v_target={} v_target_is_dir={} v_target_is_file={} host_target_dir={}",
+            v_rel.join("target-dir").exists(),
+            v_rel.join("target-dir").is_dir(),
+            v_rel.join("target-dir").is_file(),
+            target_dir.is_dir()
+        );
+    }
+    assert_ne!(result, "ok", "file must not replace existing directory");
+    assert_eq!(
+        read_sandbox(&file_over_dir, "read-file-over-dir-src.txt").as_deref(),
+        Some("file-content")
+    );
+    assert_eq!(
+        read_sandbox(&target_dir.join("old.txt"), "read-file-over-dir-dst.txt").as_deref(),
+        Some("old-target")
+    );
+    let result = action(
+        format!(
+            "rename \"{}\" \"{}\" \"{}\"",
+            replace_dir_src.display(),
+            replace_dir_target.display(),
+            profile.join("rename-dir-over-dir.txt").display()
+        ),
+        "rename-dir-over-dir.txt",
+    );
+    assert_ne!(result, "ok", "directory must not replace existing directory");
+    assert_eq!(
+        read_sandbox(&replace_dir_src.join("src.txt"), "read-dir-over-dir-src.txt").as_deref(),
+        Some("dir-src")
+    );
+    assert_eq!(
+        read_sandbox(
+            &replace_dir_target.join("dst.txt"),
+            "read-dir-over-dir-dst.txt"
+        )
+        .as_deref(),
+        Some("dir-dst")
+    );
+
+    println!("SUMMARY|real-box-edge-semantics|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

@@ -87,6 +87,7 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
 const FO_VOLUME_OPEN: u32 = 0x0040_0000;
 const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
+const DIR_TOMBSTONE_MARKER: &[u8] = b".__isobox_dir_tombstone__";
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
@@ -321,6 +322,79 @@ impl DirStateTable {
 }
 
 static DIR_STATES: DirStateTable = DirStateTable::new();
+
+#[derive(Clone, Copy)]
+struct DeleteOpenState {
+    virtual_is_dir: bool,
+    tombstone_is_dir: bool,
+    created_tombstone: bool,
+    created_virtual: bool,
+}
+
+fn delete_open_key(path: &[u16]) -> Vec<u16> {
+    path.iter().map(|&unit| fold_unit(unit)).collect()
+}
+
+struct DeleteOpenTable {
+    lock: UnsafeCell<KSPIN_LOCK>,
+    entries: UnsafeCell<Vec<(Vec<u16>, DeleteOpenState)>>,
+}
+
+// SAFETY: accesses to `lock` and `entries` are serialized by the spinlock.
+unsafe impl Sync for DeleteOpenTable {}
+
+impl DeleteOpenTable {
+    const fn new() -> Self {
+        Self {
+            lock: UnsafeCell::new(0),
+            entries: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    unsafe fn init(&self) {
+        unsafe { KeInitializeSpinLock(self.lock.get()) };
+    }
+
+    fn locked<R>(&self, f: impl FnOnce(&mut Vec<(Vec<u16>, DeleteOpenState)>) -> R) -> R {
+        unsafe {
+            let irql = KeAcquireSpinLockRaiseToDpc(self.lock.get());
+            let result = f(&mut *self.entries.get());
+            KeReleaseSpinLock(self.lock.get(), irql);
+            result
+        }
+    }
+
+    fn set(&self, key: Vec<u16>, state: DeleteOpenState) {
+        self.locked(|entries| {
+            if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+                entries[pos].1 = state;
+            } else {
+                if entries.len() >= 4096 {
+                    entries.remove(0);
+                }
+                entries.push((key, state));
+            }
+        });
+    }
+
+    fn remove(&self, key: &[u16]) -> Option<DeleteOpenState> {
+        self.locked(|entries| {
+            entries
+                .iter()
+                .position(|(k, _)| k.as_slice() == key)
+                .map(|pos| entries.remove(pos).1)
+        })
+    }
+
+    fn clear(&self) {
+        self.locked(|entries| {
+            let old = core::mem::take(entries);
+            drop(old);
+        });
+    }
+}
+
+static DELETE_OPENS: DeleteOpenTable = DeleteOpenTable::new();
 
 unsafe fn drop_dir_state(ptr: *mut DirQueryState) {
     if !ptr.is_null() {
@@ -926,6 +1000,72 @@ unsafe fn build_virt_path(
     Some(out)
 }
 
+fn tombstone_marker_path(path: &[u16]) -> Option<Vec<u16>> {
+    if path.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(path.len() + 1 + DIR_TOMBSTONE_MARKER.len());
+    out.extend_from_slice(path);
+    if out.last() != Some(&(b'\\' as u16)) {
+        out.push(b'\\' as u16);
+    }
+    for &b in DIR_TOMBSTONE_MARKER {
+        out.push(b as u16);
+    }
+    Some(out)
+}
+
+unsafe fn tombstone_kind_at(
+    instance: flt::PFLT_INSTANCE,
+    path: &[u16],
+) -> Result<Option<bool>, NTSTATUS> {
+    match unsafe { probe_kind(instance, path) } {
+        Ok(Some(false)) => Ok(Some(false)),
+        Ok(Some(true)) => {
+            let Some(marker) = tombstone_marker_path(path) else {
+                return Ok(None);
+            };
+            match unsafe { probe_kind(instance, &marker) } {
+                Ok(Some(false)) => Ok(Some(true)),
+                Ok(_) => Ok(None),
+                Err(status) => Err(status),
+            }
+        }
+        Ok(None) => Ok(None),
+        Err(status) => Err(status),
+    }
+}
+
+unsafe fn create_tombstone(
+    instance: flt::PFLT_INSTANCE,
+    path: &[u16],
+    is_dir: bool,
+) -> NTSTATUS {
+    if is_dir {
+        let status = unsafe { ensure_directory(instance, path) };
+        if status < 0 {
+            return status;
+        }
+        let Some(marker) = tombstone_marker_path(path) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        unsafe { ensure_file(instance, &marker) }
+    } else {
+        unsafe { ensure_file(instance, path) }
+    }
+}
+
+unsafe fn remove_tombstone(instance: flt::PFLT_INSTANCE, path: &[u16], is_dir: bool) {
+    if is_dir {
+        if let Some(marker) = tombstone_marker_path(path) {
+            let _ = unsafe { delete_path_if_exists(instance, &marker, false) };
+        }
+        let _ = unsafe { delete_path_if_exists(instance, path, true) };
+    } else {
+        let _ = unsafe { delete_path_if_exists(instance, path, false) };
+    }
+}
+
 unsafe fn tombstone_blocks(
     policy: &Policy,
     volume: &VolumeMap,
@@ -936,7 +1076,7 @@ unsafe fn tombstone_blocks(
         if let Some(tpath) = unsafe {
             build_virt_path(policy, volume.drive, &volume.nt_name, &host_path[..end], true)
         } {
-            match unsafe { probe_kind(null_mut(), &tpath) } {
+            match unsafe { tombstone_kind_at(null_mut(), &tpath) } {
                 Ok(Some(_)) => return Ok(true),
                 Ok(None) => {}
                 Err(status) if is_missing_status(status) => {}
@@ -1469,6 +1609,142 @@ unsafe fn resolve_root_handle_path<'a>(
     resolved
 }
 
+unsafe fn virtual_file_is_empty(instance: flt::PFLT_INSTANCE, path: &[u16]) -> bool {
+    let Ok((handle, file_object)) = (unsafe {
+        flt_create_ex(
+            instance,
+            path,
+            FILE_READ_DATA | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            0,
+            true,
+        )
+    }) else {
+        return false;
+    };
+    let mut byte = 0u8;
+    let mut read = 0u32;
+    let status = unsafe {
+        flt::FltReadFile(
+            instance,
+            file_object,
+            null_mut(),
+            1,
+            &mut byte as *mut u8 as *mut c_void,
+            0,
+            &mut read,
+            None,
+            null_mut(),
+        )
+    };
+    unsafe { close_dir_object(handle, file_object) };
+    status == STATUS_END_OF_FILE || (status >= 0 && read == 0)
+}
+
+unsafe fn virtual_dir_is_empty(instance: flt::PFLT_INSTANCE, path: &[u16]) -> bool {
+    let Ok((handle, file_object)) = (unsafe { open_dir_object(instance, path) }) else {
+        return false;
+    };
+    let entries = unsafe {
+        query_dir_entries(
+            instance,
+            file_object,
+            FILE_NAMES_INFORMATION_CLASS,
+            null_mut(),
+        )
+    };
+    unsafe { close_dir_object(handle, file_object) };
+    let Ok(entries) = entries else {
+        return false;
+    };
+    for entry in entries {
+        if let Some(name) = dir_enum::entry_name(&entry, FILE_NAMES_INFORMATION_CLASS) {
+            if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+unsafe fn restore_source_after_failed_rename(
+    box_instance: flt::PFLT_INSTANCE,
+    src_virtual_nt: &[u16],
+    src_tombstone_nt: &[u16],
+    pending: Option<DeleteOpenState>,
+) {
+    let Some(pending) = pending else {
+        return;
+    };
+    if pending.created_virtual {
+        let empty = if pending.virtual_is_dir {
+            unsafe { virtual_dir_is_empty(box_instance, src_virtual_nt) }
+        } else {
+            unsafe { virtual_file_is_empty(box_instance, src_virtual_nt) }
+        };
+        if empty {
+            let _ = unsafe {
+                delete_path_if_exists(box_instance, src_virtual_nt, pending.virtual_is_dir)
+            };
+        }
+    }
+    if pending.created_tombstone {
+        unsafe { remove_tombstone(box_instance, src_tombstone_nt, pending.tombstone_is_dir) };
+    }
+}
+
+unsafe fn restore_pending_delete_source(
+    policy: &Policy,
+    source_resolved: &ResolvedHostPath<'_>,
+    pending: Option<DeleteOpenState>,
+) {
+    let Some(pending) = pending else {
+        return;
+    };
+    let Some(source_dos) =
+        virt::virtual_path_to_dos(&policy.virtual_root, &source_resolved.nt_path)
+    else {
+        return;
+    };
+    let source_drive = source_dos
+        .first()
+        .copied()
+        .map(|c| (c as u8).to_ascii_uppercase())
+        .unwrap_or(0);
+    let Some(volume) = policy
+        .volumes
+        .iter()
+        .find(|volume| volume.drive.to_ascii_uppercase() == source_drive)
+    else {
+        return;
+    };
+    let Some(source_host_nt) = virt::dos_path_to_nt(&source_dos, &volume.nt_name) else {
+        return;
+    };
+    let Some(source_tombstone_nt) = build_virt_path(
+        policy,
+        volume.drive,
+        &volume.nt_name,
+        &source_host_nt,
+        true,
+    ) else {
+        return;
+    };
+    let Some(box_instance) = (unsafe { instance_for_policy_box(policy) }) else {
+        return;
+    };
+    unsafe {
+        restore_source_after_failed_rename(
+            box_instance,
+            &source_resolved.nt_path,
+            &source_tombstone_nt,
+            Some(pending),
+        );
+        flt::FltObjectDereference(box_instance as *mut c_void);
+    }
+}
+
 unsafe fn handle_virtual_rename(
     policy: &Policy,
     box_instance: flt::PFLT_INSTANCE,
@@ -1480,33 +1756,129 @@ unsafe fn handle_virtual_rename(
     target_host_nt: &[u16],
     target_virtual_nt: &[u16],
     replace: bool,
+    target_host_hidden: bool,
+    pending: Option<DeleteOpenState>,
 ) -> NTSTATUS {
     let src_is_dir = match unsafe { probe_kind(box_instance, src_virtual_nt) } {
         Ok(Some(kind)) => kind,
-        Ok(None) => return STATUS_OBJECT_NAME_NOT_FOUND,
-        Err(status) => return status,
+        Ok(None) => {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        Err(status) => {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
+            return status;
+        }
     };
     let host_kind = match unsafe { probe_kind(host_instance, src_host_nt) } {
         Ok(kind) => kind,
-        Err(status) => return status,
+        Err(status) => {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
+            return status;
+        }
     };
-    let tombstone_kind = match unsafe { probe_kind(box_instance, src_tombstone_nt) } {
+    let tombstone_kind = match unsafe { tombstone_kind_at(box_instance, src_tombstone_nt) } {
         Ok(kind) => kind,
-        Err(status) => return status,
+        Err(status) => {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
+            return status;
+        }
     };
     let target_virtual_kind = match unsafe { probe_kind(box_instance, target_virtual_nt) } {
         Ok(kind) => kind,
-        Err(status) => return status,
+        Err(status) => {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
+            return status;
+        }
     };
     let target_host_kind = match unsafe { probe_kind(target_host_instance, target_host_nt) } {
         Ok(kind) => kind,
-        Err(status) => return status,
+        Err(status) => {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
+            return status;
+        }
     };
-    if (target_virtual_kind.is_some() || target_host_kind.is_some()) && !replace {
-        return STATUS_OBJECT_NAME_COLLISION;
+    let target_host_visible = target_host_kind.is_some() && !target_host_hidden;
+    if target_virtual_kind.is_some() || target_host_visible {
+        if !replace {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+        let target_is_dir = match target_virtual_kind {
+            Some(kind) => kind,
+            None => target_host_visible && target_host_kind == Some(true),
+        };
+        if target_is_dir {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
+            return STATUS_ACCESS_DENIED;
+        }
     }
     if let Some(host_is_dir) = host_kind {
         if host_is_dir != src_is_dir {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
             return STATUS_ACCESS_DENIED;
         }
         if tombstone_kind.is_some() {
@@ -1521,18 +1893,28 @@ unsafe fn handle_virtual_rename(
         }
     }
     if unsafe { ensure_parent_dirs(&policy.box_dir, target_virtual_nt) } < 0 {
+        unsafe {
+            restore_source_after_failed_rename(
+                box_instance,
+                src_virtual_nt,
+                src_tombstone_nt,
+                pending,
+            )
+        };
         return STATUS_UNSUCCESSFUL;
     }
     let mut created_tombstone = false;
     if host_kind.is_some() && tombstone_kind.is_none() {
-        let status = unsafe {
-            if src_is_dir {
-                ensure_directory(box_instance, src_tombstone_nt)
-            } else {
-                ensure_file(box_instance, src_tombstone_nt)
-            }
-        };
+        let status = unsafe { create_tombstone(box_instance, src_tombstone_nt, src_is_dir) };
         if status < 0 {
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
             return status;
         }
         created_tombstone = true;
@@ -1556,10 +1938,18 @@ unsafe fn handle_virtual_rename(
         Ok(pair) => pair,
         Err(status) => {
             if created_tombstone {
-                let _ = unsafe {
-                    delete_path_if_exists(box_instance, src_tombstone_nt, src_is_dir)
-                };
+                unsafe {
+                    remove_tombstone(box_instance, src_tombstone_nt, src_is_dir);
+                }
             }
+            unsafe {
+                restore_source_after_failed_rename(
+                    box_instance,
+                    src_virtual_nt,
+                    src_tombstone_nt,
+                    pending,
+                )
+            };
             return status;
         }
     };
@@ -1581,8 +1971,18 @@ unsafe fn handle_virtual_rename(
         )
     };
     unsafe { close_dir_object(handle, file_object) };
-    if status < 0 && created_tombstone {
-        let _ = unsafe { delete_path_if_exists(box_instance, src_tombstone_nt, src_is_dir) };
+    if status < 0 {
+        if created_tombstone {
+            unsafe { remove_tombstone(box_instance, src_tombstone_nt, src_is_dir) };
+        }
+        unsafe {
+            restore_source_after_failed_rename(
+                box_instance,
+                src_virtual_nt,
+                src_tombstone_nt,
+                pending,
+            )
+        };
     }
     status
 }
@@ -1596,6 +1996,12 @@ unsafe fn handle_virtual_rename_request(
     root: flt::HANDLE,
     target_raw: &[u16],
 ) -> flt::FLT_PREOP_CALLBACK_STATUS {
+    let Some(source_resolved) =
+        (unsafe { resolve_file_object_path(policy, instance, file_object) })
+    else {
+        return unsafe { complete_status(data, STATUS_OBJECT_NAME_NOT_FOUND) };
+    };
+    let pending = DELETE_OPENS.remove(&delete_open_key(&source_resolved.nt_path));
     let resolved_target = if root.is_null() {
         resolve_host_path(policy, target_raw)
     } else {
@@ -1613,12 +2019,8 @@ unsafe fn handle_virtual_rename_request(
         }
     };
     let Some(target_resolved) = resolved_target else {
+        unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
         return unsafe { complete_status(data, STATUS_OBJECT_PATH_NOT_FOUND) };
-    };
-    let Some(source_resolved) =
-        (unsafe { resolve_file_object_path(policy, instance, file_object) })
-    else {
-        return unsafe { complete_status(data, STATUS_OBJECT_NAME_NOT_FOUND) };
     };
     let mapping_views: Vec<virt::VirtMapping> = policy
         .mappings
@@ -1650,6 +2052,7 @@ unsafe fn handle_virtual_rename_request(
         let Some(dos) =
             virt::virtual_path_to_dos(&policy.virtual_root, &target_resolved.nt_path)
         else {
+            unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
             return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
         };
         let drive = dos
@@ -1662,9 +2065,11 @@ unsafe fn handle_virtual_rename_request(
             .iter()
             .find(|volume| volume.drive.to_ascii_uppercase() == drive)
         else {
+            unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
             return unsafe { complete_status(data, STATUS_OBJECT_PATH_NOT_FOUND) };
         };
         let Some(host_nt) = virt::dos_path_to_nt(&dos, &volume.nt_name) else {
+            unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
             return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
         };
         target_dos = dos;
@@ -1679,6 +2084,7 @@ unsafe fn handle_virtual_rename_request(
             &target_resolved.nt_path,
             false,
         ) else {
+            unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
             return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
         };
         target_dos = target_resolved.dos_path.clone();
@@ -1693,17 +2099,21 @@ unsafe fn handle_virtual_rename_request(
         {
             return flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
+        unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
         return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
     }
     if !matches!(target_route, virt::Route::VirtualWrite) {
+        unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
         return unsafe { complete_status(data, STATUS_NOT_SUPPORTED) };
     }
     let Some(source_dos) =
         virt::virtual_path_to_dos(&policy.virtual_root, &source_resolved.nt_path)
     else {
+        unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
         return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
     };
     if paths_eq_ci(&source_dos, &target_dos) {
+        unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
         return unsafe { complete_status(data, STATUS_SUCCESS) };
     }
     let source_drive = source_dos
@@ -1716,9 +2126,11 @@ unsafe fn handle_virtual_rename_request(
         .iter()
         .find(|volume| volume.drive.to_ascii_uppercase() == source_drive)
     else {
+        unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
         return unsafe { complete_status(data, STATUS_OBJECT_PATH_NOT_FOUND) };
     };
     let Some(source_host_nt) = virt::dos_path_to_nt(&source_dos, &source_volume.nt_name) else {
+        unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
         return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
     };
     let Some(source_tombstone_nt) = build_virt_path(
@@ -1728,7 +2140,15 @@ unsafe fn handle_virtual_rename_request(
         &source_host_nt,
         true,
     ) else {
+        unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
         return unsafe { complete_status(data, STATUS_INVALID_PARAMETER) };
+    };
+    let target_host_hidden = match unsafe { tombstone_blocks(policy, target_volume, &target_host_nt) } {
+        Ok(hidden) => hidden,
+        Err(status) => {
+            unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
+            return unsafe { complete_status(data, status) };
+        }
     };
     let Some(box_instance) = (unsafe { instance_for_policy_box(policy) }) else {
         return unsafe { complete_status(data, STATUS_UNSUCCESSFUL) };
@@ -1736,13 +2156,27 @@ unsafe fn handle_virtual_rename_request(
     let Some(host_instance) = (unsafe {
         instance_for_drive(source_volume.drive as u16)
     }) else {
-        unsafe { flt::FltObjectDereference(box_instance as *mut c_void) };
+        unsafe {
+            restore_source_after_failed_rename(
+                box_instance,
+                &source_resolved.nt_path,
+                &source_tombstone_nt,
+                pending,
+            );
+            flt::FltObjectDereference(box_instance as *mut c_void);
+        }
         return unsafe { complete_status(data, STATUS_UNSUCCESSFUL) };
     };
     let Some(target_host_instance) = (unsafe {
         instance_for_drive(target_volume.drive as u16)
     }) else {
         unsafe {
+            restore_source_after_failed_rename(
+                box_instance,
+                &source_resolved.nt_path,
+                &source_tombstone_nt,
+                pending,
+            );
             flt::FltObjectDereference(host_instance as *mut c_void);
             flt::FltObjectDereference(box_instance as *mut c_void);
         }
@@ -1760,6 +2194,8 @@ unsafe fn handle_virtual_rename_request(
             &target_host_nt,
             &target_virtual_nt,
             replace,
+            target_host_hidden,
+            pending,
         )
     };
     unsafe {
@@ -1983,22 +2419,29 @@ unsafe fn virtualize_with_name(
             if !virtual_exists && !host_exists {
                 return unsafe { complete_status(data, STATUS_OBJECT_NAME_NOT_FOUND) };
             }
+            let mut created_tombstone = false;
+            let mut created_virtual = false;
             if host_exists {
                 let Some(tpath) = (unsafe {
                     build_virt_path(policy, volume.drive, &volume.nt_name, host_path, true)
                 }) else {
                     return unsafe { deny_pre_create(data) };
                 };
-                if unsafe { ensure_parent_dirs(&policy.box_dir, &tpath) } < 0 {
-                    return unsafe { deny_pre_create(data) };
-                }
-                let status = if host_kind == Some(true) {
-                    unsafe { ensure_directory(null_mut(), &tpath) }
-                } else {
-                    unsafe { ensure_file(null_mut(), &tpath) }
-                };
-                if status < 0 {
-                    return unsafe { deny_pre_create(data) };
+                match unsafe { tombstone_kind_at(null_mut(), &tpath) } {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        if unsafe { ensure_parent_dirs(&policy.box_dir, &tpath) } < 0 {
+                            return unsafe { deny_pre_create(data) };
+                        }
+                        let status = unsafe {
+                            create_tombstone(null_mut(), &tpath, host_kind == Some(true))
+                        };
+                        if status < 0 {
+                            return unsafe { deny_pre_create(data) };
+                        }
+                        created_tombstone = true;
+                    }
+                    Err(_) => return unsafe { deny_pre_create(data) },
                 }
             }
             if !virtual_exists {
@@ -2013,6 +2456,20 @@ unsafe fn virtualize_with_name(
                 if status < 0 {
                     return unsafe { deny_pre_create(data) };
                 }
+                created_virtual = true;
+            }
+            if created_tombstone || created_virtual {
+                DELETE_OPENS.set(
+                    delete_open_key(&vpath),
+                    DeleteOpenState {
+                        virtual_is_dir: is_dir,
+                        tombstone_is_dir: host_kind == Some(true),
+                        created_tombstone,
+                        created_virtual,
+                    },
+                );
+            } else {
+                let _ = DELETE_OPENS.remove(&delete_open_key(&vpath));
             }
             unsafe { redirect_create(data, &mut vpath) }
                 .unwrap_or_else(|| unsafe { deny_pre_create(data) })
@@ -2680,6 +3137,7 @@ unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt:
         for state in states {
             drop_dir_state(state);
         }
+        DELETE_OPENS.clear();
         let policies = POLICIES.clear();
         drop(policies);
     }
@@ -2832,6 +3290,7 @@ pub unsafe extern "system" fn driver_entry(
     unsafe {
         POLICIES.init();
         DIR_STATES.init();
+        DELETE_OPENS.init();
         registry::init();
         let driver_ref = &mut *driver;
         driver_ref.MajorFunction[IRP_MJ_CREATE as usize] = Some(dispatch_pass_through);
