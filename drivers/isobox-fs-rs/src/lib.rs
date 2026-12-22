@@ -399,6 +399,15 @@ impl DeleteOpenTable {
         self.locked(|entries| entries.iter().any(|entry| entry.key.as_slice() == key))
     }
 
+    fn pending_uncommitted(&self, key: &[u16]) -> Option<DeleteOpenState> {
+        self.locked(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.key.as_slice() == key && !entry.state.committed)
+                .map(|entry| entry.state)
+        })
+    }
+
     fn set_committed(&self, key: &[u16], committed: bool) {
         self.locked(|entries| {
             if let Some(entry) = entries.iter_mut().find(|entry| entry.key.as_slice() == key) {
@@ -2874,8 +2883,21 @@ unsafe fn virtualize_with_name(
             else {
                 return unsafe { deny_pre_create(data) };
             };
+            let pending_uncommitted =
+                DELETE_OPENS.pending_uncommitted(&delete_open_key(&vpath));
             match unsafe { probe_kind(null_mut(), &vpath) } {
                 Ok(Some(is_dir)) => {
+                    if let Some(state) = pending_uncommitted {
+                        if state.created_virtual && !instance.is_null() {
+                            match unsafe { probe_kind(instance, host_path) } {
+                                Ok(Some(host_is_dir)) if host_is_dir == is_dir => {
+                                    return no_callback;
+                                }
+                                Ok(_) => {}
+                                Err(_) => return unsafe { deny_pre_create(data) },
+                            }
+                        }
+                    }
                     if is_dir {
                         if instance.is_null() {
                             return unsafe { deny_pre_create(data) };
