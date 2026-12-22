@@ -54,6 +54,7 @@ unsafe extern "system" {
     fn FlushViewOfFile(address: *const c_void, bytes: usize) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetFileAttributesW(path: *const u16) -> u32;
+    fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
     fn CreateEventW(
         attributes: *const c_void,
         manual_reset: i32,
@@ -375,6 +376,32 @@ fn run(args: &[String]) -> std::io::Result<()> {
             let text = match result {
                 Ok(()) => "ok".to_string(),
                 Err(message) => format!("err:{message}"),
+            };
+            fs::write(out, text)
+        }
+        [mode, target, out] if mode == "attrs" => {
+            let path_w = to_wide(target);
+            let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
+            fs::write(out, format!("{attrs:#x}"))
+        }
+        [mode, target, value, out] if mode == "set-attrs" => {
+            let path_w = to_wide(target);
+            let attrs = value
+                .strip_prefix("0x")
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| value.parse::<u32>().ok());
+            let text = match attrs {
+                Some(attrs) => {
+                    if unsafe { SetFileAttributesW(path_w.as_ptr(), attrs) } == 0 {
+                        format!(
+                            "err={}",
+                            std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                        )
+                    } else {
+                        "ok".to_string()
+                    }
+                }
+                None => "err=parse".to_string(),
             };
             fs::write(out, text)
         }

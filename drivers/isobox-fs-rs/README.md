@@ -71,6 +71,7 @@
 - 跨卷 host 路径回归（2026-12-22）：VM 临时 VHD 挂载 Q: 卷后运行真实盒 os-test `real_box_virtualizes_cross_volume_host_paths_with_driver` 通过，覆盖非盒卷（Q:）宿主路径的虚拟创建/读取、宿主打开写入 copy-up、删除墓碑与枚举隐藏、目录 rename copy-up 合并及删除后虚拟条目保留、宿主目录与文件不变；同时验证盒所在卷（C:）上的同卷 rename 不发生回归；VHD 与测试目录测试后已卸载/删除。
 - 多盒并发压力回归（2026-12-22）：真实盒 os-test `real_box_isolates_concurrent_multibox_virtual_writes_with_driver` 在 VM 通过，两个盒同时运行各 5 线程 × 20 轮写/读/删与共享路径写入，各盒虚拟层状态与持久化内容相互隔离、宿主目录文件保持不变。
 - Oplock 回归（2026-12-22）：真实盒 os-test `real_box_virtualizes_oplock_level2_on_redirected_file_with_driver` 在 VM 通过，覆盖重定向虚拟文件句柄请求 `FSCTL_REQUEST_OPLOCK_LEVEL_2`（OVERLAPPED 异步 pending）、另一写入句柄修改触发 break 完成事件、写入落在虚拟层且宿主文件不变。
+- 宿主属性 copy-up 回归（2026-12-22）：真实盒 os-test `real_box_preserves_hidden_and_system_attributes_on_copyup_with_driver` 在 VM 通过，覆盖宿主 `HIDDEN|SYSTEM` 属性文件打开写入 copy-up 后虚拟层保留属性与宿主原内容基线、宿主文件属性/内容不变。
 - 测试账号、用户目录、测试目录、服务、驱动文件、注册表测试键与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
 ## 构建
