@@ -529,6 +529,61 @@ fn run(args: &[String]) -> std::io::Result<()> {
             file.write_all(value.as_bytes())?;
             file.sync_all()
         }
+        [mode, base, tag, out] if mode == "long-path" => {
+            let result = (|| -> std::io::Result<String> {
+                let mut path = std::path::PathBuf::from(base);
+                for index in 0..15usize {
+                    path.push(format!("seg-{tag}-{index:02}-{}", "x".repeat(30)));
+                }
+                fs::create_dir_all(&path)?;
+                let file = path.join("deep.txt");
+                fs::write(&file, tag.as_str())?;
+                let got = fs::read_to_string(&file)?;
+                if got != tag.as_str() {
+                    return Ok(format!("mismatch:{got}"));
+                }
+                fs::remove_file(&file)?;
+                Ok(format!("ok:len={}", path.as_os_str().len()))
+            })();
+            fs::write(
+                out,
+                match result {
+                    Ok(text) => text,
+                    Err(e) => format!("err={}", e.raw_os_error().unwrap_or(-1)),
+                },
+            )
+        }
+        [mode, base, tag, count, out] if mode == "soak" => {
+            let iterations = count.parse::<usize>().unwrap_or(0);
+            let start = std::time::Instant::now();
+            let result = (|| -> std::io::Result<String> {
+                let dir = std::path::PathBuf::from(base);
+                let a = dir.join(format!("soak-{tag}-a.txt"));
+                let b = dir.join(format!("soak-{tag}-b.txt"));
+                for index in 0..iterations {
+                    let data = format!("{tag}-{index}");
+                    fs::write(&a, &data)?;
+                    let got = fs::read_to_string(&a)?;
+                    if got != data {
+                        return Ok(format!("mismatch-write:{got}"));
+                    }
+                    fs::rename(&a, &b)?;
+                    let got = fs::read_to_string(&b)?;
+                    if got != data {
+                        return Ok(format!("mismatch-rename:{got}"));
+                    }
+                    fs::remove_file(&b)?;
+                }
+                Ok(format!("ok:{iterations}:{}", start.elapsed().as_millis()))
+            })();
+            fs::write(
+                out,
+                match result {
+                    Ok(text) => text,
+                    Err(e) => format!("err={}", e.raw_os_error().unwrap_or(-1)),
+                },
+            )
+        }
         [mode, target, tag, out] if mode == "burst" => {
             let result = (|| -> Result<(), String> {
                 let base = std::path::PathBuf::from(target);

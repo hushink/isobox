@@ -6370,6 +6370,142 @@ fn real_box_copies_host_dacl_on_copyup_and_grants_sandbox_access_with_driver() {
 }
 
 #[test]
+fn real_box_handles_long_paths_traversal_and_soak_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-path-soak-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-pathsoak-{}-host",
+        std::process::id()
+    ));
+    let outside = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-pathsoak-{}-outside",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _outside_guard = DirGuard(outside.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let keep = host.join("keep.txt");
+    std::fs::write(&keep, "host-keep").unwrap();
+    let outside_file = outside.join("outside.txt");
+    std::fs::write(&outside_file, "outside-original").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&outside, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-pathsoak-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    let long_result = action(
+        format!(
+            "long-path \"{}\" \"L\" \"{}\"",
+            host.display(),
+            profile.join("long.txt").display()
+        ),
+        "long.txt",
+    );
+    let long_len = long_result
+        .strip_prefix("ok:len=")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    assert!(long_len > 400, "long path result: {long_result}");
+    assert_eq!(std::fs::read_dir(&host).unwrap().count(), 1);
+
+    let traversal = format!(r"{}\..\isobox-virt-pathsoak-{}-outside\outside.txt", host.display(), std::process::id());
+    assert_eq!(
+        action(
+            format!(
+                "create-write \"{}\" \"TRAVERSED\" \"{}\"",
+                traversal,
+                profile.join("traversal-write.txt").display()
+            ),
+            "traversal-write.txt",
+        ),
+        "ok"
+    );
+    assert_eq!(
+        read_sandbox(&outside_file, "traversal-read.txt").as_deref(),
+        Some("TRAVERSED")
+    );
+    assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside-original");
+
+    let soak = action(
+        format!(
+            "soak \"{}\" \"S\" 200 \"{}\"",
+            host.display(),
+            profile.join("soak.txt").display()
+        ),
+        "soak.txt",
+    );
+    assert!(soak.starts_with("ok:200:"), "soak result: {soak}");
+    assert_eq!(std::fs::read_to_string(&keep).unwrap(), "host-keep");
+    assert_eq!(std::fs::read_dir(&host).unwrap().count(), 1);
+    println!("SUMMARY|real-box-path-soak|{soak}");
+
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
 fn raw_non_echo_icmp_queries_are_denied_for_standard_sandbox_with_driver() {
     require_admin();
     let tmp = TempRoot::new();
