@@ -1325,9 +1325,65 @@ unsafe fn copy_file_contents(
             return Err(status);
         }
     };
-    let mut buffer = vec![0u8; 0x10000];
+    let mut basic = [0u8; 40];
+    let mut returned = 0u32;
+    let basic_ok = unsafe {
+        flt::FltQueryInformationFile(
+            host_instance,
+            host_object,
+            basic.as_mut_ptr() as *mut c_void,
+            basic.len() as u32,
+            4, // FileBasicInformation
+            &mut returned,
+        )
+    } >= 0;
+    let host_attrs = if basic_ok {
+        u32::from_le_bytes([basic[32], basic[33], basic[34], basic[35]])
+    } else {
+        0
+    };
+    let host_sparse = host_attrs & 0x200 != 0;
+    let mut standard = [0u8; 24];
+    let mut host_eof = 0i64;
+    if unsafe {
+        flt::FltQueryInformationFile(
+            host_instance,
+            host_object,
+            standard.as_mut_ptr() as *mut c_void,
+            standard.len() as u32,
+            5, // FileStandardInformation
+            &mut returned,
+        )
+    } >= 0
+    {
+        host_eof = i64::from_le_bytes([
+            standard[8], standard[9], standard[10], standard[11], standard[12], standard[13],
+            standard[14], standard[15],
+        ]);
+    }
     let mut result = Ok(());
-    loop {
+    if host_sparse {
+        let set = 1u8;
+        let mut length_returned = 0u32;
+        let status = unsafe {
+            flt::FltFsControlFile(
+                virtual_instance,
+                virt_object,
+                0x0009_00C4, // FSCTL_SET_SPARSE
+                &set as *const u8 as *mut c_void,
+                1,
+                null_mut(),
+                0,
+                &mut length_returned,
+            )
+        };
+        if status < 0 {
+            result = Err(status);
+        }
+    }
+    let mut buffer = vec![0u8; 0x10000];
+    let mut chunk_offset = 0u64;
+    while result.is_ok() {
         let mut read = 0u32;
         let status = unsafe {
             flt::FltReadFile(
@@ -1352,79 +1408,83 @@ unsafe fn copy_file_contents(
         if read == 0 {
             break;
         }
-        let mut offset = 0usize;
-        while offset < read as usize {
-            let mut written = 0u32;
-            let status = unsafe {
-                flt::FltWriteFile(
-                    virtual_instance,
-                    virt_object,
-                    null_mut(),
-                    (read as usize - offset) as u32,
-                    buffer[offset..].as_ptr() as *mut c_void,
-                    0,
-                    &mut written,
-                    None,
-                    null_mut(),
-                )
-            };
-            if status < 0 {
-                result = Err(status);
-                break;
-            }
-            if written == 0 {
-                result = Err(STATUS_UNSUCCESSFUL);
-                break;
-            }
-            offset += written as usize;
-        }
-        if result.is_err() {
-            break;
-        }
-    }
-    if result.is_ok() {
-        let mut basic = [0u8; 40];
-        let mut returned = 0u32;
-        let status = unsafe {
-            flt::FltQueryInformationFile(
-                host_instance,
-                host_object,
-                basic.as_mut_ptr() as *mut c_void,
-                basic.len() as u32,
-                4, // FileBasicInformation
-                &mut returned,
-            )
-        };
-        if status >= 0 {
-            let host_attrs =
-                u32::from_le_bytes([basic[32], basic[33], basic[34], basic[35]]);
-            let _ = unsafe {
-                flt::FltSetInformationFile(
-                    virtual_instance,
-                    virt_object,
-                    basic.as_mut_ptr() as *mut c_void,
-                    basic.len() as u32,
-                    4, // FileBasicInformation
-                )
-            };
-            if host_attrs & 0x200 != 0 {
-                let set = 1u8;
-                let mut length_returned = 0u32;
+        let chunk = &buffer[..read as usize];
+        let skip_zero = host_sparse && chunk.iter().all(|&byte| byte == 0);
+        if !skip_zero {
+            let mut offset = 0usize;
+            while offset < read as usize {
+                let mut written = 0u32;
+                let mut byte_offset = flt::LARGE_INTEGER {
+                    QuadPart: (chunk_offset + offset as u64) as i64,
+                };
                 let status = unsafe {
-                    flt::FltFsControlFile(
+                    flt::FltWriteFile(
                         virtual_instance,
                         virt_object,
-                        0x0009_00C4, // FSCTL_SET_SPARSE
-                        &set as *const u8 as *mut c_void,
-                        1,
-                        null_mut(),
+                        &mut byte_offset,
+                        (read as usize - offset) as u32,
+                        buffer[offset..].as_ptr() as *mut c_void,
                         0,
-                        &mut length_returned,
+                        &mut written,
+                        None,
+                        null_mut(),
                     )
                 };
                 if status < 0 {
                     result = Err(status);
+                    break;
                 }
+                if written == 0 {
+                    result = Err(STATUS_UNSUCCESSFUL);
+                    break;
+                }
+                offset += written as usize;
+            }
+        }
+        chunk_offset = chunk_offset.saturating_add(read as u64);
+    }
+    if result.is_ok() && host_sparse && host_eof > 0 {
+        let mut eof = flt::LARGE_INTEGER { QuadPart: host_eof };
+        let status = unsafe {
+            flt::FltSetInformationFile(
+                virtual_instance,
+                virt_object,
+                &mut eof as *mut flt::LARGE_INTEGER as *mut c_void,
+                size_of::<flt::LARGE_INTEGER>() as u32,
+                20, // FileEndOfFileInformation
+            )
+        };
+        if status < 0 {
+            result = Err(status);
+        }
+    }
+    if result.is_ok() && basic_ok {
+        let _ = unsafe {
+            flt::FltSetInformationFile(
+                virtual_instance,
+                virt_object,
+                basic.as_mut_ptr() as *mut c_void,
+                basic.len() as u32,
+                4, // FileBasicInformation
+            )
+        };
+        if host_sparse {
+            let set = 1u8;
+            let mut length_returned = 0u32;
+            let status = unsafe {
+                flt::FltFsControlFile(
+                    virtual_instance,
+                    virt_object,
+                    0x0009_00C4, // FSCTL_SET_SPARSE
+                    &set as *const u8 as *mut c_void,
+                    1,
+                    null_mut(),
+                    0,
+                    &mut length_returned,
+                )
+            };
+            if status < 0 {
+                result = Err(status);
             }
         }
     }

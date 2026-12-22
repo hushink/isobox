@@ -379,6 +379,53 @@ fn run(args: &[String]) -> std::io::Result<()> {
             };
             fs::write(out, text)
         }
+        [mode, target, out] if mode == "sparse-allocated" => {
+            let result = (|| -> std::io::Result<String> {
+                let file = fs::File::open(target)?;
+                let len = file.metadata()?.len();
+                let input = [0i64.to_le_bytes(), (len.max(1) as i64).to_le_bytes()].concat();
+                let mut output = vec![0u8; 16 * 1024];
+                let mut returned = 0u32;
+                let ok = unsafe {
+                    DeviceIoControl(
+                        file.as_raw_handle() as *mut c_void,
+                        0x0009_40CF, // FSCTL_QUERY_ALLOCATED_RANGES
+                        input.as_ptr() as *const c_void,
+                        input.len() as u32,
+                        output.as_mut_ptr() as *mut c_void,
+                        output.len() as u32,
+                        &mut returned,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    return Ok(format!(
+                        "err={}",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                    ));
+                }
+                let mut total = 0u64;
+                let mut count = 0u32;
+                let entries = returned as usize / 16;
+                for index in 0..entries.min(output.len() / 16) {
+                    let off = index * 16;
+                    let start = i64::from_le_bytes(output[off..off + 8].try_into().unwrap());
+                    let length =
+                        i64::from_le_bytes(output[off + 8..off + 16].try_into().unwrap());
+                    if start < 0 || length <= 0 {
+                        break;
+                    }
+                    total = total.saturating_add(length as u64);
+                    count += 1;
+                }
+                Ok(format!("count={count} total={total} size={len}"))
+            })();
+            let text = match result {
+                Ok(text) => text,
+                Err(e) => format!("err={}", e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, text)
+        }
         [mode, target, out] if mode == "attrs" => {
             let path_w = to_wide(target);
             let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };

@@ -5226,6 +5226,23 @@ fn real_box_preserves_sparse_host_file_content_and_attribute_on_copyup_with_driv
         ),
         "1048580:50415443:00000000:7461696c:1"
     );
+    let allocated = action(
+        format!(
+            "sparse-allocated \"{}\" \"{}\"",
+            host_sparse.display(),
+            profile.join("sparse-host-allocated.txt").display()
+        ),
+        "sparse-host-allocated.txt",
+    );
+    let total = allocated
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("total="))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    assert!(
+        total < 300_000,
+        "copy-up should preserve sparse holes: {allocated}"
+    );
     let host_bytes = std::fs::read(&host_sparse).unwrap();
     assert_eq!(host_bytes.len(), 1_048_580);
     assert_eq!(&host_bytes[..4], b"head");
