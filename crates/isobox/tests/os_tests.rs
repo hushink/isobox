@@ -4588,3 +4588,112 @@ fn real_box_keeps_host_file_visible_while_uncommitted_delete_handle_open_with_dr
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_fails_closed_transactional_file_creates_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-txf-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-txf-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let existing = host.join("existing.txt");
+    std::fs::write(&existing, "host-original").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-txf-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    let new_target = host.join("tx-new.txt");
+    let new_result = action(
+        format!(
+            "txf-create-write \"{}\" \"tx-new\" \"{}\"",
+            new_target.display(),
+            profile.join("txf-new.txt").display()
+        ),
+        "txf-new.txt",
+    );
+    assert_eq!(new_result, "err=50");
+    let existing_result = action(
+        format!(
+            "txf-create-write \"{}\" \"tx-changed\" \"{}\"",
+            existing.display(),
+            profile.join("txf-existing.txt").display()
+        ),
+        "txf-existing.txt",
+    );
+    assert_eq!(existing_result, "err=50");
+
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "host-original");
+    assert!(!new_target.exists());
+    assert_eq!(
+        read_sandbox(&existing, "read-existing.txt").as_deref(),
+        Some("host-original")
+    );
+    assert!(read_sandbox(&new_target, "read-new.txt").is_none());
+
+    println!("SUMMARY|real-box-txf-fail-closed|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

@@ -2971,6 +2971,18 @@ unsafe fn handle_virtualize(
     }
 }
 
+unsafe fn create_has_transaction(data: flt::PFLT_CALLBACK_DATA) -> bool {
+    let iopb = unsafe { (*data).Iopb };
+    if iopb.is_null() {
+        return false;
+    }
+    let target = unsafe { (*iopb).TargetFileObject };
+    if target.is_null() {
+        return false;
+    }
+    !unsafe { flt::IoGetTransactionParameterBlock(target) }.is_null()
+}
+
 unsafe extern "C" fn isobox_pre_create(
     data: flt::PFLT_CALLBACK_DATA,
     flt_objects: flt::PCFLT_RELATED_OBJECTS,
@@ -3006,6 +3018,9 @@ unsafe extern "C" fn isobox_pre_create(
     };
     if (policy.flags & wire::WIRE_FLAG_FILES) == 0 {
         return no_callback;
+    }
+    if unsafe { create_has_transaction(data) } {
+        return unsafe { complete_status(data, STATUS_NOT_SUPPORTED) };
     }
     if (policy.flags & wire::WIRE_FLAG_DENY_WRITES) == 0 {
         let access = precreate::classify_create_access(desired_access, options);

@@ -52,6 +52,40 @@ unsafe extern "system" {
     fn UnmapViewOfFile(address: *const c_void) -> i32;
     fn FlushViewOfFile(address: *const c_void, bytes: usize) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn WriteFile(
+        handle: *mut c_void,
+        buffer: *const c_void,
+        bytes: u32,
+        written: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn CreateFileTransactedW(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        security: *const c_void,
+        disposition: u32,
+        flags: u32,
+        template: *mut c_void,
+        transaction: *mut c_void,
+        mini_version: *mut u16,
+        extended_parameter: *mut c_void,
+    ) -> *mut c_void;
+}
+
+#[link(name = "ktmw32")]
+unsafe extern "system" {
+    fn CreateTransaction(
+        security: *const c_void,
+        guid: *const c_void,
+        options: u32,
+        isolation_level: u32,
+        isolation_flags: u32,
+        timeout: u32,
+        description: *const u16,
+    ) -> *mut c_void;
+    fn CommitTransaction(transaction: *mut c_void) -> i32;
+    fn RollbackTransaction(transaction: *mut c_void) -> i32;
 }
 
 fn to_wide(text: &str) -> Vec<u16> {
@@ -282,6 +316,84 @@ fn run(args: &[String]) -> std::io::Result<()> {
                     Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
                 },
                 Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, result)
+        }
+        [mode, target, value, out] if mode == "txf-create-write" => {
+            let invalid = -1isize as *mut c_void;
+            let transaction = unsafe {
+                CreateTransaction(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            let result = if transaction.is_null() || transaction == invalid {
+                format!(
+                    "txerr={}",
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                )
+            } else {
+                let path_w = to_wide(target);
+                let handle = unsafe {
+                    CreateFileTransactedW(
+                        path_w.as_ptr(),
+                        0x4000_0000, // GENERIC_WRITE
+                        7,
+                        std::ptr::null(),
+                        2, // CREATE_ALWAYS
+                        0x80,
+                        std::ptr::null_mut(),
+                        transaction,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                let result = if handle.is_null() || handle == invalid {
+                    unsafe {
+                        RollbackTransaction(transaction);
+                    }
+                    format!(
+                        "err={}",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                    )
+                } else {
+                    let mut written = 0u32;
+                    let write_ok = unsafe {
+                        WriteFile(
+                            handle,
+                            value.as_ptr() as *const c_void,
+                            value.len() as u32,
+                            &mut written,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    let write_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    if write_ok == 0 {
+                        unsafe {
+                            RollbackTransaction(transaction);
+                        }
+                        format!("werr={write_err}")
+                    } else if unsafe { CommitTransaction(transaction) } == 0 {
+                        format!(
+                            "cerr={}",
+                            std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                        )
+                    } else {
+                        "ok".to_string()
+                    }
+                };
+                unsafe {
+                    CloseHandle(transaction);
+                }
+                result
             };
             fs::write(out, result)
         }

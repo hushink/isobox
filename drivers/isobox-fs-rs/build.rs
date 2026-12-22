@@ -54,6 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .allowlist_function("FltObjectDereference")
         .allowlist_function("FltSetCallbackDataDirty")
         .allowlist_function("FltCreateFileEx2")
+        .allowlist_function("IoGetTransactionParameterBlock")
         .allowlist_function("FltClose")
         .allowlist_function("FltGetFileNameInformationUnsafe")
         .allowlist_function("FltQueryDirectoryFile")
