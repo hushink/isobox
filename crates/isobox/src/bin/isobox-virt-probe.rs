@@ -34,6 +34,23 @@ unsafe extern "system" {
         returned: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
+    fn CreateFileMappingW(
+        file: *mut c_void,
+        attributes: *const c_void,
+        protect: u32,
+        max_high: u32,
+        max_low: u32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn MapViewOfFile(
+        mapping: *mut c_void,
+        access: u32,
+        offset_high: u32,
+        offset_low: u32,
+        bytes: usize,
+    ) -> *mut c_void;
+    fn UnmapViewOfFile(address: *const c_void) -> i32;
+    fn FlushViewOfFile(address: *const c_void, bytes: usize) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
@@ -243,6 +260,90 @@ fn run(args: &[String]) -> std::io::Result<()> {
             file.write_all(value.as_bytes())?;
             file.sync_all()
         }
+        [mode, target, value, out] if mode == "open-write" => {
+            let result = match fs::OpenOptions::new().write(true).open(target) {
+                Ok(mut file) => match file.write_all(value.as_bytes()).and_then(|_| file.sync_all()) {
+                    Ok(()) => "ok".to_string(),
+                    Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+                },
+                Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, result)
+        }
+        [mode, target, value, out] if mode == "create-write" => {
+            let result = match fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(target)
+            {
+                Ok(mut file) => match file.write_all(value.as_bytes()).and_then(|_| file.sync_all()) {
+                    Ok(()) => "ok".to_string(),
+                    Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+                },
+                Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
+            };
+            fs::write(out, result)
+        }
+        [mode, target, value, out] if mode == "mmap-write" => {
+            let path_w = to_wide(target);
+            let handle = unsafe {
+                CreateFileW(
+                    path_w.as_ptr(),
+                    0xC000_0000, // GENERIC_READ | GENERIC_WRITE
+                    7,
+                    std::ptr::null(),
+                    3, // OPEN_EXISTING
+                    0x80,
+                    std::ptr::null_mut(),
+                )
+            };
+            let result = if handle == (-1isize as *mut c_void) {
+                let e = std::io::Error::last_os_error();
+                format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1))
+            } else {
+                let mapping = unsafe {
+                    CreateFileMappingW(
+                        handle,
+                        std::ptr::null(),
+                        0x04, // PAGE_READWRITE
+                        0,
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if mapping.is_null() {
+                    let e = std::io::Error::last_os_error();
+                    unsafe { CloseHandle(handle) };
+                    format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1))
+                } else {
+                    let view = unsafe {
+                        MapViewOfFile(mapping, 0x02, 0, 0, value.len()) // FILE_MAP_WRITE
+                    };
+                    let result = if view.is_null() {
+                        let e = std::io::Error::last_os_error();
+                        format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1))
+                    } else {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                value.as_ptr(),
+                                view as *mut u8,
+                                value.len(),
+                            );
+                            FlushViewOfFile(view, value.len());
+                            UnmapViewOfFile(view);
+                        }
+                        "ok".to_string()
+                    };
+                    unsafe {
+                        CloseHandle(mapping);
+                        CloseHandle(handle);
+                    }
+                    result
+                }
+            };
+            fs::write(out, result)
+        }
         [mode, target, out] if mode == "read-to" => {
             let mut data = Vec::new();
             fs::File::open(target)?.read_to_end(&mut data)?;
@@ -282,6 +383,17 @@ fn run(args: &[String]) -> std::io::Result<()> {
             };
             fs::write(out, result)
         }
+        [mode, target, out] if mode == "mtime-to" => {
+            let secs = fs::metadata(target)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| {
+                    time.duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs().to_string())
+                });
+            fs::write(out, secs.unwrap_or_else(|| "err".to_string()))
+        }
         [mode, link, target, out] if mode == "hardlink" => {
             let result = match fs::hard_link(target, link) {
                 Ok(()) => "ok".to_string(),
@@ -289,8 +401,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
             };
             fs::write(out, result)
         }
-        [mode, target, out] if mode == "open-delete" => {
-            let path_w = to_wide(target);
+        [mode, target, out] if mode == "open-delete" => {            let path_w = to_wide(target);
             let handle = unsafe {
                 CreateFileW(
                     path_w.as_ptr(),

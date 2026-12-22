@@ -10,7 +10,7 @@
 - 驱动安装/卸载与版本校验由 helper 完成：以 helper 同级的 `isobox-fs.sys` 为源（校验普通非 reparse 文件与路径不可被普通用户写入），通过 SCM 注册 `isobox-fs` 服务（`FSFilter Activity Monitor`、依赖 `FltMgr`、altitude 370000），复制到 `System32\drivers` 后启动并查询版本；启用 `virtualization.files` 时自动确保驱动运行；服务运行中镜像不一致拒绝静默升级；`--uninstall-driver` 停止并删除服务与镜像。
 - 策略按调用方二进制 SID 匹配；`IRP_MJ_CREATE` pre 回调实现 **deny 策略**：识别写类 create，把策略路径经 `FltGetVolumeFromName`/`FltGetVolumeName` 转为 NT 设备路径，允许盒 profile 与读写映射、拒绝未映射/盒内部/只读映射/系统关键路径的写与删除。
 - `virtualize` 策略（`files` 且非 `deny_writes`）：
-  - 未映射写入重定向到 `<box_dir>\virtual\<Drive>\...`（经 `IoReplaceFileObjectName` + `STATUS_REPARSE`），并按需创建虚拟父目录；盒内部/只读映射仍拒绝，profile/读写映射直通；
+  - 未映射写入重定向到 `<box_dir>\virtual\<Drive>\...`（经 `IoReplaceFileObjectName` + `STATUS_REPARSE`），并按需创建虚拟父目录；盒内部/只读映射仍拒绝，profile/读写映射直通；打开已有宿主文件写入（`FILE_OPEN`/`FILE_OPEN_IF`）时先 copy-up 宿主内容及 `FileBasicInformation`（时间戳/属性）再重定向；ADS 写入前先按需 copy-up 宿主基础文件内容，ADS 创建/覆盖/删除均在虚拟层完成，宿主不变；
   - 未映射读取：虚拟文件优先 → 墓碑隐藏（`STATUS_OBJECT_NAME_NOT_FOUND`）→ 宿主回退；
   - 未映射删除：删除虚拟副本；若宿主存在同名文件则创建 `<box_dir>\virtual\.tombstones\<Drive>\...` 墓碑，宿主文件保持不变；
   - 虚拟存储路径内部 I/O 使用直通白名单，避免自身重定向递归；规范化名称查询失败时回退 `FLT_FILE_NAME_OPENED`（支持宿主父目录尚不存在的深层新路径）；
@@ -60,8 +60,8 @@
 - 真实盒 os-test（helper 创建 `<box_dir>\virtual` 并授予继承 ACL）在启用注册表虚拟化驱动下复测通过。
 - ICMP callout（`run-icmp` 测试矩阵）针对沙盒标准用户与宿主验证通过：畸形/版本错误/带 CIDR 的 deny 策略被拒绝；`deny-all` 阻断 IPv4 `127.0.0.1`/`127.0.0.2` 与 IPv6 `::1` 的 ping 而宿主 ping 不受影响；`allow-list 127.0.0.2/32` 仅放行该地址并阻断 `127.0.0.1` 与 `::1`；`allow-list 127.0.0.0/8` 放行 IPv4 回环；`allow-list ::1/128` 仅放行 IPv6 回环；`deny-all -> allow-all` 更新与 `REMOVE_BOX` 后恢复放行；进程创建通知缓存命中且无 token 查询失败；另外在驱动停止期间预启动沙盒探测进程、再启动驱动并下发 `deny-all`，验证驱动加载时预热已存在进程缓存后该进程 ping 被阻断（`icmp_warmup_pending_process_blocked`）。真实盒 os-test（helper 下发策略 + GUI 子系统探测进程）验证 allow-all/deny-all/CIDR/域名 `localhost` 解析地址/IPv4/IPv6 策略及 TCP/UDP 回环过滤回归全部通过；无驱动时 deny-all 下 ICMP 按 v1 保持放行、TCP 过滤仍生效，API 发出 `PolicyWarning` 事件并在 helper 响应中携带降级告警。
 - Driver Verifier（Standard Flags：Special pool、Force IRQL checking、Pool tracking、I/O verification、Deadlock detection、Security checks、Miscellaneous checks、DDI compliance checks）针对 `isobox-fs.sys` 启用后重启并重跑 deny + virtualize + ICMP 测试（含 `sc stop`/`sc start` 后重载再跑 ICMP）全部通过，Verifier 记录 load 2 / unload 2，无 bugcheck；随后已重置 Verifier 并重启。
-- 后续回归（2026-12-22）：真实盒 os-test `real_box_virtualizes_rename_and_directory_delete_with_driver` 在 VM 通过，覆盖未映射宿主文件/目录 rename（递归 copy-up 与源墓碑）、虚拟文件及虚拟目录内 rename、目录删除（含空目录）墓碑与枚举隐藏、虚拟目录创建/非空删除失败/清空删除；`real_box_virtualizes_delete_recreate_and_replace_semantics_with_driver` 在 VM 通过，覆盖删除后重建文件/目录隐藏宿主旧内容与子项、rename replace 覆盖宿主文件、文件/目录覆盖已有目录被拒绝且失败后源/目标均保持原可见性（含失败 rename 源占位/墓碑回滚）；`real_box_virtualizes_rename_copyup_merge_semantics_with_driver` 在 VM 通过，覆盖宿主目录 rename copy-up 跳过顶层/嵌套墓碑、保留虚拟文件覆盖与重建目录并隐藏旧宿主子项、以及沙盒修改/删除重建后的文件 rename 不以宿主内容覆盖虚拟内容；`real_box_blocks_reparse_and_hardlink_escapes_with_driver` 在 VM 通过，覆盖 profile 内 junction 与虚拟存储内 junction 的写入仍落到目标路径的虚拟层（宿主目标不变、沙盒回读虚拟内容）以及硬链接创建被拒绝且宿主文件不变；`real_box_restores_file_after_non_deleting_delete_open_with_driver` 在 VM 通过，覆盖仅带 `DELETE` 访问（禁止共享）打开宿主文件后不设置 disposition 直接关闭时恢复宿主内容可见性，后续真实删除仍保持墓碑与宿主不变；P3 文件虚拟化回归、helper 驱动安装/卸载与版本查询、P5 ICMP 策略回归均通过；上述 rename/目录删除（含 name provider 回调）、P3 与 ICMP 测试在开启 Driver Verifier Standard Flags 后重跑全部通过且无 bugcheck。
-- Driver Verifier 复扫（2026-12-22，Standard Flags）：删除打开未提交回滚、reparse/junction 与 hardlink 边界、rename copy-up 合并（目录墓碑/虚拟覆盖/重建目录保留与文件虚拟覆盖保留）、文件边界语义、rename/目录删除、P3 文件虚拟化、P4 注册表测试矩阵（含 `KEY_FULL`/`KEY_CACHED` 合并查询、`NtQueryKey` 键名虚拟化、键 rename、安全描述符、事务 fail-closed）与 P5 ICMP（含预热与驱动卸载/重载）全部通过；期间发现并修复 `DELETE_OPENS` 静态表卸载时未释放底层 `Vec` 容量导致的 Pool Tracking `0xC4(0x62)` 泄漏，随后复扫无 bugcheck，已 `/reset` 并重启并确认无残留驱动/服务/账户/证书。
+- 后续回归（2026-12-22）：真实盒 os-test `real_box_virtualizes_rename_and_directory_delete_with_driver` 在 VM 通过，覆盖未映射宿主文件/目录 rename（递归 copy-up 与源墓碑）、虚拟文件及虚拟目录内 rename、目录删除（含空目录）墓碑与枚举隐藏、虚拟目录创建/非空删除失败/清空删除；`real_box_virtualizes_delete_recreate_and_replace_semantics_with_driver` 在 VM 通过，覆盖删除后重建文件/目录隐藏宿主旧内容与子项、rename replace 覆盖宿主文件、文件/目录覆盖已有目录被拒绝且失败后源/目标均保持原可见性（含失败 rename 源占位/墓碑回滚）；`real_box_virtualizes_rename_copyup_merge_semantics_with_driver` 在 VM 通过，覆盖宿主目录 rename copy-up 跳过顶层/嵌套墓碑、保留虚拟文件覆盖与重建目录并隐藏旧宿主子项、以及沙盒修改/删除重建后的文件 rename 不以宿主内容覆盖虚拟内容；`real_box_blocks_reparse_and_hardlink_escapes_with_driver` 在 VM 通过，覆盖 profile 内 junction 与虚拟存储内 junction 的写入仍落到目标路径的虚拟层（宿主目标不变、沙盒回读虚拟内容）以及硬链接创建被拒绝且宿主文件不变；`real_box_restores_file_after_non_deleting_delete_open_with_driver` 在 VM 通过，覆盖仅带 `DELETE` 访问（禁止共享）打开宿主文件后不设置 disposition 直接关闭时恢复宿主内容可见性，后续真实删除仍保持墓碑与宿主不变；`real_box_copies_up_existing_host_file_on_open_write_with_driver`、`real_box_preserves_file_timestamps_on_rename_copyup_with_driver`、`real_box_virtualizes_ads_with_driver` 与 `real_box_virtualizes_memory_mapped_writes_with_driver` 在 VM 通过，覆盖已有宿主文件打开写入 copy-up、copy-up 保留宿主修改时间、ADS 创建/覆盖/删除的虚拟化与宿主隔离、以及内存映射写入虚拟化（宿主不变）；P3 文件虚拟化回归、helper 驱动安装/卸载与版本查询、P5 ICMP 策略回归均通过；上述 rename/目录删除（含 name provider 回调）、P3 与 ICMP 测试在开启 Driver Verifier Standard Flags 后重跑全部通过且无 bugcheck。
+- Driver Verifier 复扫（2026-12-22，Standard Flags）：打开写入/ADS copy-up、时间戳保留、删除打开未提交回滚、reparse/junction 与 hardlink 边界、rename copy-up 合并（目录墓碑/虚拟覆盖/重建目录保留与文件虚拟覆盖保留）、文件边界语义、rename/目录删除、P3 文件虚拟化、P4 注册表测试矩阵（含 `KEY_FULL`/`KEY_CACHED` 合并查询、`NtQueryKey` 键名虚拟化、键 rename、安全描述符、事务 fail-closed）与 P5 ICMP（含预热与驱动卸载/重载）全部通过；期间发现并修复 `DELETE_OPENS` 静态表卸载时未释放底层 `Vec` 容量导致的 Pool Tracking `0xC4(0x62)` 泄漏，随后复扫无 bugcheck，已 `/reset` 并重启并确认无残留驱动/服务/账户/证书。
 - 当前限制：硬件链接创建在文件策略下统一拒绝（沙盒内应用若依赖硬链接会失败），后续可按源/目标路径白名单细化；跨卷目录 rename/合并、ADS、稀疏文件、oplock/TxF 与并发压力矩阵仍待覆盖。
 - 测试账号、用户目录、测试目录、服务、驱动文件、注册表测试键与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
@@ -108,10 +108,10 @@ sc.exe delete isobox-fs
 
 ## 待完成
 
-- P2 剩余硬化：跨卷目录合并/rename 的额外 VM 验证；文件边界（direct/paging IO、oplock、TxF、hardlink、sparse、ADS、reparse/junction 逃逸、元数据/时间戳/ACL）、性能基线与并发/多盒/恶意路径压力测试。
+- P2 剩余硬化：跨卷目录合并/rename 的额外 VM 验证；oplock、TxF 事务、稀疏文件、ACL/完整元数据保真、硬链接盒内白名单、性能基线与并发/多盒/恶意路径压力测试（reparse/junction、硬链接 fail-closed、ADS、内存映射写入、打开写入 copy-up、时间戳/属性 copy-up 已通过 VM 验证）。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
-- P4 注册表虚拟化扩展：事务化虚拟操作支持（当前 fail-closed）、load/save 拦截与语义、多用户/恶意指针缓冲加固与并发压力测试。
+- P4 注册表虚拟化扩展：事务化虚拟操作支持（当前 fail-closed）、load/save/restore/replace 通知（标准沙盒账户由系统特权检查先返回 1314/5；特权沙盒账户场景尚未覆盖）、其他 KEY_INFORMATION 类、多用户/恶意指针缓冲加固与并发压力测试。
 - P5 ICMP callout 加固：多盒策略并发更新压力测试、入站/非 echo ICMP 语义扩展（当前不承诺）。
-- 文件虚拟化并发/多盒/压力测试（单盒 deny + virtualize + 注册表虚拟化 + ICMP 已通过 Driver Verifier Standard Flags 验证）。
+- 文件虚拟化并发/多盒/压力测试（单盒 deny + virtualize + 注册表虚拟化 + ICMP 已通过 Driver Verifier Standard Flags 验证）；正式 EV/WHQL/Attestation 签名与发布安装器待完成。
 
 旧 C 原型保留在 `../isobox-fs/` 作为参考，待 Rust 驱动功能对齐后再决定移除。

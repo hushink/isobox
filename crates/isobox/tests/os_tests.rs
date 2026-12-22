@@ -3869,3 +3869,475 @@ fn real_box_restores_file_after_non_deleting_delete_open_with_driver() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_copies_up_existing_host_file_on_open_write_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-write-copyup-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-wrcopy-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let edit = host.join("edit.txt");
+    std::fs::write(&edit, "host-content").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-wrcopy-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let virtual_root = api.store().layout().box_dir(&rec.id).join("virtual");
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    let result = action(
+        format!(
+            "open-write \"{}\" \"sandbox-edit\" \"{}\"",
+            edit.display(),
+            profile.join("open-write-result.txt").display()
+        ),
+        "open-write-result.txt",
+    );
+    assert_eq!(result, "ok", "opening an existing host file for write must copy it up");
+    assert_eq!(
+        read_sandbox(&edit, "read-open-write.txt").as_deref(),
+        Some("sandbox-edit")
+    );
+    assert_eq!(std::fs::read_to_string(&edit).unwrap(), "host-content");
+    let host_rel = host.strip_prefix(r"C:\").unwrap().to_path_buf();
+    let virt = virtual_root.join("C").join(host_rel).join("edit.txt");
+    assert_eq!(std::fs::read_to_string(&virt).unwrap(), "sandbox-edit");
+
+    let result = action(
+        format!(
+            "open-write \"{}\" \"next-content\" \"{}\"",
+            edit.display(),
+            profile.join("open-write-result2.txt").display()
+        ),
+        "open-write-result2.txt",
+    );
+    assert_eq!(result, "ok");
+    assert_eq!(
+        read_sandbox(&edit, "read-open-write2.txt").as_deref(),
+        Some("next-content")
+    );
+    assert_eq!(std::fs::read_to_string(&edit).unwrap(), "host-content");
+
+    println!("SUMMARY|real-box-write-copyup|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn real_box_preserves_file_timestamps_on_rename_copyup_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-timestamp-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-stamp-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let stamp = host.join("stamp.txt");
+    std::fs::write(&stamp, "stamp-content").unwrap();
+    let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(old_time))
+        .unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-stamp-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+
+    let moved = host.join("moved.txt");
+    assert_eq!(
+        action(
+            format!(
+                "rename \"{}\" \"{}\" \"{}\"",
+                stamp.display(),
+                moved.display(),
+                profile.join("rename-stamp.txt").display()
+            ),
+            "rename-stamp.txt"
+        ),
+        "ok"
+    );
+    assert_eq!(
+        std::fs::metadata(&stamp)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        1_600_000_000
+    );
+    let mtime = action(
+        format!(
+            "mtime-to \"{}\" \"{}\"",
+            moved.display(),
+            profile.join("mtime-moved.txt").display()
+        ),
+        "mtime-moved.txt",
+    );
+    assert_eq!(mtime, "1600000000");
+
+    println!("SUMMARY|real-box-timestamp-copyup|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn real_box_virtualizes_ads_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-ads-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-ads-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let base = host.join("base.txt");
+    std::fs::write(&base, "host-base").unwrap();
+    let host_ads = host.join("base.txt:hoststream");
+    std::fs::write(&host_ads, "host-ads").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-ads-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    let new_ads = host.join("base.txt:newstream");
+    let result = action(
+        format!(
+            "create-write \"{}\" \"sandbox-new\" \"{}\"",
+            new_ads.display(),
+            profile.join("ads-new-result.txt").display()
+        ),
+        "ads-new-result.txt",
+    );
+    assert_eq!(result, "ok");
+    assert!(
+        !new_ads.exists(),
+        "ADS write must not reach host"
+    );
+    assert_eq!(std::fs::read_to_string(&base).unwrap(), "host-base");
+    assert_eq!(
+        read_sandbox(&base, "read-base-after-ads.txt").as_deref(),
+        Some("host-base")
+    );
+    assert_eq!(
+        read_sandbox(&new_ads, "read-new-ads.txt").as_deref(),
+        Some("sandbox-new")
+    );
+
+    let result = action(
+        format!(
+            "create-write \"{}\" \"sandbox-over\" \"{}\"",
+            host_ads.display(),
+            profile.join("ads-over-result.txt").display()
+        ),
+        "ads-over-result.txt",
+    );
+    assert_eq!(result, "ok");
+    assert_eq!(std::fs::read_to_string(&host_ads).unwrap(), "host-ads");
+    assert_eq!(
+        read_sandbox(&base, "read-base-after-ads-over.txt").as_deref(),
+        Some("host-base")
+    );
+    assert_eq!(
+        read_sandbox(&host_ads, "read-host-ads.txt").as_deref(),
+        Some("sandbox-over")
+    );
+
+    let result = action(
+        format!(
+            "delete-probe \"{}\" \"{}\"",
+            host_ads.display(),
+            profile.join("ads-delete-result.txt").display()
+        ),
+        "ads-delete-result.txt",
+    );
+    assert_eq!(result, "GONE");
+    assert!(read_sandbox(&host_ads, "read-ads-after-delete.txt").is_none());
+    assert_eq!(std::fs::read_to_string(&host_ads).unwrap(), "host-ads");
+    assert_eq!(
+        read_sandbox(&base, "read-base-after-ads-delete.txt").as_deref(),
+        Some("host-base")
+    );
+
+    println!("SUMMARY|real-box-ads-isolation|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn real_box_virtualizes_memory_mapped_writes_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-mmap-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-mmap-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let data = host.join("map.txt");
+    std::fs::write(&data, "host-content").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-mmap-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let virtual_root = api.store().layout().box_dir(&rec.id).join("virtual");
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    let result = action(
+        format!(
+            "mmap-write \"{}\" \"sandbox-map!\" \"{}\"",
+            data.display(),
+            profile.join("mmap-result.txt").display()
+        ),
+        "mmap-result.txt",
+    );
+    assert_eq!(result, "ok");
+    assert_eq!(
+        read_sandbox(&data, "read-mapped.txt").as_deref(),
+        Some("sandbox-map!")
+    );
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "host-content");
+    let host_rel = host.strip_prefix(r"C:\").unwrap().to_path_buf();
+    let virt = virtual_root.join("C").join(host_rel).join("map.txt");
+    assert_eq!(std::fs::read_to_string(&virt).unwrap(), "sandbox-map!");
+
+    println!("SUMMARY|real-box-mmap-virtualize|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

@@ -1295,7 +1295,7 @@ unsafe fn copy_file_contents(
         flt_create_ex(
             host_instance,
             host_path,
-            FILE_READ_DATA | SYNCHRONIZE,
+            FILE_READ_DATA | 0x0080 | SYNCHRONIZE,
             FILE_OPEN,
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             0,
@@ -1306,7 +1306,7 @@ unsafe fn copy_file_contents(
         flt_create_ex(
             virtual_instance,
             virtual_path,
-            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | 0x0100 | SYNCHRONIZE,
             5, // FILE_OVERWRITE_IF
             FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
             FILE_ATTRIBUTE_NORMAL,
@@ -1376,11 +1376,84 @@ unsafe fn copy_file_contents(
             break;
         }
     }
+    if result.is_ok() {
+        let mut basic = [0u8; 40];
+        let mut returned = 0u32;
+        let status = unsafe {
+            flt::FltQueryInformationFile(
+                host_instance,
+                host_object,
+                basic.as_mut_ptr() as *mut c_void,
+                basic.len() as u32,
+                4, // FileBasicInformation
+                &mut returned,
+            )
+        };
+        if status >= 0 {
+            let _ = unsafe {
+                flt::FltSetInformationFile(
+                    virtual_instance,
+                    virt_object,
+                    basic.as_mut_ptr() as *mut c_void,
+                    basic.len() as u32,
+                    4, // FileBasicInformation
+                )
+            };
+        }
+    }
     unsafe {
         close_dir_object(host_handle, host_object);
         close_dir_object(virt_handle, virt_object);
     }
     result
+}
+
+fn ads_base_path(path: &[u16]) -> Option<&[u16]> {
+    let mut last_sep = None;
+    for (index, &unit) in path.iter().enumerate() {
+        if unit == b'\\' as u16 {
+            last_sep = Some(index);
+        }
+    }
+    let start = last_sep.map(|index| index + 1).unwrap_or(0);
+    let colon = path
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find_map(|(index, &unit)| (unit == b':' as u16).then_some(index))?;
+    if colon == 0 {
+        return None;
+    }
+    Some(&path[..colon])
+}
+
+unsafe fn copy_up_host_file_if_missing(
+    policy: &Policy,
+    host_instance: flt::PFLT_INSTANCE,
+    volume: &VolumeMap,
+    host_path: &[u16],
+    virtual_path: &[u16],
+) -> Result<(), NTSTATUS> {
+    if host_instance.is_null() {
+        return Ok(());
+    }
+    let virtual_kind = unsafe { probe_kind(null_mut(), virtual_path) }?;
+    if virtual_kind.is_some() {
+        return Ok(());
+    }
+    let host_kind = unsafe { probe_kind(host_instance, host_path) }?;
+    if host_kind != Some(false) {
+        return Ok(());
+    }
+    if unsafe { tombstone_blocks(policy, volume, host_path) }? {
+        return Ok(());
+    }
+    let Some(box_instance) = (unsafe { instance_for_policy_box(policy) }) else {
+        return Err(STATUS_UNSUCCESSFUL);
+    };
+    let copied = unsafe { copy_file_contents(host_instance, host_path, box_instance, virtual_path) };
+    unsafe { flt::FltObjectDereference(box_instance as *mut c_void) };
+    copied
 }
 
 const MAX_COPY_DIR_DEPTH: u32 = 32;
@@ -2608,6 +2681,32 @@ unsafe fn virtualize_with_name(
                 return unsafe { deny_pre_create(data) };
             };
             if unsafe { ensure_parent_dirs(&policy.box_dir, &vpath) } < 0 {
+                return unsafe { deny_pre_create(data) };
+            }
+            if let Some(host_base) = ads_base_path(host_path) {
+                if let Some(virtual_base) = ads_base_path(&vpath) {
+                    if unsafe {
+                        copy_up_host_file_if_missing(
+                            policy,
+                            instance,
+                            volume,
+                            host_base,
+                            virtual_base,
+                        )
+                    }
+                    .is_err()
+                    {
+                        return unsafe { deny_pre_create(data) };
+                    }
+                }
+            }
+            let disposition = (options >> 24) & 0xFF;
+            if matches!(disposition, 1 | 3)
+                && unsafe {
+                    copy_up_host_file_if_missing(policy, instance, volume, host_path, &vpath)
+                }
+                .is_err()
+            {
                 return unsafe { deny_pre_create(data) };
             }
             unsafe { redirect_create(data, &mut vpath) }
