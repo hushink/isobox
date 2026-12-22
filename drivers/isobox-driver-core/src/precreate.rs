@@ -4,6 +4,18 @@
 /// MAXIMUM_ALLOWED | GENERIC_WRITE | GENERIC_ALL
 pub const WRITE_LIKE_ACCESS_MASK: u32 = 0x520D_0006;
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+const DELETE_ACCESS: u32 = 0x0001_0000;
+
+pub fn classify_create_access(desired_access: u32, options: u32) -> crate::virt::Access {
+    let create_options = options & 0x00FF_FFFF;
+    if desired_access & DELETE_ACCESS != 0 || create_options & FILE_DELETE_ON_CLOSE != 0 {
+        return crate::virt::Access::Delete;
+    }
+    if is_write_like_create(desired_access, options) {
+        return crate::virt::Access::Write;
+    }
+    crate::virt::Access::Read
+}
 
 pub fn is_write_like_create(desired_access: u32, options: u32) -> bool {
     if desired_access & WRITE_LIKE_ACCESS_MASK != 0 {
@@ -141,5 +153,27 @@ mod tests {
         assert!(!path_within(&profile_slash, &w(r"\Device\HarddiskVolume3\isobox\boxes\ibx_0123456789ab\profile2")));
         assert!(path_within(&profile_slash, &profile_slash));
         assert!(!path_within(&w(""), &p));
+    }
+
+    #[test]
+    fn classifies_virtualize_create_access() {
+        use crate::virt::Access;
+        let file_open = 1u32 << 24;
+        let create_always = 5u32 << 24;
+        assert_eq!(classify_create_access(0x0010_0000, file_open), Access::Read);
+        assert_eq!(classify_create_access(0, file_open), Access::Read);
+        assert_eq!(classify_create_access(0x0001_0000, file_open), Access::Delete);
+        assert_eq!(
+            classify_create_access(0x0001_0000 | 0x0010_0000, file_open),
+            Access::Delete
+        );
+        assert_eq!(classify_create_access(0, file_open | 0x1000), Access::Delete);
+        assert_eq!(
+            classify_create_access(0x4000_0000, create_always | 0x1000),
+            Access::Delete
+        );
+        assert_eq!(classify_create_access(0x4000_0000, create_always), Access::Write);
+        assert_eq!(classify_create_access(0, 0), Access::Write);
+        assert_eq!(classify_create_access(0x0000_0002, file_open), Access::Write);
     }
 }

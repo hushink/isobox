@@ -19,6 +19,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .allowlist_function("FltGetVolumeName")
         .allowlist_function("FltObjectDereference")
         .allowlist_function("FltSetCallbackDataDirty")
+        .allowlist_function("FltCreateFileEx2")
+        .allowlist_function("FltClose")
+        .allowlist_function("IoReplaceFileObjectName")
         .allowlist_function("WdmlibIoCreateDeviceSecure")
         .allowlist_type("FLT_REGISTRATION")
         .allowlist_type("FLT_OPERATION_REGISTRATION")
@@ -36,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .allowlist_type("FLT_RELATED_OBJECTS")
         .allowlist_type("FLT_INSTANCE")
         .allowlist_type("FLT_VOLUME")
+        .allowlist_type("OBJECT_ATTRIBUTES")
         .generate()?;
 
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());

@@ -8,7 +8,12 @@
 - 创建控制设备 `\Device\IsoboxControl` / 符号链接 `\DosDevices\IsoboxControl`，SDDL 仅允许 `SYSTEM` 与 `Administrators` 完全访问。
 - 处理 IOCTL `0x0022A004`（`SET_BOX_POLICY`）与 `0x0022A008`（`REMOVE_BOX`），载荷与 `crates/isobox/src/driver.rs` 的协议 v2 一致（UTF-16LE、文件/注册表映射列表、strategy 标志）。
 - 策略按调用方二进制 SID 匹配；`IRP_MJ_CREATE` pre 回调实现 **deny 策略**：识别写类 create，把策略路径经 `FltGetVolumeFromName`/`FltGetVolumeName` 转为 NT 设备路径，允许盒 profile 与读写映射、拒绝未映射/盒内部/只读映射/系统关键路径的写与删除。
-- `virtualize` 策略当前返回 `STATUS_NOT_SUPPORTED`（fail-closed），直到重定向/读合并/枚举/墓碑回调实现。
+- `virtualize` 策略（`files` 且非 `deny_writes`）：
+  - 未映射写入重定向到 `<box_dir>\virtual\<Drive>\...`（经 `IoReplaceFileObjectName` + `STATUS_REPARSE`），并按需创建虚拟父目录；盒内部/只读映射仍拒绝，profile/读写映射直通；
+  - 未映射读取：虚拟文件优先 → 墓碑隐藏（`STATUS_OBJECT_NAME_NOT_FOUND`）→ 宿主回退；
+  - 未映射删除：删除虚拟副本；若宿主存在同名文件则创建 `<box_dir>\virtual\.tombstones\<Drive>\...` 墓碑，宿主文件保持不变；
+  - 虚拟存储路径内部 I/O 使用直通白名单，避免自身重定向递归；规范化名称查询失败时回退 `FLT_FILE_NAME_OPENED`（支持宿主父目录尚不存在的深层新路径）；
+  - 目录创建重定向与虚拟独有目录枚举已支持；宿主目录与虚拟目录同时存在时当前退回宿主枚举（完整目录合并与墓碑过滤待实现）；目录删除、rename 目标打开等操作 fail-closed。
 - `isobox-driver-core` 中的纯逻辑均有宿主机单元测试：
   - `wire`：协议 v2 解析与校验；
   - `sid`：SID 字符串到二进制 SID；
@@ -23,15 +28,18 @@
 
 运行时测试全部通过：
 
-- 畸形 `SET_BOX_POLICY` 拒绝（`ERROR_INVALID_PARAMETER`）、未知 IOCTL 拒绝、`virtualize` 策略拒绝（`ERROR_NOT_SUPPORTED`，保持 fail-closed）。
+- 畸形 `SET_BOX_POLICY` 拒绝（`ERROR_INVALID_PARAMETER`）、未知 IOCTL 拒绝。
 - deny 策略（`files` + `deny_writes`）针对沙盒标准用户：
   - 盒 profile 写入/删除允许；
   - 盒内部 `policy.toml` 写入/新建/删除拒绝（`ERROR_ACCESS_DENIED`）；
   - 读写映射写入/删除允许；只读映射写入/删除拒绝；
   - 未映射路径写入/删除拒绝，未映射已有文件读取允许；
   - 沙盒用户打开 `\\.\IsoboxControl` 被拒绝。
-- `REMOVE_BOX` 后未映射路径与盒内部路径写入/删除恢复允许；重复移除不存在的盒返回成功；策略移除后控制设备仍只允许管理员访问。
-- `sc stop isobox-fs` 成功卸载并从 `fltmc filters` 消失，`sc start` 可重新加载。
+- virtualize 策略（`files` 且非 `deny_writes`）针对沙盒标准用户：
+  - 未映射写入落到虚拟存储而非宿主，宿主文件保持原内容；虚拟读取优先，虚拟删除后墓碑隐藏宿主文件且宿主文件不变；
+  - 深层新路径与虚拟目录内写入成功（虚拟父目录自动创建，宿主目录不创建）；目录创建成功；虚拟独有目录枚举可见；宿主目录枚举仍可见宿主条目；
+  - profile 直通、盒内部拒绝、读写映射直通、只读映射拒绝、控制设备拒绝。
+- 管理员侧验证宿主/虚拟存储/墓碑文件存在性与内容，并验证 `REMOVE_BOX` 后恢复宿主直写；`sc stop isobox-fs` 成功卸载并从 `fltmc filters` 消失。
 - 测试账号、用户目录、测试目录、服务、驱动文件与测试证书均已清理；VM 保留 testsigning 开启与 Secure Boot 关闭状态以便后续驱动测试，并保留 `before-isobox-driver-test` 检查点。
 
 ## 构建
@@ -77,7 +85,8 @@ sc.exe delete isobox-fs
 
 ## 待完成
 
-- P2 virtualize 策略的内核回调：写/删重定向、读合并、目录枚举合并、墓碑。
+- P2 完整目录枚举合并（虚拟+宿主条目合并、墓碑过滤，跨多次查询状态）；目录删除/rename 语义；性能与并发压力测试。
+- P3 真实 box 集成：helper 需确保盒账户对 `<box_dir>\virtual` 有写权限并管理其生命周期。
 - P4 `CmRegisterCallbackEx` + `STATUS_CALLBACK_BYPASS` 注册表透明重定向回调。
 - P5 ICMP WFP callout 驱动与 ICMP echo 归属验证。
 - Driver Verifier 与并发/压力测试。

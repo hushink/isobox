@@ -1,5 +1,7 @@
 //! File-virtualization routing core (shared by the minifilter and host tests).
 
+use alloc::vec::Vec;
+
 pub const VIRT_MAX_MAPPINGS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +261,226 @@ pub fn build_virtual_path(
     Some(pos)
 }
 
+fn normalize_nt_path(raw: &[u16]) -> Option<&[u16]> {
+    if raw.is_empty() || !is_sep(raw[0]) || raw.contains(&0) {
+        return None;
+    }
+    let mut len = raw.len();
+    while len > 1 && is_sep(raw[len - 1]) {
+        len -= 1;
+    }
+    let raw = &raw[..len];
+    if len == 1 {
+        return Some(raw);
+    }
+    let mut comp_start = 1usize;
+    let mut i = 1usize;
+    while i <= len {
+        if i == len || is_sep(raw[i]) {
+            if i == comp_start {
+                return None;
+            }
+            let comp = &raw[comp_start..i];
+            if comp == [b'.' as u16] || comp == [b'.' as u16, b'.' as u16] {
+                return None;
+            }
+            comp_start = i + 1;
+        }
+        i += 1;
+    }
+    Some(raw)
+}
+
+fn nt_starts_with_volume(name: &[u16], volume: &[u16]) -> bool {
+    if volume.len() < 2 || name.len() < volume.len() {
+        return false;
+    }
+    for i in 0..volume.len() {
+        if fold_char(name[i]) != fold_char(volume[i]) {
+            return false;
+        }
+    }
+    name.len() == volume.len() || is_sep(name[volume.len()])
+}
+
+pub fn nt_path_to_dos(name: &[u16], volume: &[u16], drive_letter: u8) -> Option<Vec<u16>> {
+    let drive = fold_char(drive_letter as u16);
+    if !path_is_drive_letter(drive) {
+        return None;
+    }
+    let volume = normalize_nt_path(volume)?;
+    let name = normalize_nt_path(name)?;
+    if !nt_starts_with_volume(name, volume) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(name.len() - volume.len() + 3);
+    out.push(drive);
+    out.push(b':' as u16);
+    if name.len() == volume.len() {
+        out.push(b'\\' as u16);
+    } else {
+        for &c in &name[volume.len()..] {
+            out.push(if is_sep(c) { b'\\' as u16 } else { c });
+        }
+    }
+    Some(out)
+}
+
+pub fn dos_path_to_nt(dos_path: &[u16], volume: &[u16]) -> Option<Vec<u16>> {
+    let volume = normalize_nt_path(volume)?;
+    if volume.len() < 2
+        || dos_path.len() < 3
+        || !path_is_drive_letter(dos_path[0])
+        || dos_path[1] != b':' as u16
+        || !is_sep(dos_path[2])
+    {
+        return None;
+    }
+    let mut len = dos_path.len();
+    while len > 3 && is_sep(dos_path[len - 1]) {
+        len -= 1;
+    }
+    let path = &dos_path[..len];
+    if path.contains(&0) {
+        return None;
+    }
+    let mut comp_start = 3usize;
+    let mut i = 3usize;
+    while i <= len {
+        if i == len || is_sep(path[i]) {
+            let comp_len = i - comp_start;
+            if comp_len == 0 {
+                if !(i == len && len == 3) {
+                    return None;
+                }
+            } else if (comp_len == 1 && path[comp_start] == b'.' as u16)
+                || (comp_len == 2
+                    && path[comp_start] == b'.' as u16
+                    && path[comp_start + 1] == b'.' as u16)
+            {
+                return None;
+            }
+            comp_start = i + 1;
+        }
+        i += 1;
+    }
+    let mut out = Vec::with_capacity(volume.len() + len);
+    out.extend_from_slice(volume);
+    if len > 3 {
+        for &c in &path[2..] {
+            out.push(if is_sep(c) { b'\\' as u16 } else { c });
+        }
+    }
+    Some(out)
+}
+
+fn starts_with_ascii_ci(raw: &[u16], prefix: &[u8]) -> bool {
+    if raw.len() < prefix.len() {
+        return false;
+    }
+    for (i, &b) in prefix.iter().enumerate() {
+        if fold_char(raw[i]) != fold_char(b as u16) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn opened_dos_path(raw: &[u16]) -> Option<&[u16]> {
+    if starts_with_ascii_ci(raw, b"\\??\\") {
+        let rest = &raw[4..];
+        if rest.len() >= 3
+            && path_is_drive_letter(rest[0])
+            && rest[1] == b':' as u16
+            && is_sep(rest[2])
+        {
+            return Some(rest);
+        }
+        return None;
+    }
+    if starts_with_ascii_ci(raw, b"\\DosDevices\\") {
+        let rest = &raw[12..];
+        if rest.len() >= 3
+            && path_is_drive_letter(rest[0])
+            && rest[1] == b':' as u16
+            && is_sep(rest[2])
+        {
+            return Some(rest);
+        }
+        return None;
+    }
+    if raw.len() >= 3
+        && path_is_drive_letter(raw[0])
+        && raw[1] == b':' as u16
+        && is_sep(raw[2])
+    {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+pub fn build_virtual_path_nt(
+    box_dir: &[u16],
+    drive_letter: u8,
+    volume: &[u16],
+    host_name: &[u16],
+    tombstone: bool,
+    out: &mut [u16],
+) -> Option<usize> {
+    let box_dir = normalize_nt_path(box_dir)?;
+    let volume = normalize_nt_path(volume)?;
+    let host_name = normalize_nt_path(host_name)?;
+    if !nt_starts_with_volume(host_name, volume) {
+        return None;
+    }
+    let drive = fold_char(drive_letter as u16);
+    if !path_is_drive_letter(drive) {
+        return None;
+    }
+    const VIRT: &[u8] = b"\\virtual";
+    const TOMBS: &[u8] = b"\\.tombstones";
+    if box_dir.len() + VIRT.len() + if tombstone { TOMBS.len() } else { 0 } + 2 > out.len() {
+        return None;
+    }
+    let mut pos = 0usize;
+    for &c in box_dir {
+        out[pos] = if is_sep(c) { b'\\' as u16 } else { c };
+        pos += 1;
+    }
+    for &b in VIRT {
+        out[pos] = b as u16;
+        pos += 1;
+    }
+    if tombstone {
+        for &b in TOMBS {
+            out[pos] = b as u16;
+            pos += 1;
+        }
+    }
+    if pos + 1 > out.len() {
+        return None;
+    }
+    out[pos] = b'\\' as u16;
+    pos += 1;
+    if pos + 1 > out.len() {
+        return None;
+    }
+    out[pos] = drive;
+    pos += 1;
+    let rest = &host_name[volume.len()..];
+    if !rest.is_empty() {
+        if pos + rest.len() > out.len() {
+            return None;
+        }
+        for &c in rest {
+            out[pos] = if is_sep(c) { b'\\' as u16 } else { c };
+            pos += 1;
+        }
+    }
+    Some(pos)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +599,120 @@ mod tests {
         let ro_file = w(r"C:\Data\RO\x");
         assert_eq!(route_path(&deny, &ro_file, Access::Write), Route::DenyReadOnly);
         assert_eq!(route_path(&deny, &prof, Access::Write), Route::Box);
+    }
+
+    #[test]
+    fn converts_nt_paths_to_dos_for_routing() {
+        let vol = w(r"\Device\HarddiskVolume3");
+        let host = w(r"\Device\HarddiskVolume3\Users\host\a.txt");
+        assert_eq!(
+            nt_path_to_dos(&host, &vol, b'c'),
+            Some(w(r"C:\Users\host\a.txt"))
+        );
+        let host_lower = w(r"\device\harddiskvolume3\Windows\a.dll");
+        assert_eq!(
+            nt_path_to_dos(&host_lower, &vol, b'C'),
+            Some(w(r"C:\Windows\a.dll"))
+        );
+        assert_eq!(
+            nt_path_to_dos(&vol, &w(r"\Device\HarddiskVolume3\"), b'C'),
+            Some(w(r"C:\"))
+        );
+        assert_eq!(
+            nt_path_to_dos(
+                &w(r"\Device\HarddiskVolume3\Users\"),
+                &w(r"\Device\HarddiskVolume3\"),
+                b'C'
+            ),
+            Some(w(r"C:\Users"))
+        );
+        assert_eq!(
+            nt_path_to_dos(&w(r"\Device\HarddiskVolume30\Users"), &vol, b'C'),
+            None
+        );
+        assert_eq!(nt_path_to_dos(&w(r"\Device\HarddiskVolume3"), &vol, b'1'), None);
+        assert_eq!(nt_path_to_dos(&w(r"Users\a"), &vol, b'C'), None);
+        assert_eq!(nt_path_to_dos(&w(r"\Device\HarddiskVolume3\Users\..\x"), &vol, b'C'), None);
+        assert_eq!(nt_path_to_dos(&w(r"\Device\HarddiskVolume3\Users\\x"), &vol, b'C'), None);
+        assert_eq!(nt_path_to_dos(&host, &w(""), b'C'), None);
+    }
+
+    #[test]
+    fn converts_opened_dos_paths_to_nt() {
+        let vol = w(r"\Device\HarddiskVolume3");
+        assert_eq!(
+            dos_path_to_nt(&w(r"C:\Users\host\a.txt"), &vol),
+            Some(w(r"\Device\HarddiskVolume3\Users\host\a.txt"))
+        );
+        assert_eq!(
+            dos_path_to_nt(&w("c:/Users/host/a.txt"), &w(r"\Device\HarddiskVolume3\")),
+            Some(w(r"\Device\HarddiskVolume3\Users\host\a.txt"))
+        );
+        assert_eq!(
+            dos_path_to_nt(&w(r"C:\"), &vol),
+            Some(w(r"\Device\HarddiskVolume3"))
+        );
+        assert_eq!(dos_path_to_nt(&w(r"relative\x"), &vol), None);
+        assert_eq!(dos_path_to_nt(&w(r"1:\x"), &vol), None);
+        assert_eq!(dos_path_to_nt(&w(r"C:\x"), &w("")), None);
+        assert_eq!(dos_path_to_nt(&w(r"C:\x"), &w(r"relative")), None);
+        assert_eq!(dos_path_to_nt(&w(r"C:\Users\..\x"), &vol), None);
+    }
+
+    #[test]
+    fn strips_opened_dos_device_prefixes() {
+        let c = w(r"C:\Users\host\a.txt");
+        assert_eq!(opened_dos_path(&w(r"\??\C:\Users\host\a.txt")), Some(c.as_slice()));
+        assert_eq!(opened_dos_path(&w(r"\DosDevices\C:\Users\host\a.txt")), Some(c.as_slice()));
+        assert_eq!(opened_dos_path(&w(r"\dosdevices\c:\Users\host\a.txt")), Some(w(r"c:\Users\host\a.txt").as_slice()));
+        assert_eq!(opened_dos_path(&c), Some(c.as_slice()));
+        assert_eq!(opened_dos_path(&w(r"\Device\HarddiskVolume3\Users")), None);
+        assert_eq!(opened_dos_path(&w(r"\??\relative")), None);
+        assert_eq!(opened_dos_path(&w("")), None);
+    }
+
+    #[test]
+    fn builds_virtual_nt_paths() {
+        let box_nt = w(r"\Device\HarddiskVolume3\isobox\boxes\ibx_0123456789ab");
+        let vol = w(r"\Device\HarddiskVolume3");
+        let host = w(r"\Device\HarddiskVolume3\Users\host\a.txt");
+        let mut out = [0u16; 512];
+        let n = build_virtual_path_nt(&box_nt, b'c', &vol, &host, false, &mut out).unwrap();
+        assert_eq!(
+            text(&out[..n]),
+            r"\Device\HarddiskVolume3\isobox\boxes\ibx_0123456789ab\virtual\C\Users\host\a.txt"
+        );
+        let n = build_virtual_path_nt(&box_nt, b'c', &vol, &host, true, &mut out).unwrap();
+        assert_eq!(
+            text(&out[..n]),
+            r"\Device\HarddiskVolume3\isobox\boxes\ibx_0123456789ab\virtual\.tombstones\C\Users\host\a.txt"
+        );
+        let vol4 = w(r"\Device\HarddiskVolume4");
+        let host4 = w(r"\Device\HarddiskVolume4\Users\host\b.txt");
+        let n = build_virtual_path_nt(&box_nt, b'd', &vol4, &host4, false, &mut out).unwrap();
+        assert_eq!(
+            text(&out[..n]),
+            r"\Device\HarddiskVolume3\isobox\boxes\ibx_0123456789ab\virtual\D\Users\host\b.txt"
+        );
+        let n = build_virtual_path_nt(&box_nt, b'C', &vol, &vol, false, &mut out).unwrap();
+        assert_eq!(
+            text(&out[..n]),
+            r"\Device\HarddiskVolume3\isobox\boxes\ibx_0123456789ab\virtual\C"
+        );
+        let box_slash = w(r"\Device\HarddiskVolume3\isobox\boxes\ibx_0123456789ab\");
+        let host_slash = w(r"\device\harddiskvolume3\Users\host\");
+        let n = build_virtual_path_nt(&box_slash, b'C', &vol, &host_slash, false, &mut out).unwrap();
+        assert_eq!(
+            text(&out[..n]),
+            r"\Device\HarddiskVolume3\isobox\boxes\ibx_0123456789ab\virtual\C\Users\host"
+        );
+        let mut small = [0u16; 20];
+        assert!(build_virtual_path_nt(&box_nt, b'C', &vol, &host, false, &mut small).is_none());
+        assert!(build_virtual_path_nt(&box_nt, b'C', &vol, &host4, false, &mut out).is_none());
+        assert!(build_virtual_path_nt(&box_nt, b'1', &vol, &host, false, &mut out).is_none());
+        assert!(build_virtual_path_nt(&w(""), b'C', &vol, &host, false, &mut out).is_none());
+        assert!(build_virtual_path_nt(&box_nt, b'C', &vol, &w(r"\Device\HarddiskVolume3\Users\..\x"), false, &mut out).is_none());
+        assert!(build_virtual_path_nt(&box_nt, b'C', &vol, &w(r"\Device\HarddiskVolume3\Users\\x"), false, &mut out).is_none());
+        assert!(build_virtual_path_nt(&box_nt, b'C', &w(""), &host, false, &mut out).is_none());
     }
 }
