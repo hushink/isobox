@@ -1,0 +1,28 @@
+[package]
+name = "isobox_fs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[package.metadata.wdk.driver-model]
+driver-type = "WDM"
+
+[dependencies]
+isobox-driver-core = { path = "../isobox-driver-core" }
+wdk = "0.5.0"
+wdk-alloc = "0.4.2"
+wdk-panic = "0.5.0"
+wdk-sys = "0.5.2"
+
+[build-dependencies]
+bindgen = "0.73.2"
+wdk-build = { version = "0.6.0", features = ["nightly"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

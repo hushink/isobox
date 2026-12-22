@@ -13,3 +13,6 @@ __pycache__/
 .ruff_cache/
 .codegraph/
 /drivers/isobox-fs/build/
+/drivers/isobox-fs-rs/build/
+/drivers/isobox-fs-rs/target/
+/drivers/isobox-driver-core/target/

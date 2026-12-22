@@ -1,6 +1,6 @@
 # v2 设计评审：不透明虚拟化、服务隔离与 ICMP
 
-状态：设计已评审确认，进入实现阶段（P1 驱动骨架已编译；P2-P5 路由/策略纯 C 核心已实现并有宿主机测试；内核回调/WFP callout 与 VM 运行时验证待完成）。v1 已交付显式文件/注册表 ACL 映射、按 SID 的 WFP TCP/UDP 出入站过滤与 Job/ACL 隔离；本文件评估剩余三项需要内核态能力的隔离缺口，并给出分阶段原型计划。结论是：**文件虚拟化与 ICMP 需要自研内核驱动；注册表透明重定向需通过 `CmRegisterCallbackEx` + `STATUS_CALLBACK_BYPASS` 内核回调实现；Windows 服务在当前标准用户模型下已被系统边界阻断**。
+状态：设计已评审确认，进入实现阶段（Rust 驱动 `drivers/isobox-fs-rs/` 已实现 P1 控制设备/策略表与 deny pre-create 回调并通过 WDK 编译；P2-P5 路由/策略纯逻辑已迁移到 Rust `drivers/isobox-driver-core/` 并有宿主机测试；virtualize 回调、注册表回调、WFP callout 与 VM 运行时验证待完成；旧 C 原型 `drivers/isobox-fs/` 保留为参考）。v1 已交付显式文件/注册表 ACL 映射、按 SID 的 WFP TCP/UDP 出入站过滤与 Job/ACL 隔离；本文件评估剩余三项需要内核态能力的隔离缺口，并给出分阶段原型计划。结论是：**文件虚拟化与 ICMP 需要自研内核驱动；注册表透明重定向需通过 `CmRegisterCallbackEx` + `STATUS_CALLBACK_BYPASS` 内核回调实现；Windows 服务在当前标准用户模型下已被系统边界阻断**。
 
 评审确认（2026-12-22 更新）：
 1. 注册表透明重定向为 v2 必做项（P4 必须交付，不以“显式 ACL 映射 + 拒绝未映射写”替代）。
@@ -81,11 +81,11 @@ v1 实测结论：`IcmpSendEcho` 经内核 NSI/nsiproxy 事务发出，在 WFP `
 | 阶段 | 交付 | 退出标准 |
 | --- | --- | --- |
 | P0（本次） | 本设计评审、服务边界 OS 测试、v1 降级语义确认 | 评审确认路线与优先级 |
-| P1 | 用户态控制协议与 fail-closed 降级已实现（`src/driver.rs`、helper `ApplyVirtualizationPolicy`、`virtualization.files` 策略、`virtualization.json` 状态跟踪）；内核 minifilter 骨架已实现并编译通过（`drivers/isobox-fs/`：minifilter 注册/卸载、控制设备 ACL、IOCTL 策略表、纯 C 线协议解析器 + gcc 宿主机测试）；待测试签名 VM 验证加载/卸载 | VM 上可加载/卸载；控制端口仅 helper 可访问；无签名测试环境可复现构建步骤 |
-| P2 | 文件虚拟化 MVP：单一测试目录树写重定向/读合并/枚举/删除墓碑；路由/作用域核心 `virt_core.c`（纯 C + gcc 宿主机测试）已完成；驱动 deny 策略 pre-create 回调已实现（SID 匹配 + NT 路径转换 + 拒绝未映射/盒内部/只读映射写与删除）并编译通过；virtualize 策略仍返回 `STATUS_NOT_SUPPORTED`（fail-closed）；写重定向/读合并/枚举/墓碑回调与 VM 矩阵测试待做 | VM 矩阵测试通过；宿主文件哈希不变；Driver Verifier 无错误；性能基线可接受 |
+| P1 | 用户态控制协议与 fail-closed 降级已实现（`src/driver.rs`、helper `ApplyVirtualizationPolicy`、`virtualization.files` 策略、`virtualization.json` 状态跟踪）；Rust 内核 minifilter 已实现并编译通过（`drivers/isobox-fs-rs/`：minifilter 注册/卸载、控制设备 ACL、IOCTL 策略表、共享 `drivers/isobox-driver-core/` 协议/SID 解析器 + 宿主机测试；`build.ps1` 可复现构建）；旧 C 原型 `drivers/isobox-fs/` 保留参考；待测试签名 VM 验证加载/卸载 | VM 上可加载/卸载；控制端口仅 helper 可访问；无签名测试环境可复现构建步骤 |
+| P2 | 文件虚拟化 MVP：单一测试目录树写重定向/读合并/枚举/删除墓碑；路由/作用域核心 `isobox-driver-core/src/virt.rs`（Rust + 宿主机测试）已完成；Rust 驱动 deny 策略 pre-create 回调已实现（SID 匹配 + NT 路径转换 + 拒绝未映射/盒内部/只读映射写与删除）并编译通过；virtualize 策略仍返回 `STATUS_NOT_SUPPORTED`（fail-closed）；写重定向/读合并/枚举/墓碑回调与 VM 矩阵测试待做 | VM 矩阵测试通过；宿主文件哈希不变；Driver Verifier 无错误；性能基线可接受 |
 | P3 | 文件虚拟化完整策略接入（helper 下发、策略字段、事件、降级；协议 v2 已携带文件/注册表映射与 strategy） | 真实盒 os-tests 在 VM 通过；驱动缺失时 v1 测试全绿 |
-| P4 | 注册表透明虚拟化（必做）：路由核心 `reg_virt.c` 已实现（纯 C + 宿主机测试：HKCU 自有 hive、显式映射优先/RO 拒绝、HKLM/HKCR 虚拟键与墓碑路径、其他 hive 拒绝）；内核 `CmRegisterCallbackEx` 回调与 `STATUS_CALLBACK_BYPASS` 重定向实现待 VM 验证 | 透明重定向可用；不稳定性/兼容性风险测试通过 |
-| P5 | ICMP callout 原型：策略判定核心 `icmp_policy.c` 已实现（纯 C + 宿主机测试：allow-all/deny-all/CIDR v4/v6 白名单）；WFP callout 驱动与 ICMP echo 归属验证待 VM 实现 | 能按 SID 区分沙盒 ICMP echo；TCP/UDP 回归全绿；失败时明确降级报告 |
+| P4 | 注册表透明虚拟化（必做）：路由核心 `isobox-driver-core/src/reg_virt.rs`（Rust + 宿主机测试：HKCU 自有 hive、显式映射优先/RO 拒绝、HKLM/HKCR 虚拟键与墓碑路径、其他 hive 拒绝）已完成；内核 `CmRegisterCallbackEx` 回调与 `STATUS_CALLBACK_BYPASS` 重定向实现待 VM 验证 | 透明重定向可用；不稳定性/兼容性风险测试通过 |
+| P5 | ICMP callout 原型：策略判定核心 `isobox-driver-core/src/icmp.rs`（Rust + 宿主机测试：allow-all/deny-all/CIDR v4/v6 白名单）已完成；WFP callout 驱动与 ICMP echo 归属验证待 VM 实现 | 能按 SID 区分沙盒 ICMP echo；TCP/UDP 回归全绿；失败时明确降级报告 |
 
 ## 评审结论（已确认）
 
