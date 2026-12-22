@@ -64,6 +64,7 @@
 - Driver Verifier 复扫（2026-12-22，Standard Flags）：profile 硬链接白名单与宿主硬链接拒绝、打开写入/ADS copy-up、时间戳保留、删除打开未提交回滚与窗口期读取回退、reparse/junction 与 hardlink 边界、rename copy-up 合并（目录墓碑/虚拟覆盖/重建目录保留与文件虚拟覆盖保留）、文件边界语义、rename/目录删除、P3 文件虚拟化、P4 注册表测试矩阵（含 `KEY_FULL`/`KEY_CACHED` 合并查询、`NtQueryKey` 键名虚拟化、键 rename、安全描述符、事务 fail-closed）与 P5 ICMP（含预热与驱动卸载/重载）全部通过；期间发现并修复 `DELETE_OPENS` 静态表卸载时未释放底层 `Vec` 容量导致的 Pool Tracking `0xC4(0x62)` 泄漏，随后复扫无 bugcheck，已 `/reset` 并重启并确认无残留驱动/服务/账户/证书。
 - 当前限制：硬件链接创建在文件策略下统一拒绝（沙盒内应用若依赖硬链接会失败），后续可按源/目标路径白名单细化；稀疏文件 copy-up 已保留内容与稀疏标志，但未按已分配区间复制，零区间可能仍占用虚拟存储空间；oplock 仅验证 Level 2 共享 oplock（Level 1/Batch/Filter 与显式 break ack 未覆盖）；更长时并发与恶意路径压力矩阵仍待覆盖。
 - 注册表基本/节点查询回归（2026-12-22）：VM 注册表矩阵新增 `reg_virt_basic_node_info` 与 `reg_host_basic_node_info_merged`（`NtQueryKey` class 0/1：宿主带 Class 键在虚拟覆盖句柄下返回宿主 LastWriteTime/TitleIndex/Class 与叶名，纯虚拟键返回虚拟存储元数据），测试通过并确认清理。
+- 注册表无效用户缓冲区回归（2026-12-23）：VM 注册表矩阵新增 `reg_query_key_invalid_buffer`、`reg_query_value_invalid_buffer`、`reg_query_multi_invalid_buffer`，沙盒进程以未映射用户地址调用 `NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 均由内核探测返回 `STATUS_ACCESS_VIOLATION`，驱动无崩溃且宿主不变；测试通过并确认清理。
 - TxF 事务 fail-closed 回归（2026-12-22）：真实盒 os-test `real_box_fails_closed_transactional_file_creates_with_driver` 在 VM 通过，覆盖 `CreateFileTransactedW` 对宿主已有文件与新建路径（CREATE_ALWAYS + 写入 + Commit）均返回 `ERROR_NOT_SUPPORTED`、宿主与沙盒读视图保持原状且不产生虚拟文件。
 - 目录墓碑标记冲突修复（2026-12-22）：真实盒 os-test `real_box_does_not_confuse_host_marker_name_with_directory_tombstone_with_driver` 在 VM 通过，覆盖宿主目录内名为 `.__isobox_dir_tombstone__` 的文件被虚拟删除后仅隐藏该文件、父目录其它文件读取与枚举不受影响；目录墓碑标记改为墓碑目录上的隐藏 ADS 流 `:$isobox_dir_tombstone`，rename/目录删除回归通过。
 - 未提交 DELETE 窗口期写入/枚举回归（2026-12-22）：真实盒 os-test `real_box_preserves_host_content_when_writing_during_uncommitted_delete_window_with_driver` 与 `real_box_keeps_host_directory_listing_visible_during_uncommitted_delete_open_with_driver` 在 VM 通过，覆盖 DELETE 句柄未设置 disposition 时其它句柄打开写入保留宿主原内容基线（仅覆盖写入区间）、目录枚举回退宿主视图、关闭后恢复宿主可见性且宿主不变；未提交删除关闭回滚回归通过。
@@ -120,7 +121,7 @@ sc.exe delete isobox-fs
 
 - P2 剩余硬化：其余 oplock 级别/显式 break ack、ACL/完整元数据保真、稀疏文件 copy-up 空间布局优化、性能基线与更长时/恶意路径压力测试（reparse/junction、硬链接 profile 白名单与宿主 fail-closed、ADS、内存映射写入、打开写入 copy-up、时间戳/属性 copy-up、稀疏文件属性/内容、跨卷 host 路径与 rename、多盒并发隔离、oplock Level 2、TxF 事务 fail-closed 已通过 VM 验证）。
 - P3 真实 box 集成：helper `ApplyVirtualizationPolicy` 已创建 `<box_dir>\virtual` 并为沙盒账户授予继承 full control；真实盒 os-test 已在 VM 通过。
-- P4 注册表虚拟化扩展：事务化虚拟操作支持（当前 fail-closed）、load/save/restore/replace 通知（标准沙盒账户由系统特权检查先返回 1314/5；特权沙盒账户场景尚未覆盖）、其余 KEY_INFORMATION 类（KeyFlags/Virtualization/HandleTags 等，class 0/1/2/3/4 已覆盖）、多用户/恶意指针缓冲加固与并发压力测试（常见 `NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 无效用户缓冲在宿主机验证由内核 syscall 探测返回 `STATUS_ACCESS_VIOLATION`；沙盒内恶意指针矩阵待补）。
+- P4 注册表虚拟化扩展：事务化虚拟操作支持（当前 fail-closed）、load/save/restore/replace 通知（标准沙盒账户由系统特权检查先返回 1314/5；特权沙盒账户场景尚未覆盖）、其余 KEY_INFORMATION 类（KeyFlags/Virtualization/HandleTags 等，class 0/1/2/3/4 已覆盖）、多用户注册表并发压力与其余 API/畸形指针矩阵（`NtQueryKey`/`NtQueryValueKey`/`NtQueryMultipleValueKey` 未映射输出缓冲已在 VM 验证由内核探测返回 `STATUS_ACCESS_VIOLATION`）。
 - P5 ICMP callout 加固：多盒策略并发更新压力测试、入站/非 echo ICMP 语义扩展（当前不承诺）。
 - 文件虚拟化：ACL/完整元数据保真（HIDDEN/SYSTEM 属性与时间戳已验证；ACL/所有权不复制，虚拟文件使用盒虚拟目录继承 ACL）、更长时/恶意路径压力、性能基线；正式 EV/WHQL/Attestation 签名与发布安装器待完成。
 
