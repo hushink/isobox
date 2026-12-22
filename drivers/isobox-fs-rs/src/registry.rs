@@ -54,6 +54,7 @@ const REG_BINARY: u32 = 3;
 const KEY_VALUE_BASIC_INFORMATION: i32 = 0;
 const KEY_VALUE_FULL_INFORMATION: i32 = 1;
 const KEY_BASIC_INFORMATION: i32 = 0;
+const KEY_NODE_INFORMATION_CLASS: i32 = 1;
 const KEY_FULL_INFORMATION: i32 = 2;
 const KEY_NAME_INFORMATION_CLASS: i32 = 3;
 const KEY_CACHED_INFORMATION_CLASS: i32 = 4;
@@ -1339,6 +1340,25 @@ unsafe fn reg_pre_query_key(argument2: PVOID) -> NTSTATUS {
         for &unit in &ctx.host_native {
             data.extend_from_slice(&unit.to_le_bytes());
         }
+        return unsafe {
+            complete_buffer(info.KeyInformation, info.Length, info.ResultLength, &data)
+        };
+    }
+    if info.KeyInformationClass == KEY_BASIC_INFORMATION
+        || info.KeyInformationClass == KEY_NODE_INFORMATION_CLASS
+    {
+        let class = info.KeyInformationClass;
+        let host_hidden = key_tombstoned(&ctx.tombstone_native);
+        let host_buf = if host_hidden {
+            None
+        } else {
+            unsafe { query_key_at(&ctx.host_native, class) }.ok()
+        };
+        let Some(data) =
+            host_buf.or_else(|| unsafe { query_key_at(&ctx.virtual_native, class) }.ok())
+        else {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        };
         return unsafe {
             complete_buffer(info.KeyInformation, info.Length, info.ResultLength, &data)
         };
