@@ -4697,3 +4697,120 @@ fn real_box_fails_closed_transactional_file_creates_with_driver() {
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
 }
+
+#[test]
+fn real_box_does_not_confuse_host_marker_name_with_directory_tombstone_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("virt-tmbmark-os-test", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-tmbmark-{}-host",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    let dir = host.join("dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker_named = dir.join(".__isobox_dir_tombstone__");
+    let other = dir.join("other.txt");
+    std::fs::write(&marker_named, "marker-host").unwrap();
+    std::fs::write(&other, "other-original").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadOnly).unwrap();
+
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-virt-tmbmark-{}-probe",
+        std::process::id()
+    ));
+    let _stage_guard = DirGuard(stage.clone());
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, &sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, &sid, MappingAccess::ReadOnly).unwrap();
+    }
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |args: String| {
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+    };
+    let action = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(args);
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        std::fs::read_to_string(&out).ok()
+    };
+
+    assert_eq!(
+        action(
+            format!(
+                "delete-probe \"{}\" \"{}\"",
+                marker_named.display(),
+                profile.join("delete-marker.txt").display()
+            ),
+            "delete-marker.txt",
+        ),
+        "GONE"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker_named).unwrap(),
+        "marker-host"
+    );
+    assert!(read_sandbox(&marker_named, "read-marker.txt").is_none());
+    assert_eq!(
+        read_sandbox(&other, "read-other.txt").as_deref(),
+        Some("other-original")
+    );
+    assert_eq!(
+        action(
+            format!(
+                "list \"{}\" \"{}\"",
+                dir.display(),
+                profile.join("list-dir.txt").display()
+            ),
+            "list-dir.txt",
+        ),
+        "other.txt"
+    );
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "other-original");
+
+    println!("SUMMARY|real-box-tombstone-marker-name|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}

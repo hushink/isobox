@@ -93,7 +93,7 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
 const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
 const FO_VOLUME_OPEN: u32 = 0x0040_0000;
 const SL_OPEN_TARGET_DIRECTORY: u8 = 0x04;
-const DIR_TOMBSTONE_MARKER: &[u8] = b".__isobox_dir_tombstone__";
+const DIR_TOMBSTONE_MARKER: &[u8] = b":$isobox_dir_tombstone";
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
@@ -1116,11 +1116,8 @@ fn tombstone_marker_path(path: &[u16]) -> Option<Vec<u16>> {
     if path.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(path.len() + 1 + DIR_TOMBSTONE_MARKER.len());
+    let mut out = Vec::with_capacity(path.len() + DIR_TOMBSTONE_MARKER.len());
     out.extend_from_slice(path);
-    if out.last() != Some(&(b'\\' as u16)) {
-        out.push(b'\\' as u16);
-    }
     for &b in DIR_TOMBSTONE_MARKER {
         out.push(b as u16);
     }
