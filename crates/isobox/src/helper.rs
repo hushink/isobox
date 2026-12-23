@@ -240,6 +240,56 @@ impl HelperRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum ProcessAction {
+    Terminate,
+    Suspend,
+    Resume,
+}
+
+/// Dedicated helper request for single-process control, kept separate from
+/// [`HelperCommand`] so existing helper command consumers remain compatible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessControlRequest {
+    pub v: u32,
+    pub nonce: String,
+    pub box_id: BoxId,
+    pub pid: u32,
+    pub action: ProcessAction,
+}
+
+impl ProcessControlRequest {
+    pub fn new(nonce: String, box_id: BoxId, pid: u32, action: ProcessAction) -> Self {
+        ProcessControlRequest {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce,
+            box_id,
+            pid,
+            action,
+        }
+    }
+
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
+        let req: ProcessControlRequest = serde_json::from_str(trim_line(line))?;
+        if req.v != HELPER_PROTOCOL_VERSION {
+            return Err(HelperProtocolError::UnsupportedVersion(req.v));
+        }
+        if !is_valid_nonce(&req.nonce) {
+            return Err(HelperProtocolError::InvalidNonce);
+        }
+        Ok(req)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum HelperResponse {
@@ -368,6 +418,19 @@ pub trait HelperClient: Send + Sync {
     fn uninstall_driver(&self) -> Result<(), HelperError> {
         Err(HelperError::Rejected(
             "driver removal is not supported by this helper client".to_string(),
+        ))
+    }
+
+    /// Terminate, suspend, or resume one process owned by a box's session
+    /// account via the elevated helper.
+    fn control_process(
+        &self,
+        _box_id: &BoxId,
+        _pid: u32,
+        _action: ProcessAction,
+    ) -> Result<(), HelperError> {
+        Err(HelperError::Rejected(
+            "process control is not supported by this helper client".to_string(),
         ))
     }
 }

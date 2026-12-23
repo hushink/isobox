@@ -59,11 +59,11 @@ use windows::Win32::System::Services::{
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, TerminateProcess,
+    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, TerminateProcess,
 };
 use windows::core::{GUID, PCWSTR, PWSTR};
 
-use crate::helper::HelperCommand;
+use crate::helper::{HelperCommand, ProcessAction};
 use crate::id::BoxId;
 use crate::netplan::{
     FilterRule, IcmpPlan, RemoteAddr, plan_icmp_policy, plan_network_filters_resolved,
@@ -1092,6 +1092,60 @@ fn remove_profile_list_entry(sid: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Terminate, suspend, or resume one process after verifying it belongs to the
+/// box account's SID. The SID check uses the same process handle as the action
+/// to avoid PID-reuse races between validation and mutation.
+pub fn control_process(
+    box_id: &BoxId,
+    pid: u32,
+    action: ProcessAction,
+) -> Result<(), String> {
+    if pid == 0 {
+        return Err("invalid process pid 0".to_string());
+    }
+    let expected_sid = lookup_account_sid(box_id.as_str())?;
+    let access = match action {
+        ProcessAction::Terminate => PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+        ProcessAction::Suspend | ProcessAction::Resume => {
+            PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION
+        }
+    };
+    let process = unsafe {
+        OpenProcess(access, false, pid).map_err(|e| format!("open process {pid}: {e}"))?
+    };
+    let sid = unsafe {
+        let mut token = HANDLE::default();
+        if let Err(e) = OpenProcessToken(process, TOKEN_QUERY, &mut token) {
+            crate::platform::process::close(process);
+            return Err(format!("open token for process {pid}: {e}"));
+        }
+        let sid = token_user_sid_string(token);
+        let _ = CloseHandle(token);
+        match sid {
+            Ok(sid) => sid,
+            Err(e) => {
+                crate::platform::process::close(process);
+                return Err(format!("process {pid} sid: {e}"));
+            }
+        }
+    };
+    if sid != expected_sid {
+        crate::platform::process::close(process);
+        return Err(format!(
+            "process {pid} does not belong to box account {}",
+            box_id.as_str()
+        ));
+    }
+    let result = match action {
+        ProcessAction::Terminate => crate::platform::process::terminate_handle(process),
+        ProcessAction::Suspend => crate::platform::process::suspend_handle(process),
+        ProcessAction::Resume => crate::platform::process::resume_handle(process),
+    }
+    .map_err(|e| format!("control process {pid}: {e}"));
+    crate::platform::process::close(process);
+    result
 }
 
 pub fn lookup_account_sid(account: &str) -> Result<String, String> {

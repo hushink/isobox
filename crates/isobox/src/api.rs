@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::box_lock::{BoxLock, BoxLockError};
 use crate::event::{Event, EventHub, EventKind};
-use crate::helper::{HelperClient, HelperCommand, HelperError};
+use crate::helper::{HelperClient, HelperCommand, HelperError, ProcessAction};
 use crate::id::BoxId;
 use crate::layout::Layout;
 use crate::mapping::{effective_mappings, same_host_path};
@@ -323,6 +323,39 @@ impl Isobox {
             .into_iter()
             .map(process_info_from_details)
             .collect())
+    }
+
+    /// Terminate one process that belongs to the box's active session.
+    pub fn terminate_process(&self, id: &BoxId, pid: u32) -> Result<(), IsoboxError> {
+        self.control_process(id, pid, ProcessAction::Terminate)
+    }
+
+    /// Suspend one process that belongs to the box's active session.
+    pub fn suspend_process(&self, id: &BoxId, pid: u32) -> Result<(), IsoboxError> {
+        self.control_process(id, pid, ProcessAction::Suspend)
+    }
+
+    /// Resume one process that belongs to the box's active session.
+    pub fn resume_process(&self, id: &BoxId, pid: u32) -> Result<(), IsoboxError> {
+        self.control_process(id, pid, ProcessAction::Resume)
+    }
+
+    fn control_process(
+        &self,
+        id: &BoxId,
+        pid: u32,
+        action: ProcessAction,
+    ) -> Result<(), IsoboxError> {
+        let job = self
+            .sessions
+            .job(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
+        let pids = job.process_ids()?;
+        if pid == 0 || !pids.contains(&pid) {
+            return Err(IsoboxError::ProcessNotInSession(id.clone(), pid));
+        }
+        self.helper.control_process(id, pid, action)?;
+        Ok(())
     }
 
     /// Install, start, and version-check the mandatory kernel driver through
@@ -925,6 +958,7 @@ pub enum IsoboxError {
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
     SessionNotActive(BoxId),
+    ProcessNotInSession(BoxId, u32),
     BoxArchived(BoxId),
     MissingCredential(BoxId),
     InvalidStart(String),
@@ -947,6 +981,12 @@ impl fmt::Display for IsoboxError {
             }
             IsoboxError::SessionNotActive(id) => {
                 write!(f, "box has no active session: {id}")
+            }
+            IsoboxError::ProcessNotInSession(id, pid) => {
+                write!(
+                    f,
+                    "process {pid} is not part of the active session for box: {id}"
+                )
             }
             IsoboxError::BoxArchived(id) => {
                 write!(f, "box is archived: {id}")
@@ -1009,5 +1049,98 @@ impl From<PlatformError> for IsoboxError {
 impl From<crate::mapping::MappingError> for IsoboxError {
     fn from(e: crate::mapping::MappingError) -> Self {
         IsoboxError::Mapping(e)
+    }
+}
+
+#[cfg(test)]
+mod process_control_tests {
+    use super::*;
+    use crate::helper::{HelperError, ProcessAction};
+    use crate::platform::job::Job;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+
+    struct RecordingHelper {
+        actions: Mutex<Vec<(BoxId, u32, ProcessAction)>>,
+    }
+
+    impl HelperClient for RecordingHelper {
+        fn execute(&self, _command: HelperCommand) -> Result<(), HelperError> {
+            Ok(())
+        }
+
+        fn control_process(
+            &self,
+            box_id: &BoxId,
+            pid: u32,
+            action: ProcessAction,
+        ) -> Result<(), HelperError> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push((box_id.clone(), pid, action));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn process_control_checks_job_membership_and_forwards_to_helper() {
+        let root = std::env::temp_dir().join(format!("isobox-process-api-{}", BoxId::generate()));
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = Arc::new(RecordingHelper {
+            actions: Mutex::new(Vec::new()),
+        });
+        let api = Isobox::with_helper(&root, helper.clone());
+        let rec = api.store().create("A", &Policy::default()).unwrap();
+        let job = Arc::new(Job::new().unwrap());
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        job.assign_process(child.as_raw_handle()).unwrap();
+        api.sessions.register(
+            SessionInfo {
+                box_id: rec.id.clone(),
+                session_id: 1,
+                root_pid: child.id(),
+                started_at_ms: 1,
+                exe_path: root.clone(),
+                state: SessionState::Running,
+            },
+            job,
+        );
+
+        api.terminate_process(&rec.id, child.id()).unwrap();
+        api.suspend_process(&rec.id, child.id()).unwrap();
+        api.resume_process(&rec.id, child.id()).unwrap();
+        assert_eq!(
+            *helper.actions.lock().unwrap(),
+            vec![
+                (rec.id.clone(), child.id(), ProcessAction::Terminate),
+                (rec.id.clone(), child.id(), ProcessAction::Suspend),
+                (rec.id.clone(), child.id(), ProcessAction::Resume),
+            ]
+        );
+
+        let err = api.terminate_process(&rec.id, 0).unwrap_err();
+        assert!(
+            matches!(err, IsoboxError::ProcessNotInSession(_, 0)),
+            "{err:?}"
+        );
+        let err = api
+            .suspend_process(&rec.id, std::process::id())
+            .unwrap_err();
+        assert!(
+            matches!(err, IsoboxError::ProcessNotInSession(_, _)),
+            "{err:?}"
+        );
+        assert_eq!(helper.actions.lock().unwrap().len(), 3);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

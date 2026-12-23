@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use isobox::helper::{HelperRequest, HelperResponse};
+use isobox::helper::{HelperRequest, HelperResponse, ProcessControlRequest};
 use isobox::helper_ops;
 use isobox::platform::pipe::connect;
 
@@ -16,6 +16,7 @@ enum Mode {
     Pipe(String),
     InstallDriver(String),
     UninstallDriver(String),
+    ControlProcess(String),
 }
 
 fn main() -> ExitCode {
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
         Ok(Mode::UninstallDriver(pipe_name)) => {
             run_driver_command(&pipe_name, helper_ops::uninstall_driver)
         }
+        Ok(Mode::ControlProcess(pipe_name)) => run_process_control(&pipe_name),
         Err(msg) => {
             eprintln!("isobox-helper: {msg}");
             return ExitCode::from(2);
@@ -51,8 +53,11 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
         [flag, name, extra] if flag == "--pipe" && extra == "--uninstall-driver" => {
             Ok(Mode::UninstallDriver(name.clone()))
         }
+        [flag, name, extra] if flag == "--pipe" && extra == "--control-process" => {
+            Ok(Mode::ControlProcess(name.clone()))
+        }
         _ => Err(
-            "usage: isobox-helper --pipe <\\\\.\\pipe\\isobox-...> [--install-driver|--uninstall-driver]"
+            "usage: isobox-helper --pipe <\\\\.\\pipe\\isobox-...> [--install-driver|--uninstall-driver|--control-process]"
                 .to_string(),
         ),
     }
@@ -74,6 +79,38 @@ fn run_driver_command(
     conn.write_line(&format!("{line}\n"))
         .map_err(|e| format!("write response: {e}"))?;
     outcome
+}
+
+fn run_process_control(pipe_name: &str) -> Result<(), String> {
+    let mut conn = connect(pipe_name, CONNECT_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
+    let server_pid = conn.server_pid().map_err(|e| format!("server pid: {e}"))?;
+    helper_ops::verify_caller(server_pid)?;
+
+    let line = conn
+        .read_line(MAX_LINE)
+        .map_err(|e| format!("read request: {e}"))?;
+    let request = ProcessControlRequest::from_line(&line)
+        .map_err(|e| format!("bad process control request: {e}"))?;
+    let expected_nonce = pipe_name.strip_prefix(PIPE_PREFIX).unwrap_or("");
+    if request.nonce != expected_nonce {
+        let response = HelperResponse::err(&request.nonce, "nonce does not match pipe name");
+        let text = response
+            .to_line()
+            .map_err(|e| format!("encode response: {e}"))?;
+        let _ = conn.write_line(&text);
+        return Err("nonce mismatch".to_string());
+    }
+
+    let response = match helper_ops::control_process(&request.box_id, request.pid, request.action) {
+        Ok(()) => HelperResponse::ok(&request.nonce),
+        Err(message) => HelperResponse::err(&request.nonce, message),
+    };
+    let text = response
+        .to_line()
+        .map_err(|e| format!("encode response: {e}"))?;
+    conn.write_line(&text)
+        .map_err(|e| format!("write response: {e}"))?;
+    Ok(())
 }
 
 fn run(pipe_name: &str) -> Result<(), String> {

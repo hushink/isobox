@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07/V3-09 运行时/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础与 V3-22/V3-23 文件规则基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础与 V3-22/V3-23 文件规则基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -27,7 +27,12 @@ v2 的关键事实需要在 v3 中先修正/扩展：
 - **V3-06（基础）/ V3-07（基础）**：已实现 `Isobox::list_sessions()`、`Isobox::get_session()`、`Isobox::list_processes()`、`SessionHandle::session_id()` 以及 `SessionInfo` / `SessionState` / `ProcessInfo`（`crates/isobox/src/runtime.rs`）。
   - 会话注册表仅保存在当前 `Isobox` 实例内存中，进程结束/宿主退出后自动清理，**不新增持久化存储**；
   - 进程详情通过 Win32 API 尽力获取：PID/PPID、进程名、映像路径、命令行、启动时间、线程数、句柄数、累计 CPU 毫秒、工作集与私有字节；跨账户/受保护进程部分字段可能为空；
-  - 尚未实现冷冻/恢复、单进程终止、进程瞬时 CPU 百分比及驱动状态查询（需后续能力与特权通道决策）。
+  - 尚未实现整盒冻结/恢复、进程瞬时 CPU 百分比及逐进程状态事件（单进程终止/挂起/恢复见 V3-08）。
+- **V3-08（基础）**：已实现单进程终止、挂起与恢复：
+  - 新增 `Isobox::terminate_process(box_id, pid)`、`suspend_process`、`resume_process` 与 `IsoboxError::ProcessNotInSession`；调用前先验证盒存在活跃会话，且 PID 属于该会话 Job Object，否则不会下发特权操作；
+  - 提权 helper 新增独立 `--control-process` 模式与 `ProcessControlRequest`（保持既有 `HelperCommand` 枚举与命令契约兼容）；helper 打开目标进程后在同一句柄上校验进程 token 用户 SID 必须等于该盒账户 SID，再执行 `TerminateProcess` / `NtSuspendProcess` / `NtResumeProcess`，避免跨盒进程或宿主进程被误操作；
+  - `platform::process` 提供 `terminate_process` / `suspend_process` / `resume_process`；测试覆盖协议 JSON、活跃会话/Job 成员校验、无效 PID 与缺失账户拒绝、helper 派发、helper 二进制独立模式以及宿主机子进程挂起/恢复/终止；
+  - 尚未实现整盒冻结/恢复（V3-02）、逐进程挂起状态/事件与真实沙盒账户下的 OS/VM 运行验证；helper 的 SID 匹配成功路径尚未在真实盒账户上运行验证。
 - **V3-09（基础）**：已实现驱动只读状态查询通道：
   - 驱动新增 `\Device\IsoboxStatus` / `\\.\IsoboxStatus` 只读设备（独立于仅管理员可访问的 `\\.\IsoboxControl`），SDDL 仅授予 SYSTEM/Administrators 完全访问和交互用户 `GR`（通用读）；该设备只允许一个只读状态 IOCTL，其他 IOCTL 一律 `STATUS_ACCESS_DENIED`，不会暴露写控制面；
   - 新 IOCTL `0x00226014` 返回 12 字节：协议版本、ICMP 协议版本、能力位（当前值 1 表示状态查询能力）；
@@ -237,7 +242,7 @@ v3 不引入 UI 框架、HTTP 服务、Tauri 命令、ChakraUI 或本地化资�
 - **拦截审计日志、规则命中和时间线**：驱动不向用户态回传逐次 I/O/网络决策结果，现有事件只有生命周期、进程和策略告警；应用层无法事后还原“已阻止/已隔离 + 命中规则 + 精确字节数”。
 - **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：当前 WFP 规则没有端口、重定向或连接跟踪；应用自建 WFP/代理会与库的策略和安全边界分离。
 - **Ask 权限询问、进程签名校验、系统调用规则**：需要内核/驱动与用户态的同步决策通道；应用层无法拦截并等待用户响应。
-- **运行中会话冻结、单进程控制、非提权驱动状态查询**：`SessionHandle` 只暴露整棵树 `stop`/`wait`，Job 句柄不对外；驱动控制设备 ACL 仅允许 SYSTEM/Administrators，helper 的 `HelperCommand` 是封闭命令集。应用直接 `OpenProcess`/访问控制设备会受权限限制，并带来 PID 复用与非法操作风险。
+- **运行中会话冻结、整盒进程控制、非提权驱动状态查询**：单进程 `terminate_process`/`suspend_process`/`resume_process` 与只读 `driver_status` 已在库/helper 中实现；整盒冻结/恢复与 Job 句柄控制仍需库特权通道。应用直接 `OpenProcess`/访问控制设备会受权限限制，并带来 PID 复用与非法操作风险。
 - **运行中/自动快照、回滚时冻结/终止进程**：现有快照/恢复/重置要求无活动会话，且没有与驱动协同的一致点或 VSS/冻结机制；应用不能安全替换正在使用的 profile 和虚拟层。
 - **存储配额强制执行、自动清理策略的隔离语义**：应用可以统计和触发清理，但在线写入期间限制虚拟层/临时层增长必须由驱动或 helper 协同。
 

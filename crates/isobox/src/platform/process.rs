@@ -11,9 +11,9 @@ use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-    QueryFullProcessImageNameW,
+    GetExitCodeProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW,
 };
 use windows::core::PWSTR;
 
@@ -84,6 +84,63 @@ pub(crate) fn exit_code(process: HANDLE) -> Option<u32> {
 pub(crate) fn close(handle: HANDLE) {
     unsafe {
         let _ = CloseHandle(handle);
+    }
+}
+
+pub fn terminate_process(pid: u32) -> Result<(), PlatformError> {
+    let process =
+        unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? };
+    let result = terminate_handle(process);
+    close(process);
+    result
+}
+
+pub fn suspend_process(pid: u32) -> Result<(), PlatformError> {
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )?
+    };
+    let result = suspend_handle(process);
+    close(process);
+    result
+}
+
+pub fn resume_process(pid: u32) -> Result<(), PlatformError> {
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )?
+    };
+    let result = resume_handle(process);
+    close(process);
+    result
+}
+
+pub(crate) fn terminate_handle(process: HANDLE) -> Result<(), PlatformError> {
+    unsafe { TerminateProcess(process, 1)? };
+    Ok(())
+}
+
+pub(crate) fn suspend_handle(process: HANDLE) -> Result<(), PlatformError> {
+    check_ntstatus(unsafe { NtSuspendProcess(process.0) })
+}
+
+pub(crate) fn resume_handle(process: HANDLE) -> Result<(), PlatformError> {
+    check_ntstatus(unsafe { NtResumeProcess(process.0) })
+}
+
+fn check_ntstatus(status: i32) -> Result<(), PlatformError> {
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(PlatformError::Io(std::io::Error::other(format!(
+            "NTSTATUS 0x{status:08x}"
+        ))))
     }
 }
 
@@ -263,6 +320,8 @@ unsafe extern "system" {
         process_information_length: u32,
         return_length: *mut u32,
     ) -> i32;
+    fn NtSuspendProcess(process_handle: *mut c_void) -> i32;
+    fn NtResumeProcess(process_handle: *mut c_void) -> i32;
 }
 
 fn process_command_line(handle: HANDLE) -> Option<String> {
