@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件规则基础与 V3-27 文件规则审计基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件规则基础、V3-27 文件规则审计基础与 V3-31 显式网络规则基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -66,6 +66,12 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 只读状态设备新增 IOCTL `0x0022601C`（`QUERY_AUDIT`）：调用方提交 `box_id`、32 字节令牌、`after_seq` 与 `max_records`（1..=256）；驱动常量时间比较令牌后返回最多 `max_records` 条记录，响应包含 `dropped`、`next_seq`、`has_more`；无效令牌/未知盒返回 `STATUS_ACCESS_DENIED`；
   - 新增 `AuditResult`、`AuditRecord`、`AuditBatch`、`AuditError`、`Isobox::query_audit(box_id, after_seq)`（默认每次请求 128 条，调用方按 `next_seq` 续查），以及 `encode_box_audit`、`encode_audit_query`、`decode_audit_batch`、`query_box_audit`、`DRIVER_AUDIT_PROTOCOL_VERSION=1` 与 `DRIVER_CAPABILITY_AUDIT_QUERY=2` 能力位；解码将 FILETIME ticks 转为 Unix ms，驱动单条记录截断为进程名最多 64 字符、路径最多 512 字符；
   - 尚未实现：默认虚拟化/拒绝写入/重定向及注册表/网络决策审计、字节数统计、稳定规则 ID、事件推送/后台实时通道、审计持久化/过滤查询/时间线/导出与测试签名 VM 运行时验证；当前仅规则命中审计且 ring 容量 256，溢出丢弃计数，令牌文件位于盒目录（依赖盒目录 ACL 不被沙盒账户/其他用户读取）。
+- **V3-31（基础，显式出站网络规则）**：已实现应用可注入存储的有序出站网络规则扩展与 helper/WFP 下发：
+  - 新增 `NetworkRuleSet` / `NetworkRule` / `NetworkRuleAction::{Allow,Block}` / `NetworkProtocol::{Any,Tcp,Udp}` / `NetworkRuleMode::{Extend,AllowList}`；规则支持精确目标端口、CIDR、精确域名（不支持通配域名、端口范围和进程作用域），JSON 使用 `deny_unknown_fields`，最多 128 条；
+  - 权重语义：基础 `NetworkPolicy` block=1、permit=10；`AllowList` 模式默认出站阻断=15、规则允许=20、规则显式阻断=30，因此显式阻断优先于规则允许和基础允许，规则允许可覆盖基础阻断；`Extend` 模式不添加默认阻断，仅叠加显式规则；
+  - 新增 `NetworkRuleStore` 抽象、默认 `FileNetworkRuleStore`（`<box_dir>/network_rules.json`）以及 `Isobox::with_network_rule_store` / `with_rule_and_network_stores`、`box_network_rules` / `set_box_network_rules`；规则在 `start_session` 冻结，并在基础网络策略下发后通过 helper 独立 `--network-rules` 模式（`NetworkRulesRequest`）应用到 WFP；基础 `ApplyNetworkPolicy` 与 `DeleteBox` 会同步清理该盒的显式规则过滤器（独立 display name `<box_id>#network-rules`）；
+  - `netplan::plan_network_rule_filters` 将端口/协议/CIDR/解析后的域名 IP 编译为 WFP 条件（协议、远端端口、地址掩码、账户 SID）；helper 在提权下解析精确域名并写入过滤器，失败时回滚本次新增并返回错误；
+  - 尚未实现：端口范围、通配域名、进程作用域、Inbound 高级规则、ICMP 高级规则、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测、网络规则审计事件与真实提权 WFP/VM 运行验证；域名在应用规则时静态解析为 IP，DNS 变化需重新启动会话应用。
 
 ---
 
@@ -246,7 +252,7 @@ v3 不引入 UI 框架、HTTP 服务、Tauri 命令、ChakraUI 或本地化资�
 
 - **文件/注册表/剪贴板/进程规则执行**：驱动已支持有序文件规则执行（V3-23 文件规则基础）；注册表/剪贴板/进程规则执行仍缺失，用户态 hook 或独立服务无法可靠约束不可信沙盒进程。
 - **拦截审计日志、规则命中和时间线**：文件规则命中审计通道（V3-27 基础）已实现；默认虚拟化/拒绝写入/重定向、网络决策、命中规则 ID 与精确字节数仍未回传，持久查询/时间线/导出也尚未实现，应用层无法自行补齐这些内核事实。
-- **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：当前 WFP 规则没有端口、重定向或连接跟踪；应用自建 WFP/代理会与库的策略和安全边界分离。
+- **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：显式出站端口/协议/CIDR/精确域名与阻断优先已实现（V3-31 基础）；端口范围、通配域名、进程作用域、强制代理、DNS 防泄漏与连接跟踪/吞吐遥测仍缺失，应用自建 WFP/代理会与库的策略和安全边界分离。
 - **Ask 权限询问、进程签名校验、系统调用规则**：需要内核/驱动与用户态的同步决策通道；应用层无法拦截并等待用户响应。
 - **运行中会话冻结、整盒进程控制、非提权驱动状态查询**：单进程 `terminate_process`/`suspend_process`/`resume_process` 与只读 `driver_status` 已在库/helper 中实现；整盒冻结/恢复与 Job 句柄控制仍需库特权通道。应用直接 `OpenProcess`/访问控制设备会受权限限制，并带来 PID 复用与非法操作风险。
 - **运行中/自动快照、回滚时冻结/终止进程**：现有快照/恢复/重置要求无活动会话，且没有与驱动协同的一致点或 VSS/冻结机制；应用不能安全替换正在使用的 profile 和虚拟层。

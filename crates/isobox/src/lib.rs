@@ -12,6 +12,7 @@ pub mod helper_ops;
 pub mod id;
 pub mod layout;
 pub mod mapping;
+pub mod net_rules;
 pub mod netplan;
 pub mod persistence;
 pub mod platform;
@@ -28,6 +29,10 @@ pub use event::{Event, EventHub, EventKind};
 pub use id::{BoxId, IdError};
 pub use layout::{Layout, SnapshotNameError};
 pub use mapping::{MappingError, effective_mappings, validate_host_path, validate_mappings};
+pub use net_rules::{
+    FileNetworkRuleStore, NetworkProtocol, NetworkRule, NetworkRuleAction, NetworkRuleError,
+    NetworkRuleMode, NetworkRuleSet, NetworkRuleStore,
+};
 pub use persistence::{
     BoxMetaStore, BoxMetadata, FileBoxMetaStore, FileSnapshotMetaStore, IsoboxStores,
     MetadataStoreError, SnapshotInfo, SnapshotKind, SnapshotMetaError, SnapshotMetaStore,

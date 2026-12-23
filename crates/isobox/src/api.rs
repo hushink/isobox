@@ -14,6 +14,9 @@ use crate::helper::{HelperClient, HelperCommand, HelperError, ProcessAction};
 use crate::id::BoxId;
 use crate::layout::Layout;
 use crate::mapping::{effective_mappings, same_host_path};
+use crate::net_rules::{
+    FileNetworkRuleStore, NetworkRuleError, NetworkRuleSet, NetworkRuleStore,
+};
 use crate::persistence::{
     BoxMetaStore, BoxMetadata, FileBoxMetaStore, IsoboxStores, SnapshotInfo, SnapshotMetaError,
     SnapshotMetaStore,
@@ -112,6 +115,7 @@ pub struct Isobox {
     snapshot_store: Arc<dyn SnapshotMetaStore>,
     box_meta_store: Arc<dyn BoxMetaStore>,
     rule_store: Arc<dyn RuleStore>,
+    network_rule_store: Arc<dyn NetworkRuleStore>,
     next_session_id: AtomicU64,
 }
 
@@ -165,7 +169,8 @@ impl Isobox {
     ) -> Self {
         let root = root.into();
         let rule_store = Arc::new(FileRuleStore::new(root.clone()));
-        Self::with_all_stores(root, helper, stores, rule_store)
+        let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
+        Self::with_all_stores(root, helper, stores, rule_store, network_rule_store)
     }
 
     /// Construct with an application-provided file rule store; snapshot and
@@ -177,7 +182,33 @@ impl Isobox {
     ) -> Self {
         let root = root.into();
         let stores = IsoboxStores::file_backed(root.clone());
-        Self::with_all_stores(root, helper, stores, rule_store)
+        let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
+        Self::with_all_stores(root, helper, stores, rule_store, network_rule_store)
+    }
+
+    /// Construct with an application-provided network rule store; other
+    /// persistence uses the default file-backed implementations.
+    pub fn with_network_rule_store(
+        root: impl Into<PathBuf>,
+        helper: Arc<dyn HelperClient>,
+        network_rule_store: Arc<dyn NetworkRuleStore>,
+    ) -> Self {
+        let root = root.into();
+        let stores = IsoboxStores::file_backed(root.clone());
+        let rule_store = Arc::new(FileRuleStore::new(root.clone()));
+        Self::with_all_stores(root, helper, stores, rule_store, network_rule_store)
+    }
+
+    /// Construct with application-provided file and network rule stores.
+    pub fn with_rule_and_network_stores(
+        root: impl Into<PathBuf>,
+        helper: Arc<dyn HelperClient>,
+        rule_store: Arc<dyn RuleStore>,
+        network_rule_store: Arc<dyn NetworkRuleStore>,
+    ) -> Self {
+        let root = root.into();
+        let stores = IsoboxStores::file_backed(root.clone());
+        Self::with_all_stores(root, helper, stores, rule_store, network_rule_store)
     }
 
     fn with_all_stores(
@@ -185,6 +216,7 @@ impl Isobox {
         helper: Arc<dyn HelperClient>,
         stores: IsoboxStores,
         rule_store: Arc<dyn RuleStore>,
+        network_rule_store: Arc<dyn NetworkRuleStore>,
     ) -> Self {
         Isobox {
             store: Store::new(root),
@@ -194,6 +226,7 @@ impl Isobox {
             snapshot_store: stores.snapshot_meta,
             box_meta_store: stores.box_meta,
             rule_store,
+            network_rule_store,
             next_session_id: AtomicU64::new(0),
         }
     }
@@ -295,6 +328,24 @@ impl Isobox {
         self.store.get(id)?;
         let expanded = rules.expanded().map_err(IsoboxError::Rules)?;
         self.rule_store.put(id, &expanded)?;
+        Ok(())
+    }
+
+    pub fn box_network_rules(&self, id: &BoxId) -> Result<NetworkRuleSet, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.network_rule_store.get(id)?.unwrap_or_default())
+    }
+
+    /// Persist explicit outbound network rules; they are applied to WFP on the
+    /// next session start (and cleared before re-applying base policy).
+    pub fn set_box_network_rules(
+        &self,
+        id: &BoxId,
+        rules: &NetworkRuleSet,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        rules.validate().map_err(IsoboxError::NetworkRules)?;
+        self.network_rule_store.put(id, rules)?;
         Ok(())
     }
 
@@ -496,6 +547,7 @@ impl Isobox {
         self.snapshot_store.remove_box(id)?;
         self.box_meta_store.remove_box(id)?;
         self.rule_store.remove_box(id)?;
+        self.network_rule_store.remove_box(id)?;
         self.hub
             .publish(EventKind::BoxDeleted { box_id: id.clone() });
         Ok(())
@@ -687,6 +739,8 @@ impl Isobox {
         {
             return Err(IsoboxError::Rules(RuleError::UnsupportedPolicy));
         }
+        let network_rules = self.network_rule_store.get(id)?.unwrap_or_default();
+        network_rules.validate().map_err(IsoboxError::NetworkRules)?;
         let layout = self.store.layout();
         let lock = acquire_exclusive(layout, id)?;
         crate::rules::materialize_for_helper(&layout.box_dir(id), &rules)
@@ -798,6 +852,9 @@ impl Isobox {
         if apply_virtualization {
             self.store
                 .set_virtualization_active(id, policy.virtualization.files)?;
+        }
+        if !network_rules.is_empty() {
+            self.helper.apply_network_rules(id, &network_rules)?;
         }
         if let Some(message) = warning {
             self.hub.publish(EventKind::PolicyWarning {
@@ -978,6 +1035,7 @@ pub enum IsoboxError {
     Platform(PlatformError),
     Mapping(crate::mapping::MappingError),
     Rules(RuleError),
+    NetworkRules(NetworkRuleError),
     Audit(AuditError),
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
@@ -999,6 +1057,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Platform(e) => write!(f, "{e}"),
             IsoboxError::Mapping(e) => write!(f, "{e}"),
             IsoboxError::Rules(e) => write!(f, "{e}"),
+            IsoboxError::NetworkRules(e) => write!(f, "{e}"),
             IsoboxError::Audit(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
@@ -1056,6 +1115,12 @@ impl From<SnapshotMetaError> for IsoboxError {
 impl From<RuleError> for IsoboxError {
     fn from(e: RuleError) -> Self {
         IsoboxError::Rules(e)
+    }
+}
+
+impl From<NetworkRuleError> for IsoboxError {
+    fn from(e: NetworkRuleError) -> Self {
+        IsoboxError::NetworkRules(e)
     }
 }
 

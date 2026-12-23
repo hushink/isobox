@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::id::BoxId;
+use crate::net_rules::NetworkRuleSet;
 use crate::platform::PlatformError;
 use crate::policy::{Mapping, MappingAccess, NetworkPolicy, RegistryMapping, VirtualizationPolicy};
 
@@ -290,6 +291,45 @@ impl ProcessControlRequest {
     }
 }
 
+/// Dedicated helper request for explicit outbound network rules, kept separate
+/// from [`HelperCommand`] so existing helper command consumers remain compatible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkRulesRequest {
+    pub v: u32,
+    pub nonce: String,
+    pub box_id: BoxId,
+    pub rules: NetworkRuleSet,
+}
+
+impl NetworkRulesRequest {
+    pub fn new(nonce: String, box_id: BoxId, rules: NetworkRuleSet) -> Self {
+        NetworkRulesRequest {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce,
+            box_id,
+            rules,
+        }
+    }
+
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
+        let req: NetworkRulesRequest = serde_json::from_str(trim_line(line))?;
+        if req.v != HELPER_PROTOCOL_VERSION {
+            return Err(HelperProtocolError::UnsupportedVersion(req.v));
+        }
+        if !is_valid_nonce(&req.nonce) {
+            return Err(HelperProtocolError::InvalidNonce);
+        }
+        Ok(req)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum HelperResponse {
@@ -431,6 +471,18 @@ pub trait HelperClient: Send + Sync {
     ) -> Result<(), HelperError> {
         Err(HelperError::Rejected(
             "process control is not supported by this helper client".to_string(),
+        ))
+    }
+
+    /// Replace explicit outbound network rule filters for `box_id` via the
+    /// elevated helper (WFP). Empty/disallowed rules are rejected by the helper.
+    fn apply_network_rules(
+        &self,
+        _box_id: &BoxId,
+        _rules: &NetworkRuleSet,
+    ) -> Result<(), HelperError> {
+        Err(HelperError::Rejected(
+            "network rules are not supported by this helper client".to_string(),
         ))
     }
 }

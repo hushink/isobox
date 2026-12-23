@@ -2,10 +2,14 @@
 
 use std::net::IpAddr;
 
+use crate::net_rules::{NetworkProtocol, NetworkRuleAction, NetworkRuleMode, NetworkRuleSet};
 use crate::policy::{Cidr, InboundPolicy, NetworkMode, NetworkPolicy};
 
 const BLOCK_WEIGHT: u8 = 1;
 const PERMIT_WEIGHT: u8 = 10;
+const RULE_DEFAULT_BLOCK_WEIGHT: u8 = 15;
+const RULE_PERMIT_WEIGHT: u8 = 20;
+const RULE_BLOCK_WEIGHT: u8 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteAddr {
@@ -28,6 +32,10 @@ pub struct FilterRule {
     pub permit: bool,
     pub weight: u8,
     pub remote: Option<RemoteAddr>,
+    /// IP protocol number (6 TCP, 17 UDP); None matches any protocol.
+    pub protocol: Option<u8>,
+    /// Exact destination port; None matches any port.
+    pub remote_port: Option<u16>,
 }
 
 pub fn plan_network_filters(policy: &NetworkPolicy) -> Vec<FilterRule> {
@@ -72,6 +80,71 @@ fn plan_inbound_rules(inbound: &InboundPolicy) -> Vec<FilterRule> {
     }
 }
 
+/// Plans outbound filters for explicit network rule extensions. Explicit
+/// blocks carry a higher weight than permits so they override both base and
+/// rule-level allows.
+pub fn plan_network_rule_filters(
+    rules: &NetworkRuleSet,
+    resolved_domains: &[(String, Vec<IpAddr>)],
+) -> Vec<FilterRule> {
+    let mut out = Vec::new();
+    if rules.mode == NetworkRuleMode::AllowList {
+        for ipv6 in [false, true] {
+            out.push(FilterRule {
+                ipv6,
+                inbound: false,
+                permit: false,
+                weight: RULE_DEFAULT_BLOCK_WEIGHT,
+                remote: None,
+                protocol: None,
+                remote_port: None,
+            });
+        }
+    }
+    for rule in rules.rules.iter().filter(|rule| rule.enabled) {
+        let (permit, weight) = match rule.action {
+            NetworkRuleAction::Allow => (true, RULE_PERMIT_WEIGHT),
+            NetworkRuleAction::Block => (false, RULE_BLOCK_WEIGHT),
+        };
+        let protocol = match rule.protocol {
+            NetworkProtocol::Any => None,
+            NetworkProtocol::Tcp => Some(6),
+            NetworkProtocol::Udp => Some(17),
+        };
+        let mut push = |ipv6: bool, remote: Option<RemoteAddr>| {
+            out.push(FilterRule {
+                ipv6,
+                inbound: false,
+                permit,
+                weight,
+                remote,
+                protocol,
+                remote_port: rule.port,
+            });
+        };
+        if let Some(cidr) = &rule.cidr {
+            let remote = addr_from_cidr(cidr);
+            let ipv6 = matches!(remote, RemoteAddr::V6 { .. });
+            push(ipv6, Some(remote));
+        } else if let Some(domain) = &rule.domain {
+            if let Some((_, ips)) = resolved_domains
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(domain))
+            {
+                for ip in ips {
+                    let remote = addr_from_ip(*ip);
+                    let ipv6 = matches!(remote, RemoteAddr::V6 { .. });
+                    push(ipv6, Some(remote));
+                }
+            }
+        } else {
+            push(false, None);
+            push(true, None);
+        }
+    }
+    out
+}
+
 fn permit_rule(remote: RemoteAddr, inbound: bool) -> FilterRule {
     let ipv6 = matches!(remote, RemoteAddr::V6 { .. });
     FilterRule {
@@ -80,6 +153,8 @@ fn permit_rule(remote: RemoteAddr, inbound: bool) -> FilterRule {
         permit: true,
         weight: PERMIT_WEIGHT,
         remote: Some(remote),
+        protocol: None,
+        remote_port: None,
     }
 }
 
@@ -104,6 +179,8 @@ fn base_block_rules(inbound: bool) -> Vec<FilterRule> {
             permit: false,
             weight: BLOCK_WEIGHT,
             remote: None,
+            protocol: None,
+            remote_port: None,
         },
         FilterRule {
             ipv6: true,
@@ -111,6 +188,8 @@ fn base_block_rules(inbound: bool) -> Vec<FilterRule> {
             permit: false,
             weight: BLOCK_WEIGHT,
             remote: None,
+            protocol: None,
+            remote_port: None,
         },
     ]
 }

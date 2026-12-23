@@ -200,7 +200,7 @@ fn validate_inbound(inbound: &InboundPolicy) -> Result<(), PolicyError> {
     Ok(())
 }
 
-fn validate_domain(domain: &str) -> Result<(), PolicyError> {
+pub(crate) fn validate_domain(domain: &str) -> Result<(), PolicyError> {
     let invalid = || PolicyError::Network(format!("invalid domain name: {domain:?}"));
     if domain.is_empty()
         || domain.len() > 253

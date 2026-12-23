@@ -20,9 +20,10 @@ use windows::Win32::NetworkManagement::NetManagement::{
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTRL_MATCH_FILTER, FWP_BYTE_BLOB,
     FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE,
-    FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
-    FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_USER_ID,
-    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
+    FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
+    FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_USER_ID,
+    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+    FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
@@ -65,8 +66,10 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 
 use crate::helper::{HelperCommand, ProcessAction};
 use crate::id::BoxId;
+use crate::net_rules::NetworkRuleSet;
 use crate::netplan::{
     FilterRule, IcmpPlan, RemoteAddr, plan_icmp_policy, plan_network_filters_resolved,
+    plan_network_rule_filters,
 };
 use crate::platform::pipe::token_user_sid_string;
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
@@ -2140,6 +2143,59 @@ pub fn apply_network_policy_report(
     result
 }
 
+/// Replaces explicit outbound network rule filters (separate WFP display name)
+/// for `box_id` while leaving base network policy filters intact.
+pub fn apply_network_rules(box_id: &BoxId, rules: &NetworkRuleSet) -> Result<(), String> {
+    rules
+        .validate()
+        .map_err(|e| format!("invalid network rules: {e}"))?;
+    let sid_str = lookup_account_sid(box_id.as_str())?;
+    let engine = WfpEngine::open()?;
+    ensure_wfp_provider(&engine)?;
+    let rules_name = wfp_rule_filter_name(box_id);
+    let mut name_w = to_wide(&rules_name);
+    let result = (|| -> Result<(), String> {
+        delete_wfp_filters_named(&engine, &rules_name)?;
+        let mut resolved: Vec<(String, Vec<std::net::IpAddr>)> = Vec::new();
+        for rule in &rules.rules {
+            if !rule.enabled {
+                continue;
+            }
+            if let Some(domain) = &rule.domain {
+                if !resolved
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(domain))
+                {
+                    let ips = crate::platform::net::resolve_domains(std::slice::from_ref(domain))?;
+                    resolved.push((domain.clone(), ips));
+                }
+            }
+        }
+        let filters = plan_network_rule_filters(rules, &resolved);
+        if filters.is_empty() {
+            return Ok(());
+        }
+        let sid_sd = OwnedSd::for_sid(&sid_str)?;
+        let sd_size = unsafe { GetSecurityDescriptorLength(sid_sd.0) };
+        let mut sd_blob = FWP_BYTE_BLOB {
+            size: sd_size,
+            data: sid_sd.0.0 as *mut u8,
+        };
+        for filter in &filters {
+            add_wfp_filter(&engine, &mut name_w, filter, &mut sd_blob)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = delete_wfp_filters_named(&engine, &rules_name);
+    }
+    result
+}
+
+fn wfp_rule_filter_name(box_id: &BoxId) -> String {
+    format!("{}#network-rules", box_id.as_str())
+}
+
 fn apply_driver_icmp_policy(
     box_id: &BoxId,
     sid: &str,
@@ -2272,6 +2328,11 @@ fn ensure_wfp_provider(engine: &WfpEngine) -> Result<(), String> {
 }
 
 fn delete_wfp_filters_in_engine(engine: &WfpEngine, box_id: &BoxId) -> Result<(), String> {
+    delete_wfp_filters_named(engine, box_id.as_str())?;
+    delete_wfp_filters_named(engine, &wfp_rule_filter_name(box_id))
+}
+
+fn delete_wfp_filters_named(engine: &WfpEngine, target_name: &str) -> Result<(), String> {
     let mut enum_handle = HANDLE::default();
     let status = unsafe { FwpmFilterCreateEnumHandle0(engine.0, None, &mut enum_handle) };
     if status != 0 {
@@ -2304,7 +2365,7 @@ fn delete_wfp_filters_in_engine(engine: &WfpEngine, box_id: &BoxId) -> Result<()
                         continue;
                     }
                     let name = unsafe { filter.displayData.name.to_string() }.unwrap_or_default();
-                    if name == box_id.as_str() {
+                    if name == target_name {
                         keys.push(filter.filterKey);
                     }
                 }
@@ -2342,7 +2403,7 @@ fn add_wfp_filter(
     rule: &FilterRule,
     sd_blob: &mut FWP_BYTE_BLOB,
 ) -> Result<(), String> {
-    let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(2);
+    let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(4);
     conditions.push(FWPM_FILTER_CONDITION0 {
         fieldKey: FWPM_CONDITION_ALE_USER_ID,
         matchType: FWP_MATCH_EQUAL,
@@ -2394,6 +2455,26 @@ fn add_wfp_filter(
                 });
             }
         }
+    }
+    if let Some(protocol) = rule.protocol {
+        conditions.push(FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT8,
+                Anonymous: FWP_CONDITION_VALUE0_0 { uint8: protocol },
+            },
+        });
+    }
+    if let Some(port) = rule.remote_port {
+        conditions.push(FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_UINT16,
+                Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
+            },
+        });
     }
     let provider_key = WFP_PROVIDER_KEY;
     let filter = FWPM_FILTER0 {
