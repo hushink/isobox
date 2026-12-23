@@ -26,6 +26,7 @@ pub struct SessionInfo {
 #[non_exhaustive]
 pub enum SessionState {
     Running,
+    Frozen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +35,7 @@ pub enum SessionState {
 pub enum BoxState {
     Stopped,
     Running,
+    Frozen,
     Archived,
 }
 
@@ -105,6 +107,13 @@ impl SessionRegistry {
     pub(crate) fn get(&self, id: &BoxId) -> Option<SessionInfo> {
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.get(id).map(|active| active.info.clone())
+    }
+
+    pub(crate) fn set_state(&self, id: &BoxId, state: SessionState) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = map.get_mut(id) {
+            active.info.state = state;
+        }
     }
 
     pub(crate) fn list(&self) -> Vec<SessionInfo> {

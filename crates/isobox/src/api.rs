@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
@@ -116,6 +117,7 @@ pub struct Isobox {
     box_meta_store: Arc<dyn BoxMetaStore>,
     rule_store: Arc<dyn RuleStore>,
     network_rule_store: Arc<dyn NetworkRuleStore>,
+    session_control: Mutex<()>,
     next_session_id: AtomicU64,
 }
 
@@ -227,6 +229,7 @@ impl Isobox {
             box_meta_store: stores.box_meta,
             rule_store,
             network_rule_store,
+            session_control: Mutex::new(()),
             next_session_id: AtomicU64::new(0),
         }
     }
@@ -252,10 +255,12 @@ impl Isobox {
             let active_session = self.sessions.get(&rec.id);
             let state = if metadata.archived {
                 BoxState::Archived
-            } else if active_session.is_some() {
-                BoxState::Running
             } else {
-                BoxState::Stopped
+                match &active_session {
+                    Some(session) if session.state == SessionState::Frozen => BoxState::Frozen,
+                    Some(_) => BoxState::Running,
+                    None => BoxState::Stopped,
+                }
             };
             out.push(BoxSummary {
                 box_id: rec.id,
@@ -398,6 +403,10 @@ impl Isobox {
         pid: u32,
         action: ProcessAction,
     ) -> Result<(), IsoboxError> {
+        let session = self
+            .sessions
+            .get(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
         let job = self
             .sessions
             .job(id)
@@ -406,7 +415,100 @@ impl Isobox {
         if pid == 0 || !pids.contains(&pid) {
             return Err(IsoboxError::ProcessNotInSession(id.clone(), pid));
         }
+        if matches!(action, ProcessAction::Suspend | ProcessAction::Resume)
+            && session.state == SessionState::Frozen
+        {
+            return Err(IsoboxError::SessionFrozen(id.clone()));
+        }
         self.helper.control_process(id, pid, action)?;
+        Ok(())
+    }
+
+    /// Suspend every process in the active session, including children spawned
+    /// while freezing, and mark the session/box as frozen. Idempotent.
+    pub fn freeze_box(&self, id: &BoxId) -> Result<(), IsoboxError> {
+        let _guard = self
+            .session_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = self
+            .sessions
+            .get(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
+        if session.state == SessionState::Frozen {
+            return Ok(());
+        }
+        let job = self
+            .sessions
+            .job(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
+        let mut suspended: Vec<u32> = Vec::new();
+        for _ in 0..16 {
+            let pids = job.process_ids()?;
+            let pending: Vec<u32> = pids
+                .into_iter()
+                .filter(|pid| *pid != 0 && !suspended.contains(pid))
+                .collect();
+            if pending.is_empty() {
+                if self.sessions.get(id).is_none() {
+                    return Err(IsoboxError::SessionNotActive(id.clone()));
+                }
+                self.sessions.set_state(id, SessionState::Frozen);
+                return Ok(());
+            }
+            if let Err(e) = self
+                .helper
+                .control_processes(id, &pending, ProcessAction::Suspend)
+            {
+                if !suspended.is_empty() {
+                    let _ = self
+                        .helper
+                        .control_processes(id, &suspended, ProcessAction::Resume);
+                }
+                return Err(e.into());
+            }
+            suspended.extend(pending);
+        }
+        if !suspended.is_empty() {
+            let _ = self
+                .helper
+                .control_processes(id, &suspended, ProcessAction::Resume);
+        }
+        Err(IsoboxError::ProcessControl(
+            id.clone(),
+            "session processes did not quiesce".to_string(),
+        ))
+    }
+
+    /// Resume all processes of a frozen session and mark it running. Idempotent.
+    pub fn unfreeze_box(&self, id: &BoxId) -> Result<(), IsoboxError> {
+        let _guard = self
+            .session_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = self
+            .sessions
+            .get(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
+        if session.state != SessionState::Frozen {
+            return Ok(());
+        }
+        let job = self
+            .sessions
+            .job(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
+        let pids: Vec<u32> = job
+            .process_ids()?
+            .into_iter()
+            .filter(|pid| *pid != 0)
+            .collect();
+        if !pids.is_empty() {
+            self.helper
+                .control_processes(id, &pids, ProcessAction::Resume)?;
+        }
+        if self.sessions.get(id).is_some() {
+            self.sessions.set_state(id, SessionState::Running);
+        }
         Ok(())
     }
 
@@ -1041,6 +1143,8 @@ pub enum IsoboxError {
     SessionActive(BoxId),
     SessionNotActive(BoxId),
     ProcessNotInSession(BoxId, u32),
+    SessionFrozen(BoxId),
+    ProcessControl(BoxId, String),
     BoxArchived(BoxId),
     MissingCredential(BoxId),
     InvalidStart(String),
@@ -1071,6 +1175,12 @@ impl fmt::Display for IsoboxError {
                     f,
                     "process {pid} is not part of the active session for box: {id}"
                 )
+            }
+            IsoboxError::SessionFrozen(id) => {
+                write!(f, "box session is frozen: {id}")
+            }
+            IsoboxError::ProcessControl(id, msg) => {
+                write!(f, "session process control failed for box {id}: {msg}")
             }
             IsoboxError::BoxArchived(id) => {
                 write!(f, "box is archived: {id}")
@@ -1240,6 +1350,132 @@ mod process_control_tests {
             "{err:?}"
         );
         assert_eq!(helper.actions.lock().unwrap().len(), 3);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    use super::*;
+    use crate::helper::{HelperError, ProcessAction};
+    use crate::platform::job::Job;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+
+    struct FreezeHelper {
+        single_actions: Mutex<Vec<(BoxId, u32, ProcessAction)>>,
+        list_actions: Mutex<Vec<(BoxId, Vec<u32>, ProcessAction)>>,
+    }
+
+    impl HelperClient for FreezeHelper {
+        fn execute(&self, _command: HelperCommand) -> Result<(), HelperError> {
+            Ok(())
+        }
+
+        fn control_process(
+            &self,
+            box_id: &BoxId,
+            pid: u32,
+            action: ProcessAction,
+        ) -> Result<(), HelperError> {
+            self.single_actions
+                .lock()
+                .unwrap()
+                .push((box_id.clone(), pid, action));
+            Ok(())
+        }
+
+        fn control_processes(
+            &self,
+            box_id: &BoxId,
+            pids: &[u32],
+            action: ProcessAction,
+        ) -> Result<(), HelperError> {
+            self.list_actions
+                .lock()
+                .unwrap()
+                .push((box_id.clone(), pids.to_vec(), action));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn freeze_and_unfreeze_update_session_and_box_state() {
+        let root = std::env::temp_dir().join(format!("isobox-freeze-api-{}", BoxId::generate()));
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = Arc::new(FreezeHelper {
+            single_actions: Mutex::new(Vec::new()),
+            list_actions: Mutex::new(Vec::new()),
+        });
+        let api = Isobox::with_helper(&root, helper.clone());
+        let rec = api.store().create("A", &Policy::default()).unwrap();
+        let job = Arc::new(Job::new().unwrap());
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        job.assign_process(child.as_raw_handle()).unwrap();
+        let pid = child.id();
+        api.sessions.register(
+            SessionInfo {
+                box_id: rec.id.clone(),
+                session_id: 1,
+                root_pid: pid,
+                started_at_ms: 1,
+                exe_path: root.clone(),
+                state: SessionState::Running,
+            },
+            job,
+        );
+        assert_eq!(
+            api.list_box_summaries().unwrap()[0].state,
+            BoxState::Running
+        );
+
+        api.freeze_box(&rec.id).unwrap();
+        assert_eq!(
+            api.get_session(&rec.id).unwrap().state,
+            SessionState::Frozen
+        );
+        assert_eq!(api.list_box_summaries().unwrap()[0].state, BoxState::Frozen);
+        assert!(matches!(
+            api.suspend_process(&rec.id, pid),
+            Err(IsoboxError::SessionFrozen(_))
+        ));
+        assert!(matches!(
+            api.resume_process(&rec.id, pid),
+            Err(IsoboxError::SessionFrozen(_))
+        ));
+        api.terminate_process(&rec.id, pid).unwrap();
+        assert_eq!(helper.single_actions.lock().unwrap().len(), 1);
+        api.freeze_box(&rec.id).unwrap();
+        let calls = helper.list_actions.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, rec.id);
+        assert_eq!(calls[0].2, ProcessAction::Suspend);
+        assert!(calls[0].1.contains(&pid));
+
+        api.unfreeze_box(&rec.id).unwrap();
+        assert_eq!(
+            api.get_session(&rec.id).unwrap().state,
+            SessionState::Running
+        );
+        assert_eq!(
+            api.list_box_summaries().unwrap()[0].state,
+            BoxState::Running
+        );
+        let calls = helper.list_actions.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].2, ProcessAction::Resume);
+        assert!(calls[1].1.contains(&pid));
+        api.unfreeze_box(&rec.id).unwrap();
+        assert_eq!(helper.list_actions.lock().unwrap().len(), 2);
 
         let _ = child.kill();
         let _ = child.wait();

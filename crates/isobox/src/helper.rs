@@ -330,6 +330,52 @@ impl NetworkRulesRequest {
     }
 }
 
+/// Dedicated helper request for suspending/resuming a whole session's current
+/// process set in one elevated invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessListControlRequest {
+    pub v: u32,
+    pub nonce: String,
+    pub box_id: BoxId,
+    pub pids: Vec<u32>,
+    pub action: ProcessAction,
+}
+
+impl ProcessListControlRequest {
+    pub fn new(
+        nonce: String,
+        box_id: BoxId,
+        pids: Vec<u32>,
+        action: ProcessAction,
+    ) -> Self {
+        ProcessListControlRequest {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce,
+            box_id,
+            pids,
+            action,
+        }
+    }
+
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
+        let req: ProcessListControlRequest = serde_json::from_str(trim_line(line))?;
+        if req.v != HELPER_PROTOCOL_VERSION {
+            return Err(HelperProtocolError::UnsupportedVersion(req.v));
+        }
+        if !is_valid_nonce(&req.nonce) {
+            return Err(HelperProtocolError::InvalidNonce);
+        }
+        Ok(req)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum HelperResponse {
@@ -483,6 +529,19 @@ pub trait HelperClient: Send + Sync {
     ) -> Result<(), HelperError> {
         Err(HelperError::Rejected(
             "network rules are not supported by this helper client".to_string(),
+        ))
+    }
+
+    /// Suspend or resume a batch of processes owned by a box account in one
+    /// elevated helper invocation (used for whole-session freeze/unfreeze).
+    fn control_processes(
+        &self,
+        _box_id: &BoxId,
+        _pids: &[u32],
+        _action: ProcessAction,
+    ) -> Result<(), HelperError> {
+        Err(HelperError::Rejected(
+            "batch process control is not supported by this helper client".to_string(),
         ))
     }
 }

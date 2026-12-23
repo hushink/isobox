@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件规则基础、V3-27 文件规则审计基础与 V3-31 显式网络规则基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件规则基础、V3-27 文件规则审计基础与 V3-31 显式网络规则基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -27,12 +27,12 @@ v2 的关键事实需要在 v3 中先修正/扩展：
 - **V3-06（基础）/ V3-07（基础）**：已实现 `Isobox::list_sessions()`、`Isobox::get_session()`、`Isobox::list_processes()`、`SessionHandle::session_id()` 以及 `SessionInfo` / `SessionState` / `ProcessInfo`（`crates/isobox/src/runtime.rs`）。
   - 会话注册表仅保存在当前 `Isobox` 实例内存中，进程结束/宿主退出后自动清理，**不新增持久化存储**；
   - 进程详情通过 Win32 API 尽力获取：PID/PPID、进程名、映像路径、命令行、启动时间、线程数、句柄数、累计 CPU 毫秒、工作集与私有字节；跨账户/受保护进程部分字段可能为空；
-  - 尚未实现整盒冻结/恢复、进程瞬时 CPU 百分比及逐进程状态事件（单进程终止/挂起/恢复见 V3-08）。
+  - 尚未实现进程瞬时 CPU 百分比及逐进程状态事件（单进程终止/挂起/恢复见 V3-08，会话冻结/恢复见 V3-02）。
 - **V3-08（基础）**：已实现单进程终止、挂起与恢复：
   - 新增 `Isobox::terminate_process(box_id, pid)`、`suspend_process`、`resume_process` 与 `IsoboxError::ProcessNotInSession`；调用前先验证盒存在活跃会话，且 PID 属于该会话 Job Object，否则不会下发特权操作；
   - 提权 helper 新增独立 `--control-process` 模式与 `ProcessControlRequest`（保持既有 `HelperCommand` 枚举与命令契约兼容）；helper 打开目标进程后在同一句柄上校验进程 token 用户 SID 必须等于该盒账户 SID，再执行 `TerminateProcess` / `NtSuspendProcess` / `NtResumeProcess`，避免跨盒进程或宿主进程被误操作；
   - `platform::process` 提供 `terminate_process` / `suspend_process` / `resume_process`；测试覆盖协议 JSON、活跃会话/Job 成员校验、无效 PID 与缺失账户拒绝、helper 派发、helper 二进制独立模式以及宿主机子进程挂起/恢复/终止；
-  - 尚未实现整盒冻结/恢复（V3-02）、逐进程挂起状态/事件与真实沙盒账户下的 OS/VM 运行验证；helper 的 SID 匹配成功路径尚未在真实盒账户上运行验证。
+  - 尚未实现逐进程挂起状态/事件与真实沙盒账户下的 OS/VM 运行验证；helper 的 SID 匹配成功路径尚未在真实盒账户上运行验证（整会话冻结/恢复见 V3-02）。
 - **V3-09（基础）**：已实现驱动只读状态查询通道：
   - 驱动新增 `\Device\IsoboxStatus` / `\\.\IsoboxStatus` 只读设备（独立于仅管理员可访问的 `\\.\IsoboxControl`），SDDL 仅授予 SYSTEM/Administrators 完全访问和交互用户 `GR`（通用读）；该设备只允许只读状态查询与带令牌认证的审计查询（见 V3-27），其他 IOCTL 一律 `STATUS_ACCESS_DENIED`，不会暴露写控制面；
   - 新 IOCTL `0x00226014` 返回 12 字节：协议版本、ICMP 协议版本、能力位（当前值 3：bit0 状态查询、bit1 审计查询）；
@@ -43,7 +43,8 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `IsoboxStores` 与 `Isobox::with_stores(...)`，应用可同时注入自己的快照元数据存储和盒元数据存储；`FileBoxMetaStore` 默认写入盒目录 `box-meta.json`；
   - 新增 `Isobox::box_metadata`、`set_box_metadata`、`archive_box`、`unarchive_box`、`list_box_summaries`、`BoxState`、`BoxSummary` 与 `EventKind::BoxMetadataChanged`；
   - 归档需要无活动会话；归档盒 `start_session` 返回 `BoxArchived`；删除盒同步清理元数据存储；
-  - 尚未实现运行中冻结/恢复（需要进程控制/特权通道）、模板库规则继承与自动应用；`BoxState::Frozen` 暂未加入。
+  - 新增 `Isobox::freeze_box` / `unfreeze_box`：要求活跃会话，循环读取会话 Job Object 的当前 PID 集合，通过 helper 独立 `--control-processes` 模式与 `ProcessListControlRequest` 一次提权调用批量挂起/恢复；helper 对每个 PID 在操作句柄上校验账户 SID，跳过已退出 PID，挂起失败时回滚已挂起进程；成功后更新 `SessionState::Frozen` / `BoxState::Frozen`，冻结期间拒绝逐进程 `suspend_process`/`resume_process`（`SessionFrozen`）但允许终止进程，冻结状态仅保存在会话注册表内存中，随会话结束清理；逐进程原有挂起计数不会保留；
+  - 尚未实现模板库规则继承与自动应用、与在线快照一致的驱动冻结/落盘机制；`freeze_box`/`unfreeze_box` 的成功 SID 路径尚未在真实盒账户/VM 验证。
 - **V3-11（基础）/ V3-15（基础）/ V3-16（基础）**：已实现虚拟层路径访问器、快照覆盖虚拟层与快照元数据抽象存储：
   - `Layout::virtual_dir()`、`Layout::snapshot_virtual_dir()`；`snapshot::export` 保持 profile 兼容，新增 `ExportArea::{Profile, Virtual}` 与 `export_area`；
   - 快照内容 = profile 目录 + 伴生 `<name>.virtual` 目录（虚拟文件层）；恢复原子交换两者，重置同时清空 profile 与虚拟层；旧快照（无 `.virtual`）恢复时移除当前虚拟层；
@@ -254,7 +255,7 @@ v3 不引入 UI 框架、HTTP 服务、Tauri 命令、ChakraUI 或本地化资�
 - **拦截审计日志、规则命中和时间线**：文件规则命中审计通道（V3-27 基础）已实现；默认虚拟化/拒绝写入/重定向、网络决策、命中规则 ID 与精确字节数仍未回传，持久查询/时间线/导出也尚未实现，应用层无法自行补齐这些内核事实。
 - **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：显式出站端口/协议/CIDR/精确域名与阻断优先已实现（V3-31 基础）；端口范围、通配域名、进程作用域、强制代理、DNS 防泄漏与连接跟踪/吞吐遥测仍缺失，应用自建 WFP/代理会与库的策略和安全边界分离。
 - **Ask 权限询问、进程签名校验、系统调用规则**：需要内核/驱动与用户态的同步决策通道；应用层无法拦截并等待用户响应。
-- **运行中会话冻结、整盒进程控制、非提权驱动状态查询**：单进程 `terminate_process`/`suspend_process`/`resume_process` 与只读 `driver_status` 已在库/helper 中实现；整盒冻结/恢复与 Job 句柄控制仍需库特权通道。应用直接 `OpenProcess`/访问控制设备会受权限限制，并带来 PID 复用与非法操作风险。
+- **运行中会话冻结、整盒进程控制、非提权驱动状态查询**：单进程 `terminate_process`/`suspend_process`/`resume_process`、`freeze_box`/`unfreeze_box` 与只读 `driver_status` 已在库/helper 中实现；整棵 Job 树的原子挂起仍通过 helper 批量调用完成，Job 句柄本身不暴露，应用直接 `OpenProcess`/访问控制设备仍受权限限制并带来 PID 复用风险。
 - **运行中/自动快照、回滚时冻结/终止进程**：现有快照/恢复/重置要求无活动会话，且没有与驱动协同的一致点或 VSS/冻结机制；应用不能安全替换正在使用的 profile 和虚拟层。
 - **存储配额强制执行、自动清理策略的隔离语义**：应用可以统计和触发清理，但在线写入期间限制虚拟层/临时层增长必须由驱动或 helper 协同。
 

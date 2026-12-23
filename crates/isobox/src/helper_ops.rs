@@ -1104,26 +1104,33 @@ fn remove_profile_list_entry(sid: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Terminate, suspend, or resume one process after verifying it belongs to the
-/// box account's SID. The SID check uses the same process handle as the action
-/// to avoid PID-reuse races between validation and mutation.
-pub fn control_process(
-    box_id: &BoxId,
+fn process_not_found_error(e: &windows::core::Error) -> bool {
+    // HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER) when OpenProcess targets an
+    // exited/nonexistent PID.
+    e.code().0 as u32 == 0x8007_0057
+}
+
+/// Opens and verifies a target process belongs to `expected_sid`, returning
+/// None when the PID no longer exists. The returned handle is used for the
+/// mutation as well, so the SID check cannot race a PID reuse.
+fn open_process_for_sid(
     pid: u32,
+    expected_sid: &str,
     action: ProcessAction,
-) -> Result<(), String> {
+) -> Result<Option<HANDLE>, String> {
     if pid == 0 {
         return Err("invalid process pid 0".to_string());
     }
-    let expected_sid = lookup_account_sid(box_id.as_str())?;
     let access = match action {
         ProcessAction::Terminate => PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
         ProcessAction::Suspend | ProcessAction::Resume => {
             PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION
         }
     };
-    let process = unsafe {
-        OpenProcess(access, false, pid).map_err(|e| format!("open process {pid}: {e}"))?
+    let process = match unsafe { OpenProcess(access, false, pid) } {
+        Ok(process) => process,
+        Err(e) if process_not_found_error(&e) => return Ok(None),
+        Err(e) => return Err(format!("open process {pid}: {e}")),
     };
     let sid = unsafe {
         let mut token = HANDLE::default();
@@ -1144,10 +1151,13 @@ pub fn control_process(
     if sid != expected_sid {
         crate::platform::process::close(process);
         return Err(format!(
-            "process {pid} does not belong to box account {}",
-            box_id.as_str()
+            "process {pid} does not belong to box account {expected_sid}"
         ));
     }
+    Ok(Some(process))
+}
+
+fn apply_process_action(process: HANDLE, pid: u32, action: ProcessAction) -> Result<(), String> {
     let result = match action {
         ProcessAction::Terminate => crate::platform::process::terminate_handle(process),
         ProcessAction::Suspend => crate::platform::process::suspend_handle(process),
@@ -1156,6 +1166,79 @@ pub fn control_process(
     .map_err(|e| format!("control process {pid}: {e}"));
     crate::platform::process::close(process);
     result
+}
+
+/// Terminate, suspend, or resume one process after verifying it belongs to the
+/// box account's SID. The SID check uses the same process handle as the action
+/// to avoid PID-reuse races between validation and mutation.
+pub fn control_process(
+    box_id: &BoxId,
+    pid: u32,
+    action: ProcessAction,
+) -> Result<(), String> {
+    if pid == 0 {
+        return Err("invalid process pid 0".to_string());
+    }
+    let expected_sid = lookup_account_sid(box_id.as_str())?;
+    let Some(process) = open_process_for_sid(pid, &expected_sid, action)? else {
+        return Err(format!("process {pid} does not exist"));
+    };
+    apply_process_action(process, pid, action)
+}
+
+/// Suspend or resume a batch of box-owned processes in one helper invocation.
+/// Missing PIDs (already exited) are skipped; a suspend failure rolls back
+/// processes already suspended in this batch.
+pub fn control_processes(
+    box_id: &BoxId,
+    pids: &[u32],
+    action: ProcessAction,
+) -> Result<(), String> {
+    if !matches!(action, ProcessAction::Suspend | ProcessAction::Resume) {
+        return Err("batch process control only supports suspend/resume".to_string());
+    }
+    if pids.is_empty() {
+        return Err("process list must not be empty".to_string());
+    }
+    if pids.len() > 4096 {
+        return Err("process list exceeds limit".to_string());
+    }
+    let mut unique = Vec::with_capacity(pids.len());
+    for &pid in pids {
+        if pid == 0 {
+            return Err("invalid process pid 0".to_string());
+        }
+        if !unique.contains(&pid) {
+            unique.push(pid);
+        }
+    }
+    let expected_sid = lookup_account_sid(box_id.as_str())?;
+    let mut changed = Vec::new();
+    for pid in unique {
+        match open_process_for_sid(pid, &expected_sid, action) {
+            Ok(Some(process)) => {
+                if let Err(e) = apply_process_action(process, pid, action) {
+                    if matches!(action, ProcessAction::Suspend) {
+                        for &done in &changed {
+                            let _ = control_process(box_id, done, ProcessAction::Resume);
+                        }
+                    }
+                    return Err(e);
+                }
+                changed.push(pid);
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                if matches!(action, ProcessAction::Suspend) {
+                    for &done in &changed {
+                        let _ = control_process(box_id, done, ProcessAction::Resume);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn lookup_account_sid(account: &str) -> Result<String, String> {
