@@ -11,8 +11,7 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("isobox-cleanup-test-{}", BoxId::generate()));
+        let dir = std::env::temp_dir().join(format!("isobox-cleanup-test-{}", BoxId::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         TempRoot(dir)
     }

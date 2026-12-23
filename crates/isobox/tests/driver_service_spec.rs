@@ -72,7 +72,10 @@ fn install_driver_cli_reports_missing_sibling_driver_over_pipe() {
         .unwrap();
     let line = server.join().unwrap();
     assert!(!status.success(), "missing driver must fail: {line}");
-    assert!(line.starts_with("err:"), "expected error line, got {line:?}");
+    assert!(
+        line.starts_with("err:"),
+        "expected error line, got {line:?}"
+    );
     assert!(
         line.contains("isobox-fs.sys") || line.contains("driver"),
         "error must be diagnosable: {line:?}"

@@ -26,7 +26,10 @@ fn audit_wire_accepts_any_access_for_process_rule_records() {
     bytes.extend_from_slice(&2u32.to_le_bytes());
     bytes.extend_from_slice(&812u32.to_le_bytes());
     push_str(&mut bytes, "cmd.exe");
-    push_str(&mut bytes, r"\Device\HarddiskVolume3\Windows\System32\cmd.exe");
+    push_str(
+        &mut bytes,
+        r"\Device\HarddiskVolume3\Windows\System32\cmd.exe",
+    );
 
     let batch = decode_audit_batch(&bytes).unwrap();
     assert_eq!(batch.records.len(), 1);

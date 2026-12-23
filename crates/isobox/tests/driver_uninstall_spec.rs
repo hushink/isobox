@@ -1,8 +1,8 @@
+use isobox::BoxId;
 use isobox::api::{Isobox, IsoboxError};
 use isobox::helper::{HelperClient, HelperCommand, HelperError};
 use isobox::platform::crypto::generate_nonce;
 use isobox::platform::pipe::listen_once;
-use isobox::BoxId;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;

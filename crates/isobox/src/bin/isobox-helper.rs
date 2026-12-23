@@ -96,10 +96,7 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
     }
 }
 
-fn run_driver_command(
-    pipe_name: &str,
-    action: fn() -> Result<(), String>,
-) -> Result<(), String> {
+fn run_driver_command(pipe_name: &str, action: fn() -> Result<(), String>) -> Result<(), String> {
     let mut conn = connect(pipe_name, CONNECT_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
     let server_pid = conn.server_pid().map_err(|e| format!("server pid: {e}"))?;
     helper_ops::verify_caller(server_pid)?;
@@ -166,11 +163,11 @@ fn run_process_list_control(pipe_name: &str) -> Result<(), String> {
         return Err("nonce mismatch".to_string());
     }
 
-    let response = match helper_ops::control_processes(&request.box_id, &request.pids, request.action)
-    {
-        Ok(()) => HelperResponse::ok(&request.nonce),
-        Err(message) => HelperResponse::err(&request.nonce, message),
-    };
+    let response =
+        match helper_ops::control_processes(&request.box_id, &request.pids, request.action) {
+            Ok(()) => HelperResponse::ok(&request.nonce),
+            Err(message) => HelperResponse::err(&request.nonce, message),
+        };
     let text = response
         .to_line()
         .map_err(|e| format!("encode response: {e}"))?;

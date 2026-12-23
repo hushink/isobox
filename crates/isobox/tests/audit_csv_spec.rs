@@ -103,7 +103,9 @@ fn csv_export_has_stable_header_and_rfc4180_escaping() {
     )
     .unwrap();
     let text = std::fs::read_to_string(&filtered).unwrap();
-    assert!(text.starts_with("seq,timestamp_ms,pid,process,path,access,result,rule_index,rule_id,redirect\n"));
+    assert!(text.starts_with(
+        "seq,timestamp_ms,pid,process,path,access,result,rule_index,rule_id,redirect\n"
+    ));
     assert!(text.contains("\"line1\nline2\""));
     assert!(!text.contains("msedge.exe"));
     assert_eq!(text.lines().count(), 3);
@@ -118,7 +120,11 @@ fn csv_export_has_stable_header_and_rfc4180_escaping() {
         )
         .unwrap();
     assert_eq!(info.records, 2);
-    assert!(std::fs::read_to_string(&jsonl).unwrap().contains("\"seq\":1"));
+    assert!(
+        std::fs::read_to_string(&jsonl)
+            .unwrap()
+            .contains("\"seq\":1")
+    );
 
     let value = serde_json::to_value(AuditLogExportFormat::Csv).unwrap();
     assert_eq!(value, "csv");
@@ -134,7 +140,10 @@ fn csv_export_has_stable_header_and_rfc4180_escaping() {
     )
     .unwrap();
     assert_eq!(
-        std::fs::read_to_string(&audit_json).unwrap().lines().count(),
+        std::fs::read_to_string(&audit_json)
+            .unwrap()
+            .lines()
+            .count(),
         1
     );
 }

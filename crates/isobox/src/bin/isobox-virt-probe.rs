@@ -6,9 +6,9 @@
 use std::ffi::c_void;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::io::AsRawHandle;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
@@ -226,20 +226,8 @@ unsafe fn reg_get_sz(hkey: *mut c_void, name: &str) -> Result<String, i32> {
 fn reg_open_root(access: u32) -> Result<*mut c_void, i32> {
     let path_w = to_wide(REG_KEY_PATH);
     let mut hkey = std::ptr::null_mut();
-    let rc = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            path_w.as_ptr(),
-            0,
-            access,
-            &mut hkey,
-        )
-    };
-    if rc != 0 {
-        Err(rc)
-    } else {
-        Ok(hkey)
-    }
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path_w.as_ptr(), 0, access, &mut hkey) };
+    if rc != 0 { Err(rc) } else { Ok(hkey) }
 }
 
 #[link(name = "ws2_32")]
@@ -341,9 +329,9 @@ fn create_junction(link: &str, target: &str) -> std::io::Result<()> {
         CreateFileW(
             link_w.as_ptr(),
             0x4000_0000, // GENERIC_WRITE
-            7,            // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            7,           // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
             std::ptr::null(),
-            3,            // OPEN_EXISTING
+            3,                         // OPEN_EXISTING
             0x0200_0000 | 0x0020_0000, // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
             std::ptr::null_mut(),
         )
@@ -607,17 +595,20 @@ fn run(args: &[String]) -> std::io::Result<()> {
                         let shared = dir.join(format!("shared-{worker_tag}-{tid}.txt"));
                         for iter in 0..20usize {
                             let expect = format!("{worker_tag}-{tid}-{iter}");
-                            fs::write(&unique, &expect)
-                                .map_err(|e| format!("write-unique:{e:?}:{:?}", e.raw_os_error()))?;
+                            fs::write(&unique, &expect).map_err(|e| {
+                                format!("write-unique:{e:?}:{:?}", e.raw_os_error())
+                            })?;
                             let got = fs::read_to_string(&unique)
                                 .map_err(|e| format!("read-unique:{e:?}:{:?}", e.raw_os_error()))?;
                             if got != expect {
                                 return Err(format!("unique-mismatch:{got}"));
                             }
-                            fs::remove_file(&unique)
-                                .map_err(|e| format!("delete-unique:{e:?}:{:?}", e.raw_os_error()))?;
-                            fs::write(&shared, &worker_tag)
-                                .map_err(|e| format!("write-shared:{e:?}:{:?}", e.raw_os_error()))?;
+                            fs::remove_file(&unique).map_err(|e| {
+                                format!("delete-unique:{e:?}:{:?}", e.raw_os_error())
+                            })?;
+                            fs::write(&shared, &worker_tag).map_err(|e| {
+                                format!("write-shared:{e:?}:{:?}", e.raw_os_error())
+                            })?;
                             let got = fs::read_to_string(&shared)
                                 .map_err(|e| format!("read-shared:{e:?}:{:?}", e.raw_os_error()))?;
                             if got != worker_tag {
@@ -677,8 +668,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                 for index in 0..entries.min(output.len() / 16) {
                     let off = index * 16;
                     let start = i64::from_le_bytes(output[off..off + 8].try_into().unwrap());
-                    let length =
-                        i64::from_le_bytes(output[off + 8..off + 16].try_into().unwrap());
+                    let length = i64::from_le_bytes(output[off + 8..off + 16].try_into().unwrap());
                     if start < 0 || length <= 0 {
                         break;
                     }
@@ -719,11 +709,8 @@ fn run(args: &[String]) -> std::io::Result<()> {
                 let mut len = 0u32;
                 let ok = unsafe {
                     ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                        sd,
-                        1, // SDDL_REVISION_1
-                        7,
-                        &mut wide,
-                        &mut len,
+                        sd, 1, // SDDL_REVISION_1
+                        7, &mut wide, &mut len,
                     )
                 };
                 let text = if ok == 0 || wide.is_null() {
@@ -922,8 +909,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                         &mut overlapped as *mut Overlapped as *mut c_void,
                     )
                 };
-                let request_error =
-                    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                let request_error = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
                 if request == 0 && request_error != 997 {
                     unsafe {
                         CloseHandle(event);
@@ -1002,9 +988,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                         return Err(format!("ack={error}"));
                     }
                 }
-                let trigger_result = trigger
-                    .join()
-                    .map_err(|_| "trigger-panic".to_string())?;
+                let trigger_result = trigger.join().map_err(|_| "trigger-panic".to_string())?;
                 unsafe {
                     CloseHandle(event);
                     CloseHandle(ack_event);
@@ -1216,11 +1200,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                 }
                 let rc = unsafe { reg_set_sz(h, name, value) };
                 unsafe { RegCloseKey(h) };
-                if rc != 0 {
-                    Err(rc)
-                } else {
-                    Ok(())
-                }
+                if rc != 0 { Err(rc) } else { Ok(()) }
             })();
             let text = match result {
                 Ok(()) => "ok".to_string(),
@@ -1258,8 +1238,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                             rc = result;
                             break;
                         }
-                        let value_name =
-                            String::from_utf16_lossy(&name[..name_len as usize]);
+                        let value_name = String::from_utf16_lossy(&name[..name_len as usize]);
                         let label = if value_name.is_empty() {
                             "(Default)".to_string()
                         } else {
@@ -1314,7 +1293,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                         0xC000_0000, // GENERIC_READ | GENERIC_WRITE
                         7,
                         std::ptr::null(),
-                        3, // OPEN_EXISTING
+                        3,           // OPEN_EXISTING
                         0x4000_0000, // FILE_FLAG_OVERLAPPED
                         std::ptr::null_mut(),
                     )
@@ -1325,9 +1304,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                         std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
                     ));
                 }
-                let event = unsafe {
-                    CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())
-                };
+                let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
                 if event.is_null() {
                     unsafe { CloseHandle(handle) };
                     return Err(format!(
@@ -1355,8 +1332,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                         &mut overlapped as *mut Overlapped as *mut c_void,
                     )
                 };
-                let request_error =
-                    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+                let request_error = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
                 if request == 0 && request_error != 997 {
                     unsafe {
                         CloseHandle(event);
@@ -1371,12 +1347,13 @@ fn run(args: &[String]) -> std::io::Result<()> {
                     }
                     return Ok(());
                 }
-                let mut writer = fs::OpenOptions::new().write(true).open(target).map_err(|e| {
-                    format!("writer-open={:?}", e.raw_os_error().unwrap_or(-1))
-                })?;
-                let write_result = writer.write_all(b"x").map_err(|e| {
-                    format!("writer-write={:?}", e.raw_os_error().unwrap_or(-1))
-                });
+                let mut writer = fs::OpenOptions::new()
+                    .write(true)
+                    .open(target)
+                    .map_err(|e| format!("writer-open={:?}", e.raw_os_error().unwrap_or(-1)))?;
+                let write_result = writer
+                    .write_all(b"x")
+                    .map_err(|e| format!("writer-write={:?}", e.raw_os_error().unwrap_or(-1)));
                 drop(writer);
                 if let Err(error) = write_result {
                     unsafe {
@@ -1387,7 +1364,8 @@ fn run(args: &[String]) -> std::io::Result<()> {
                 }
                 let wait = unsafe { WaitForSingleObject(event, 3000) };
                 let mut transferred = 0u32;
-                let _ = unsafe { GetOverlappedResult(handle, &mut overlapped, &mut transferred, 0) };
+                let _ =
+                    unsafe { GetOverlappedResult(handle, &mut overlapped, &mut transferred, 0) };
                 unsafe {
                     CloseHandle(event);
                     CloseHandle(handle);
@@ -1407,7 +1385,10 @@ fn run(args: &[String]) -> std::io::Result<()> {
         }
         [mode, target, value, out] if mode == "open-write" => {
             let result = match fs::OpenOptions::new().write(true).open(target) {
-                Ok(mut file) => match file.write_all(value.as_bytes()).and_then(|_| file.sync_all()) {
+                Ok(mut file) => match file
+                    .write_all(value.as_bytes())
+                    .and_then(|_| file.sync_all())
+                {
                     Ok(()) => "ok".to_string(),
                     Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
                 },
@@ -1422,7 +1403,10 @@ fn run(args: &[String]) -> std::io::Result<()> {
                 .truncate(true)
                 .open(target)
             {
-                Ok(mut file) => match file.write_all(value.as_bytes()).and_then(|_| file.sync_all()) {
+                Ok(mut file) => match file
+                    .write_all(value.as_bytes())
+                    .and_then(|_| file.sync_all())
+                {
                     Ok(()) => "ok".to_string(),
                     Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
                 },
@@ -1675,7 +1659,10 @@ fn run(args: &[String]) -> std::io::Result<()> {
                 format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1))
             } else {
                 let result = match fs::OpenOptions::new().write(true).open(target) {
-                    Ok(mut file) => match file.write_all(value.as_bytes()).and_then(|_| file.sync_all()) {
+                    Ok(mut file) => match file
+                        .write_all(value.as_bytes())
+                        .and_then(|_| file.sync_all())
+                    {
                         Ok(()) => "ok".to_string(),
                         Err(e) => format!("err:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1)),
                     },
@@ -1712,15 +1699,16 @@ fn run(args: &[String]) -> std::io::Result<()> {
             };
             fs::write(out, result)
         }
-        [mode, target, out] if mode == "open-delete" => {            let path_w = to_wide(target);
+        [mode, target, out] if mode == "open-delete" => {
+            let path_w = to_wide(target);
             let handle = unsafe {
                 CreateFileW(
                     path_w.as_ptr(),
                     0x0001_0000, // DELETE
-                    0,            // no sharing
+                    0,           // no sharing
                     std::ptr::null(),
-                    3,            // OPEN_EXISTING
-                    0x80,         // FILE_ATTRIBUTE_NORMAL
+                    3,    // OPEN_EXISTING
+                    0x80, // FILE_ATTRIBUTE_NORMAL
                     std::ptr::null_mut(),
                 )
             };
@@ -1751,19 +1739,29 @@ fn run(args: &[String]) -> std::io::Result<()> {
             let typ = icmp_type.parse::<u8>().unwrap_or(0);
             fs::write(out, send_raw_icmp_v4(typ, target))
         }
-        [mode, target, out] if mode == "ping-v4" => {
-            fs::write(out, if ping_v4(target, 600) { "ok" } else { "blocked" })
-        }
-        [mode, target, out] if mode == "ping-v6" => {
-            fs::write(out, if ping_v6(target, 600) { "ok" } else { "blocked" })
-        }
+        [mode, target, out] if mode == "ping-v4" => fs::write(
+            out,
+            if ping_v4(target, 600) {
+                "ok"
+            } else {
+                "blocked"
+            },
+        ),
+        [mode, target, out] if mode == "ping-v6" => fs::write(
+            out,
+            if ping_v6(target, 600) {
+                "ok"
+            } else {
+                "blocked"
+            },
+        ),
         [mode, target, port, out] if mode == "tcp-v4" => {
             let ip = Ipv4Addr::from_str(target).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad address")
             })?;
-            let port: u16 = port.parse().map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad port")
-            })?;
+            let port: u16 = port
+                .parse()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad port"))?;
             let addr = SocketAddr::from((ip, port));
             let ok = TcpStream::connect_timeout(&addr, Duration::from_millis(600)).is_ok();
             fs::write(out, if ok { "ok" } else { "blocked" })
@@ -1772,9 +1770,9 @@ fn run(args: &[String]) -> std::io::Result<()> {
             let ip = Ipv4Addr::from_str(target).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad address")
             })?;
-            let port: u16 = port.parse().map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad port")
-            })?;
+            let port: u16 = port
+                .parse()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad port"))?;
             let socket = UdpSocket::bind("0.0.0.0:0")?;
             let ok = socket
                 .send_to(b"isobox-udp-probe", SocketAddr::from((ip, port)))

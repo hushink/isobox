@@ -12,8 +12,8 @@ use isobox::registry_rules::{RegistryRule, RegistryRuleSet};
 use isobox::registry_value_rules::{RegistryValueRule, RegistryValueRuleSet};
 use isobox::rule_pack::RulePack;
 use isobox::rule_sim::{
-    simulate_rules, SimulationAction, SimulationCategory, SimulationDecision, SimulationError,
-    SimulationRequest,
+    SimulationAction, SimulationCategory, SimulationDecision, SimulationError, SimulationRequest,
+    simulate_rules,
 };
 use isobox::rules::{FileRule, RuleAccess, RuleAction, RuleSet};
 use isobox::{BoxId, Policy};
@@ -447,8 +447,8 @@ fn isobox_simulate_rules_uses_effective_stored_rules() {
         )
         .unwrap();
     assert_eq!(decision.action, SimulationAction::Block);
-    assert!(api
-        .simulate_rules(
+    assert!(
+        api.simulate_rules(
             &rec.id,
             &SimulationRequest::File {
                 path: r"C:\Temp\x.txt".to_string(),
@@ -456,13 +456,15 @@ fn isobox_simulate_rules_uses_effective_stored_rules() {
                 process: None,
             }
         )
-        .is_ok());
-    assert!(api
-        .simulate_rules(
+        .is_ok()
+    );
+    assert!(
+        api.simulate_rules(
             &BoxId::generate(),
             &SimulationRequest::Process {
                 image: "x.exe".to_string()
             }
         )
-        .is_err());
+        .is_err()
+    );
 }

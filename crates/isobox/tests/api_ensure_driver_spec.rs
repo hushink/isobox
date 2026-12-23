@@ -1,9 +1,9 @@
+use isobox::BoxId;
 use isobox::api::{Isobox, IsoboxError};
 use isobox::helper::{HelperClient, HelperCommand, HelperError};
-use isobox::BoxId;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct TempRoot(PathBuf);
 

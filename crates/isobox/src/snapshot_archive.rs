@@ -73,8 +73,7 @@ fn collect_files(
     for entry in entries {
         let entry = entry.map_err(|e| SnapshotError::IoAt(dir.to_path_buf(), e))?;
         let path = entry.path();
-        let meta =
-            fs::symlink_metadata(&path).map_err(|e| SnapshotError::IoAt(path.clone(), e))?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| SnapshotError::IoAt(path.clone(), e))?;
         if is_reparse(&meta) {
             return Err(SnapshotError::ReparsePointNotAllowed(path));
         }
@@ -152,7 +151,12 @@ pub(crate) fn export(
             return Err(SnapshotError::ReparsePointNotAllowed(snap_virtual));
         }
         Ok(meta) if meta.is_dir() => {
-            collect_files(&snap_virtual, &snap_virtual, ArchiveLayer::Virtual, &mut files)?;
+            collect_files(
+                &snap_virtual,
+                &snap_virtual,
+                ArchiveLayer::Virtual,
+                &mut files,
+            )?;
         }
         Ok(_) => return Err(invalid("snapshot virtual layer is not a directory")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -254,7 +258,8 @@ pub(crate) fn import(
         }
         Err(e) => return Err(SnapshotError::IoAt(archive.to_path_buf(), e)),
     };
-    let mut file = File::open(archive).map_err(|e| SnapshotError::IoAt(archive.to_path_buf(), e))?;
+    let mut file =
+        File::open(archive).map_err(|e| SnapshotError::IoAt(archive.to_path_buf(), e))?;
     let mut header = [0u8; HEADER_BYTES];
     file.read_exact(&mut header)
         .map_err(|_| invalid("truncated snapshot archive header"))?;

@@ -44,11 +44,8 @@ fn capabilities_reports_versions_driver_status_and_features() {
         icmp_protocol: DRIVER_ICMP_PROTOCOL_VERSION,
         capabilities: 255,
     };
-    let api = Isobox::with_helper(&root, Arc::new(NoopHelper)).with_driver_client(Arc::new(
-        FakeStatusDriver {
-            result: Ok(status),
-        },
-    ));
+    let api = Isobox::with_helper(&root, Arc::new(NoopHelper))
+        .with_driver_client(Arc::new(FakeStatusDriver { result: Ok(status) }));
     let caps = api.capabilities();
     assert_eq!(caps.library_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(caps.helper_protocol, HELPER_PROTOCOL_VERSION);

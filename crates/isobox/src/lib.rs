@@ -5,8 +5,8 @@ pub mod audit;
 pub mod audit_log;
 pub mod box_archive;
 pub mod box_lock;
-pub mod capabilities;
 pub mod c_abi;
+pub mod capabilities;
 pub mod cleanup;
 pub mod connection;
 pub mod dns_policy;
@@ -30,10 +30,10 @@ pub mod proxy;
 pub mod registry;
 pub mod registry_rules;
 pub mod registry_value_rules;
-pub mod rules;
-pub mod runtime;
 pub mod rule_pack;
 pub mod rule_sim;
+pub mod rules;
+pub mod runtime;
 pub mod signature;
 pub mod snapshot;
 pub mod snapshot_archive;
@@ -60,8 +60,8 @@ pub use dns_policy::{
     DnsPolicy, DnsPolicyError, DnsPolicyMode, DnsPolicyStore, FileDnsPolicyStore,
 };
 pub use event::{Event, EventCategory, EventHub, EventKind};
-pub use id::{BoxId, IdError};
 pub use icmp_rules::{IcmpRule, IcmpRuleError, IcmpRuleSet};
+pub use id::{BoxId, IdError};
 pub use inbound_rules::{InboundRule, InboundRuleError, InboundRuleSet};
 pub use layout::{Layout, SnapshotNameError};
 pub use mapping::{MappingError, effective_mappings, validate_host_path, validate_mappings};
@@ -80,18 +80,15 @@ pub use policy::{
 };
 pub use process_rules::{ProcessRule, ProcessRuleAction, ProcessRuleError, ProcessRuleSet};
 pub use proxy::{
-    DEFAULT_PROXY_PORT, FileProxyPolicyStore, ProxyError, ProxyInfo, ProxyPolicy,
-    ProxyPolicyError, ProxyPolicyMode, ProxyPolicyStore, ProxyStats, Socks5Proxy,
+    DEFAULT_PROXY_PORT, FileProxyPolicyStore, ProxyError, ProxyInfo, ProxyPolicy, ProxyPolicyError,
+    ProxyPolicyMode, ProxyPolicyStore, ProxyStats, Socks5Proxy,
 };
 pub use registry::{
     RegistryMappingError, parse_hklm_subkey, same_registry_key, validate_registry_key,
     validate_registry_mappings,
 };
 pub use registry_rules::{RegistryRule, RegistryRuleError, RegistryRuleSet};
-pub use registry_value_rules::{
-    RegistryValueRule, RegistryValueRuleError, RegistryValueRuleSet,
-};
-pub use rules::{FileRule, FileRuleStore, RuleAccess, RuleAction, RuleError, RuleSet, RuleStore};
+pub use registry_value_rules::{RegistryValueRule, RegistryValueRuleError, RegistryValueRuleSet};
 pub use rule_pack::{
     RULE_PACK_VERSION, RulePack, RulePackError, RulePackImportMode, RulePackImportOutcome,
     RulePackInfo,
@@ -100,6 +97,7 @@ pub use rule_sim::{
     SimulationAction, SimulationCategory, SimulationDecision, SimulationError, SimulationRequest,
     simulate_rules,
 };
+pub use rules::{FileRule, FileRuleStore, RuleAccess, RuleAction, RuleError, RuleSet, RuleStore};
 pub use runtime::{BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionState};
 pub use signature::{
     ProcessSignature, SignatureError, SignatureStatus, verify_process_signature, verify_signature,
@@ -108,18 +106,14 @@ pub use snapshot::{
     DiffChange, DiffEntry, DiffLayer, DiffSummary, ExportArea, RestoreOptions, RestoreOutcome,
     RestorePlan, SnapshotDiff,
 };
+pub use snapshot_archive::{SNAPSHOT_ARCHIVE_VERSION, SnapshotArchiveInfo};
 pub use snapshot_policy::{
     FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
     SnapshotPolicyStore,
 };
-pub use snapshot_archive::{SnapshotArchiveInfo, SNAPSHOT_ARCHIVE_VERSION};
-pub use storage::{
-    BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport,
-};
-pub use template::{
-    BoxTemplate, FileTemplateStore, TemplateError, TemplateStore,
-};
+pub use storage::{BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport};
+pub use store::{BoxRecord, Store, StoreError};
+pub use template::{BoxTemplate, FileTemplateStore, TemplateError, TemplateStore};
 pub use virtual_layer::{
     VirtualLayerError, VirtualLayerPage, VirtualLayerQuery, VirtualLayerRecord,
 };
-pub use store::{BoxRecord, Store, StoreError};

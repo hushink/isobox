@@ -108,10 +108,7 @@ impl IcmpRuleSet {
     }
 }
 
-pub(crate) fn write_rules_json(
-    path: &Path,
-    rules: &IcmpRuleSet,
-) -> Result<(), IcmpRuleError> {
+pub(crate) fn write_rules_json(path: &Path, rules: &IcmpRuleSet) -> Result<(), IcmpRuleError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

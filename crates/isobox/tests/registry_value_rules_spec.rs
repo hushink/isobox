@@ -10,7 +10,7 @@ use isobox::driver::{
 use isobox::helper::{HelperClient, HelperCommand, HelperError};
 use isobox::persistence::MetadataStoreError;
 use isobox::registry_value_rules::{
-    RegistryValueRule, RegistryValueRuleError, RegistryValueRuleSet, MAX_REGISTRY_VALUE_RULES,
+    MAX_REGISTRY_VALUE_RULES, RegistryValueRule, RegistryValueRuleError, RegistryValueRuleSet,
 };
 use isobox::rules::{RuleAccess, RuleAction, RuleSet, RuleStore};
 use isobox::{BoxId, Policy, VirtualizationPolicy, WriteStrategy};
@@ -19,8 +19,7 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("isobox-regval-test-{}", BoxId::generate()));
+        let dir = std::env::temp_dir().join(format!("isobox-regval-test-{}", BoxId::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         TempRoot(dir)
     }
@@ -36,12 +35,7 @@ fn box_id() -> BoxId {
     BoxId::parse("ibx_0123456789ab").unwrap()
 }
 
-fn rule(
-    action: RuleAction,
-    access: RuleAccess,
-    path: &str,
-    value: &str,
-) -> RegistryValueRule {
+fn rule(action: RuleAction, access: RuleAccess, path: &str, value: &str) -> RegistryValueRule {
     RegistryValueRule {
         enabled: true,
         action,
@@ -103,7 +97,10 @@ fn registry_value_rules_validate_and_serialize() {
     assert!(RegistryValueRuleSet::default().is_empty());
 
     let too_many = RegistryValueRuleSet {
-        rules: vec![rule(RuleAction::Block, RuleAccess::Any, r"HKLM\Software\X", "v"); MAX_REGISTRY_VALUE_RULES + 1],
+        rules: vec![
+            rule(RuleAction::Block, RuleAccess::Any, r"HKLM\Software\X", "v");
+            MAX_REGISTRY_VALUE_RULES + 1
+        ],
     };
     assert!(matches!(
         too_many.validate(),
@@ -204,11 +201,10 @@ fn registry_value_rule_store_is_injectable_and_cleaned_on_delete() {
         )],
     };
     let rec2 = api.store().create("B", &Policy::default()).unwrap();
-    let err = api.set_box_registry_value_rules(&rec2.id, &bad).unwrap_err();
-    assert!(
-        matches!(err, IsoboxError::RegistryValueRules(_)),
-        "{err:?}"
-    );
+    let err = api
+        .set_box_registry_value_rules(&rec2.id, &bad)
+        .unwrap_err();
+    assert!(matches!(err, IsoboxError::RegistryValueRules(_)), "{err:?}");
 }
 
 #[test]
@@ -256,9 +252,7 @@ fn registry_value_rules_require_file_virtualize_policy_and_materialize() {
     assert!(
         matches!(
             err,
-            IsoboxError::RegistryValueRules(
-                RegistryValueRuleError::UnsupportedPolicy
-            )
+            IsoboxError::RegistryValueRules(RegistryValueRuleError::UnsupportedPolicy)
         ),
         "{err:?}"
     );
@@ -389,8 +383,5 @@ fn apply_box_registry_value_rules_forwards_rules() {
         call: Mutex::new(None),
     };
     apply_box_registry_value_rules(&driver, &box_id(), &rules).unwrap();
-    assert_eq!(
-        *driver.call.lock().unwrap(),
-        Some((box_id(), rules))
-    );
+    assert_eq!(*driver.call.lock().unwrap(), Some((box_id(), rules)));
 }

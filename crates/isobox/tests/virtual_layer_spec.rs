@@ -31,7 +31,12 @@ impl HelperClient for NoopHelper {
     }
 }
 
-fn virtual_path_for_host(layout: &isobox::Layout, id: &BoxId, host: &str, tombstone: bool) -> PathBuf {
+fn virtual_path_for_host(
+    layout: &isobox::Layout,
+    id: &BoxId,
+    host: &str,
+    tombstone: bool,
+) -> PathBuf {
     let mut parts = host.split('\\');
     let drive = parts.next().unwrap().trim_end_matches(':');
     let mut path = layout.virtual_dir(id);

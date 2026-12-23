@@ -6,12 +6,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use isobox::api::{Isobox, StartSpec};
+use isobox::dns_policy::{DnsPolicy, DnsPolicyMode};
 use isobox::elevated_helper::{ElevatedHelper, LaunchMode};
 use isobox::helper::{
     HelperClient, HelperCommand, HelperError, HelperResponse, ProxyPolicyRequest,
 };
+use isobox::net_rules::{NetworkProtocol, NetworkRule, NetworkRuleAction, NetworkRuleSet};
 use isobox::netplan::{
-    plan_dns_policy_filters, plan_network_rule_filters, plan_proxy_policy_filters, RemoteAddr,
+    RemoteAddr, plan_dns_policy_filters, plan_network_rule_filters, plan_proxy_policy_filters,
 };
 use isobox::persistence::MetadataStoreError;
 use isobox::platform::crypto::generate_nonce;
@@ -20,8 +22,6 @@ use isobox::proxy::{
     DEFAULT_PROXY_PORT, FileProxyPolicyStore, ProxyInfo, ProxyPolicy, ProxyPolicyMode,
     ProxyPolicyStore, ProxyStats, Socks5Proxy, proxy_env_vars,
 };
-use isobox::dns_policy::{DnsPolicy, DnsPolicyMode};
-use isobox::net_rules::{NetworkProtocol, NetworkRule, NetworkRuleAction, NetworkRuleSet};
 use isobox::{BoxId, Policy};
 
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
@@ -79,10 +79,7 @@ fn proxy_policy_validates_and_serializes() {
 
     let env = proxy_env_vars("127.0.0.1:10809".parse().unwrap());
     assert_eq!(env.get("ALL_PROXY").unwrap(), "socks5h://127.0.0.1:10809");
-    assert_eq!(
-        env.get("all_proxy").unwrap(),
-        "socks5h://127.0.0.1:10809"
-    );
+    assert_eq!(env.get("all_proxy").unwrap(), "socks5h://127.0.0.1:10809");
     assert_eq!(
         env.get("ISOBOX_PROXY").unwrap(),
         "socks5h://127.0.0.1:10809"
@@ -96,9 +93,11 @@ fn proxy_plan_blocks_direct_outbound_and_allows_only_proxy_endpoint() {
     let policy = local_proxy(10808);
     let filters = plan_proxy_policy_filters(&policy);
     assert_eq!(filters.len(), 3);
-    assert!(filters[..2]
-        .iter()
-        .all(|f| !f.permit && !f.inbound && f.remote.is_none() && f.protocol.is_none() && f.remote_port.is_none()));
+    assert!(filters[..2].iter().all(|f| !f.permit
+        && !f.inbound
+        && f.remote.is_none()
+        && f.protocol.is_none()
+        && f.remote_port.is_none()));
     assert!(!filters[0].ipv6 && filters[1].ipv6);
     let allow = &filters[2];
     assert!(allow.permit && !allow.ipv6 && !allow.inbound);
@@ -198,7 +197,13 @@ fn proxy_policy_store_is_injectable_and_cleaned_on_delete() {
     api.delete_box(&rec.id).unwrap();
     assert!(memory.get(&rec.id).unwrap().is_none());
     assert!(api.box_proxy_policy(&rec.id).is_err());
-    assert_eq!(api.proxy_status(&rec.id).unwrap_err().to_string().is_empty(), false);
+    assert_eq!(
+        api.proxy_status(&rec.id)
+            .unwrap_err()
+            .to_string()
+            .is_empty(),
+        false
+    );
 }
 
 #[test]
@@ -286,10 +291,7 @@ fn helper_bin_handles_proxy_policy_request_over_pipe() {
     }
 }
 
-fn wait_for_stats(
-    proxy: &Socks5Proxy,
-    predicate: impl Fn(&ProxyStats) -> bool,
-) -> ProxyStats {
+fn wait_for_stats(proxy: &Socks5Proxy, predicate: impl Fn(&ProxyStats) -> bool) -> ProxyStats {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let stats = proxy.stats();
@@ -340,8 +342,12 @@ fn socks5_proxy_forwards_ipv4_and_records_stats() {
     assert_eq!(proxy.local_addr().ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_ne!(proxy.local_addr().port(), 0);
     let mut client = TcpStream::connect(proxy.local_addr()).unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     socks5_greeting(&mut client);
     client
         .write_all(&socks5_connect_request(target_addr))
@@ -381,7 +387,9 @@ fn socks5_proxy_resolves_domain_targets_and_rejects_bad_requests() {
 
     let proxy = Socks5Proxy::bind(0).unwrap();
     let mut client = TcpStream::connect(proxy.local_addr()).unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     socks5_greeting(&mut client);
     let domain = b"localhost";
     let mut req = vec![5, 1, 0, 3, domain.len() as u8];
@@ -453,11 +461,7 @@ impl HelperClient for RecordingHelper {
         Ok(())
     }
 
-    fn apply_proxy_policy(
-        &self,
-        box_id: &BoxId,
-        policy: &ProxyPolicy,
-    ) -> Result<(), HelperError> {
+    fn apply_proxy_policy(&self, box_id: &BoxId, policy: &ProxyPolicy) -> Result<(), HelperError> {
         self.proxy_policies
             .lock()
             .unwrap()
@@ -475,8 +479,7 @@ fn start_session_binds_proxy_and_applies_effective_port_through_helper() {
     });
     let api = Isobox::with_proxy_policy_store(&tmp.0, helper.clone(), memory);
     let rec = api.create_box("A", &Policy::default()).unwrap();
-    api.set_box_proxy_policy(&rec.id, &local_proxy(0))
-        .unwrap();
+    api.set_box_proxy_policy(&rec.id, &local_proxy(0)).unwrap();
     let _ = api.start_session(&rec.id, &StartSpec::new(r"C:\Windows\System32\notepad.exe"));
     let applied = helper.proxy_policies.lock().unwrap().clone();
     assert_eq!(applied.len(), 1, "{applied:?}");

@@ -22,7 +22,10 @@ fn icmp_plan_mirrors_mode_and_cidrs() {
         IcmpPlan::DenyAll
     );
 
-    let resolved: Vec<IpAddr> = vec!["8.8.8.8".parse().unwrap(), "2001:4860::8888".parse().unwrap()];
+    let resolved: Vec<IpAddr> = vec![
+        "8.8.8.8".parse().unwrap(),
+        "2001:4860::8888".parse().unwrap(),
+    ];
     let plan = plan_icmp_policy(
         &policy(NetworkMode::AllowList, &["10.0.0.0/8", "2001:db8::/32"]),
         &resolved,

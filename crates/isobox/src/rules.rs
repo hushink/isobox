@@ -16,10 +16,10 @@ use crate::process_rules::{
     ProcessRuleError, ProcessRuleSet, write_rules_json as write_process_rules_json,
 };
 pub use crate::registry_rules::RegistryRuleSet;
+use crate::registry_rules::write_rules_json as write_registry_rules_json;
 use crate::registry_value_rules::{
     RegistryValueRuleSet, write_rules_json as write_registry_value_rules_json,
 };
-use crate::registry_rules::write_rules_json as write_registry_rules_json;
 
 const MAX_RULES: usize = 1024;
 const MAX_PATH_CHARS: usize = 1024;
@@ -181,11 +181,7 @@ pub(crate) fn stable_rule_id(
     };
     hash = fnv_units(hash, process);
     hash = fnv_units(hash, path);
-    if hash == 0 {
-        1
-    } else {
-        hash
-    }
+    if hash == 0 { 1 } else { hash }
 }
 
 impl RuleSet {
@@ -317,10 +313,7 @@ pub trait RuleStore: Send + Sync {
 
     /// Registry rules default to "not present" so existing file-only stores
     /// remain compatible; `put_registry` rejects until a store implements both.
-    fn get_registry(
-        &self,
-        _box_id: &BoxId,
-    ) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
+    fn get_registry(&self, _box_id: &BoxId) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
         Ok(None)
     }
 
@@ -335,10 +328,7 @@ pub trait RuleStore: Send + Sync {
     }
 
     /// Process rules also default to "not present" for existing stores.
-    fn get_process(
-        &self,
-        _box_id: &BoxId,
-    ) -> Result<Option<ProcessRuleSet>, MetadataStoreError> {
+    fn get_process(&self, _box_id: &BoxId) -> Result<Option<ProcessRuleSet>, MetadataStoreError> {
         Ok(None)
     }
 
@@ -352,10 +342,7 @@ pub trait RuleStore: Send + Sync {
         ))
     }
 
-    fn get_inbound(
-        &self,
-        _box_id: &BoxId,
-    ) -> Result<Option<InboundRuleSet>, MetadataStoreError> {
+    fn get_inbound(&self, _box_id: &BoxId) -> Result<Option<InboundRuleSet>, MetadataStoreError> {
         Ok(None)
     }
 
@@ -485,10 +472,7 @@ impl RuleStore for FileRuleStore {
         remove_file_if_exists(&self.icmp_rules_path(box_id))
     }
 
-    fn get_registry(
-        &self,
-        box_id: &BoxId,
-    ) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
+    fn get_registry(&self, box_id: &BoxId) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
         match fs::read_to_string(self.registry_path(box_id)) {
             Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -509,10 +493,7 @@ impl RuleStore for FileRuleStore {
         Ok(())
     }
 
-    fn get_process(
-        &self,
-        box_id: &BoxId,
-    ) -> Result<Option<ProcessRuleSet>, MetadataStoreError> {
+    fn get_process(&self, box_id: &BoxId) -> Result<Option<ProcessRuleSet>, MetadataStoreError> {
         match fs::read_to_string(self.process_path(box_id)) {
             Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -533,10 +514,7 @@ impl RuleStore for FileRuleStore {
         Ok(())
     }
 
-    fn get_inbound(
-        &self,
-        box_id: &BoxId,
-    ) -> Result<Option<InboundRuleSet>, MetadataStoreError> {
+    fn get_inbound(&self, box_id: &BoxId) -> Result<Option<InboundRuleSet>, MetadataStoreError> {
         match fs::read_to_string(self.inbound_path(box_id)) {
             Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),

@@ -99,7 +99,11 @@ fn export_and_import_snapshot_archive_roundtrip() {
     assert_eq!(imported.kind, SnapshotKind::Manual);
     assert_eq!(imported.created_at_ms, original.created_at_ms);
     assert_eq!(imported.file_count, 3);
-    assert!(api.list_snapshots(&rec.id).unwrap().contains(&"restored".to_string()));
+    assert!(
+        api.list_snapshots(&rec.id)
+            .unwrap()
+            .contains(&"restored".to_string())
+    );
     assert_eq!(
         api.list_snapshot_info(&rec.id)
             .unwrap()
@@ -111,7 +115,10 @@ fn export_and_import_snapshot_archive_roundtrip() {
     );
 
     api.restore_snapshot(&rec.id, "restored").unwrap();
-    assert_eq!(std::fs::read(profile.join("p.txt")).unwrap(), b"profile-data");
+    assert_eq!(
+        std::fs::read(profile.join("p.txt")).unwrap(),
+        b"profile-data"
+    );
     assert_eq!(
         std::fs::read(profile.join("dir").join("x.bin")).unwrap(),
         vec![7u8; 9]
@@ -138,15 +145,15 @@ fn import_rejects_malformed_and_unsafe_archives() {
 
     for (entries, data) in [
         (manifest(&[("profile", "../evil.txt", 1)]), b"x".to_vec()),
-        (manifest(&[("profile", "a/../../evil.txt", 1)]), b"x".to_vec()),
+        (
+            manifest(&[("profile", "a/../../evil.txt", 1)]),
+            b"x".to_vec(),
+        ),
         (manifest(&[("profile", "/absolute.txt", 1)]), b"x".to_vec()),
         (manifest(&[("profile", r"dir\evil.txt", 1)]), b"x".to_vec()),
         (manifest(&[("profile", "bad:name.txt", 1)]), b"x".to_vec()),
         (
-            manifest(&[
-                ("profile", "a.txt", 1),
-                ("profile", "A.TXT", 1),
-            ]),
+            manifest(&[("profile", "a.txt", 1), ("profile", "A.TXT", 1)]),
             b"xx".to_vec(),
         ),
         (manifest(&[("profile", "a.txt", 2)]), b"x".to_vec()),
@@ -155,16 +162,20 @@ fn import_rejects_malformed_and_unsafe_archives() {
         let err = api
             .import_snapshot_archive(&rec.id, &archive, "unsafe")
             .unwrap_err();
-        assert!(matches!(err, IsoboxError::Snapshot(SnapshotError::InvalidArchive(_))), "{err:?}");
+        assert!(
+            matches!(err, IsoboxError::Snapshot(SnapshotError::InvalidArchive(_))),
+            "{err:?}"
+        );
         assert!(!layout.snapshot_dir(&rec.id, "unsafe").unwrap().exists());
     }
     assert!(!tmp.0.join("evil.txt").exists());
 
     // Bad magic/version/truncation/trailing bytes.
     std::fs::write(&archive, b"BADMAGIC").unwrap();
-    assert!(api
-        .import_snapshot_archive(&rec.id, &archive, "bad")
-        .is_err());
+    assert!(
+        api.import_snapshot_archive(&rec.id, &archive, "bad")
+            .is_err()
+    );
     write_archive(&archive, &manifest(&[("profile", "ok.txt", 1)]), b"x");
     let mut bytes = std::fs::read(&archive).unwrap();
     let mut bad_version = bytes.clone();

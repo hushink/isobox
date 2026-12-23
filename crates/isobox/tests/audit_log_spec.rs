@@ -10,9 +10,7 @@ use isobox::audit_log::{
     AuditLogQuery, AuditLogRecord, AuditLogStore, AuditSummary, AuditTimelineBucket,
     FileAuditLogStore,
 };
-use isobox::driver::{
-    DriverBoxPolicy, DriverClient, DriverError,
-};
+use isobox::driver::{DriverBoxPolicy, DriverClient, DriverError};
 use isobox::helper::{HelperClient, HelperCommand, HelperError};
 use isobox::persistence::MetadataStoreError;
 use isobox::rules::RuleAccess;
@@ -99,7 +97,10 @@ fn file_audit_log_appends_filters_paginates_and_tracks_cursor() {
             },
         )
         .unwrap();
-    assert_eq!(page.records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1, 4]);
+    assert_eq!(
+        page.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![1, 4]
+    );
     assert!(page.has_more);
     assert_eq!(page.next_seq, Some(4));
     let page2 = store
@@ -113,7 +114,10 @@ fn file_audit_log_appends_filters_paginates_and_tracks_cursor() {
             },
         )
         .unwrap();
-    assert_eq!(page2.records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![6]);
+    assert_eq!(
+        page2.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![6]
+    );
     assert!(!page2.has_more);
     assert_eq!(page2.next_seq, Some(6));
 
@@ -127,7 +131,10 @@ fn file_audit_log_appends_filters_paginates_and_tracks_cursor() {
             },
         )
         .unwrap();
-    assert_eq!(by_process.records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![2, 3, 4, 6]);
+    assert_eq!(
+        by_process.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![2, 3, 4, 6]
+    );
 
     let by_path = store
         .query(
@@ -139,7 +146,10 @@ fn file_audit_log_appends_filters_paginates_and_tracks_cursor() {
             },
         )
         .unwrap();
-    assert_eq!(by_path.records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![4]);
+    assert_eq!(
+        by_path.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![4]
+    );
 
     let by_rule_id = store
         .query(
@@ -151,7 +161,10 @@ fn file_audit_log_appends_filters_paginates_and_tracks_cursor() {
             },
         )
         .unwrap();
-    assert_eq!(by_rule_id.records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(
+        by_rule_id.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![1]
+    );
 
     let by_time = store
         .query(
@@ -165,7 +178,10 @@ fn file_audit_log_appends_filters_paginates_and_tracks_cursor() {
             },
         )
         .unwrap();
-    assert_eq!(by_time.records.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(
+        by_time.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![2]
+    );
 
     let all = store
         .query(
@@ -179,11 +195,13 @@ fn file_audit_log_appends_filters_paginates_and_tracks_cursor() {
     assert_eq!(all.records, records);
 
     let other = BoxId::generate();
-    assert!(store
-        .query(&other, &AuditLogQuery::default())
-        .unwrap()
-        .records
-        .is_empty());
+    assert!(
+        store
+            .query(&other, &AuditLogQuery::default())
+            .unwrap()
+            .records
+            .is_empty()
+    );
     store.remove_box(&id).unwrap();
     assert!(!layout.box_dir(&id).join("audit_log.jsonl").exists());
     assert_eq!(store.last_seq(&id).unwrap(), 0);
@@ -279,12 +297,17 @@ impl DriverClient for FakeDetailDriver {
             .lock()
             .unwrap()
             .push((box_id.clone(), *token, after_seq, max_records));
-        Ok(self.batches.lock().unwrap().pop_front().unwrap_or(AuditDetailBatch {
-            records: Vec::new(),
-            next_seq: after_seq,
-            dropped: 0,
-            has_more: false,
-        }))
+        Ok(self
+            .batches
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(AuditDetailBatch {
+                records: Vec::new(),
+                next_seq: after_seq,
+                dropped: 0,
+                has_more: false,
+            }))
     }
 }
 
@@ -310,14 +333,11 @@ fn sync_audit_pulls_all_driver_pages_into_log_store_and_cursor() {
         records: Mutex::new(Vec::new()),
         cursors: Mutex::new(Vec::new()),
     });
-    let api = Isobox::with_helper(&tmp.0, Arc::new(NoopHelper))
-        .with_audit_log_store(memory.clone());
+    let api =
+        Isobox::with_helper(&tmp.0, Arc::new(NoopHelper)).with_audit_log_store(memory.clone());
     let rec = api.store().create("A", &Policy::default()).unwrap();
     let err = api
-        .start_session(
-            &rec.id,
-            &StartSpec::new(r"C:\Windows\System32\notepad.exe"),
-        )
+        .start_session(&rec.id, &StartSpec::new(r"C:\Windows\System32\notepad.exe"))
         .unwrap_err();
     assert!(matches!(err, IsoboxError::MissingCredential(_)), "{err:?}");
     let token_path = api.store().layout().box_dir(&rec.id).join("audit.token");
@@ -388,11 +408,17 @@ fn sync_audit_requires_valid_token_file() {
     let api = Isobox::with_helper(&tmp.0, Arc::new(NoopHelper));
     let rec = api.store().create("A", &Policy::default()).unwrap();
     let err = api.sync_audit(&rec.id).unwrap_err();
-    assert!(matches!(err, IsoboxError::Audit(AuditError::NotConfigured(_))), "{err:?}");
+    assert!(
+        matches!(err, IsoboxError::Audit(AuditError::NotConfigured(_))),
+        "{err:?}"
+    );
     let box_dir = api.store().layout().box_dir(&rec.id);
     std::fs::write(box_dir.join("audit.token"), "bad").unwrap();
     let err = api.sync_audit(&rec.id).unwrap_err();
-    assert!(matches!(err, IsoboxError::Audit(AuditError::InvalidToken(_))), "{err:?}");
+    assert!(
+        matches!(err, IsoboxError::Audit(AuditError::InvalidToken(_))),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -402,8 +428,8 @@ fn audit_log_query_summary_and_timeline_across_persisted_records() {
         records: Mutex::new(Vec::new()),
         cursors: Mutex::new(Vec::new()),
     });
-    let api = Isobox::with_helper(&tmp.0, Arc::new(NoopHelper))
-        .with_audit_log_store(memory.clone());
+    let api =
+        Isobox::with_helper(&tmp.0, Arc::new(NoopHelper)).with_audit_log_store(memory.clone());
     let rec = api.store().create("A", &Policy::default()).unwrap();
     let mut records = vec![
         record(1, 1_000, AuditResult::Blocked, RuleAccess::Write),
@@ -443,13 +469,17 @@ fn audit_log_query_summary_and_timeline_across_persisted_records() {
             rule_hits: 4,
         }
     );
-    let summary_window = api.audit_summary(&rec.id, Some(2_000), Some(9_000)).unwrap();
+    let summary_window = api
+        .audit_summary(&rec.id, Some(2_000), Some(9_000))
+        .unwrap();
     assert_eq!(summary_window.total, 3);
     assert_eq!(summary_window.blocked, 1);
     assert_eq!(summary_window.isolated, 1);
     assert_eq!(summary_window.allowed, 1);
 
-    let timeline = api.audit_timeline(&rec.id, Some(0), Some(10_000), 5_000).unwrap();
+    let timeline = api
+        .audit_timeline(&rec.id, Some(0), Some(10_000), 5_000)
+        .unwrap();
     assert_eq!(
         timeline,
         vec![

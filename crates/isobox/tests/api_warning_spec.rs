@@ -30,15 +30,12 @@ impl HelperClient for WarningHelper {
         Ok(())
     }
 
-    fn execute_with_warning(
-        &self,
-        command: HelperCommand,
-    ) -> Result<Option<String>, HelperError> {
+    fn execute_with_warning(&self, command: HelperCommand) -> Result<Option<String>, HelperError> {
         let has_network = match &command {
             HelperCommand::ApplyNetworkPolicy { .. } => true,
-            HelperCommand::Batch { commands } => commands.iter().any(|c| {
-                matches!(c, HelperCommand::ApplyNetworkPolicy { .. })
-            }),
+            HelperCommand::Batch { commands } => commands
+                .iter()
+                .any(|c| matches!(c, HelperCommand::ApplyNetworkPolicy { .. })),
             _ => false,
         };
         let warning = self.warning.lock().unwrap().clone();
@@ -67,10 +64,7 @@ fn create_box_and_save_policy_publish_policy_warning_events() {
     let api = Isobox::with_helper(&tmp.0, Arc::new(helper.clone()));
     let events = api.subscribe();
     let rec = api.create_box("warn", &deny_all()).unwrap();
-    let kinds: Vec<EventKind> = events
-        .try_iter()
-        .map(|e| e.kind)
-        .collect();
+    let kinds: Vec<EventKind> = events.try_iter().map(|e| e.kind).collect();
     assert!(
         kinds.iter().any(|k| matches!(
             k,
@@ -79,26 +73,26 @@ fn create_box_and_save_policy_publish_policy_warning_events() {
         )),
         "create_box must publish PolicyWarning: {kinds:?}"
     );
-    assert!(kinds.iter().any(|k| matches!(k, EventKind::BoxCreated { .. })));
+    assert!(
+        kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::BoxCreated { .. }))
+    );
 
     *helper.warning.lock().unwrap() = None;
     api.save_policy(&rec.id, &deny_all()).unwrap();
-    let kinds: Vec<EventKind> = events
-        .try_iter()
-        .map(|e| e.kind)
-        .collect();
+    let kinds: Vec<EventKind> = events.try_iter().map(|e| e.kind).collect();
     assert!(
-        !kinds.iter().any(|k| matches!(k, EventKind::PolicyWarning { .. })),
+        !kinds
+            .iter()
+            .any(|k| matches!(k, EventKind::PolicyWarning { .. })),
         "no warning event when helper reports no degradation: {kinds:?}"
     );
 
     *helper.warning.lock().unwrap() =
         Some("ICMP echo policy not enforced: driver missing".to_string());
     api.save_policy(&rec.id, &deny_all()).unwrap();
-    let kinds: Vec<EventKind> = events
-        .try_iter()
-        .map(|e| e.kind)
-        .collect();
+    let kinds: Vec<EventKind> = events.try_iter().map(|e| e.kind).collect();
     assert!(
         kinds.iter().any(|k| matches!(
             k,

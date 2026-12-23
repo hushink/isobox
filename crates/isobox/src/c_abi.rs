@@ -368,7 +368,9 @@ pub unsafe extern "C" fn isobox_query_audit_log_json(
         let id = unsafe { parse_box_id(box_id) }?;
         let query: crate::audit_log::AuditLogQuery =
             unsafe { parse_json_optional(query_json_or_null, "query") }?;
-        let page = api.query_audit_log(&id, &query).map_err(|e| e.to_string())?;
+        let page = api
+            .query_audit_log(&id, &query)
+            .map_err(|e| e.to_string())?;
         json_ptr(&page)
     })
 }
@@ -495,8 +497,7 @@ pub unsafe extern "C" fn isobox_import_box_archive(
     ffi_status(error_message, || {
         let api = unsafe { handle_ref(handle) }?;
         let archive = unsafe { c_str(archive_utf8, "archive_utf8") }?;
-        let display_name =
-            unsafe { c_str_optional(display_name_or_null, "display_name_or_null") }?;
+        let display_name = unsafe { c_str_optional(display_name_or_null, "display_name_or_null") }?;
         let rec = api
             .import_box_archive(Path::new(archive), display_name)
             .map_err(|e| e.to_string())?;

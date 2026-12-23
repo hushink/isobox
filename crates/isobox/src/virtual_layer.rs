@@ -75,12 +75,9 @@ fn is_reparse(meta: &fs::Metadata) -> bool {
 
 fn host_path_for(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
-    let mut parts = rel.components().map(|component| {
-        component
-            .as_os_str()
-            .to_str()
-            .map(|part| part.to_string())
-    });
+    let mut parts = rel
+        .components()
+        .map(|component| component.as_os_str().to_str().map(|part| part.to_string()));
     let drive = parts.next()??;
     if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
         return None;
@@ -117,7 +114,11 @@ fn scan_virtual(
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if dir == root && entry.file_name().to_string_lossy().eq_ignore_ascii_case(".tombstones")
+        if dir == root
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".tombstones")
         {
             continue;
         }

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use isobox::BoxId;
 use isobox::api::{Isobox, IsoboxError};
 use isobox::elevated_helper::{ElevatedHelper, LaunchMode};
 use isobox::helper::{
@@ -12,7 +13,6 @@ use isobox::helper::{
 use isobox::platform::crypto::generate_nonce;
 use isobox::platform::pipe::listen_once;
 use isobox::platform::process::{resume_process, suspend_process, terminate_process};
-use isobox::BoxId;
 
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 

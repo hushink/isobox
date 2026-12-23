@@ -6,17 +6,12 @@ use std::time::Duration;
 
 use isobox::api::{Isobox, IsoboxError, StartSpec};
 use isobox::dns_policy::{
-    DnsPolicy, DnsPolicyError, DnsPolicyMode, DnsPolicyStore, FileDnsPolicyStore,
-    MAX_DNS_SERVERS,
+    DnsPolicy, DnsPolicyError, DnsPolicyMode, DnsPolicyStore, FileDnsPolicyStore, MAX_DNS_SERVERS,
 };
 use isobox::elevated_helper::{ElevatedHelper, LaunchMode};
-use isobox::helper::{
-    DnsPolicyRequest, HelperClient, HelperCommand, HelperError, HelperResponse,
-};
-use isobox::net_rules::{
-    NetworkProtocol, NetworkRule, NetworkRuleAction, NetworkRuleSet,
-};
-use isobox::netplan::{plan_dns_policy_filters, plan_network_rule_filters, RemoteAddr};
+use isobox::helper::{DnsPolicyRequest, HelperClient, HelperCommand, HelperError, HelperResponse};
+use isobox::net_rules::{NetworkProtocol, NetworkRule, NetworkRuleAction, NetworkRuleSet};
+use isobox::netplan::{RemoteAddr, plan_dns_policy_filters, plan_network_rule_filters};
 use isobox::persistence::MetadataStoreError;
 use isobox::platform::crypto::generate_nonce;
 use isobox::platform::pipe::listen_once;
@@ -47,7 +42,10 @@ fn box_id() -> BoxId {
 fn allow_list(servers: &[&str]) -> DnsPolicy {
     DnsPolicy {
         mode: DnsPolicyMode::AllowList,
-        servers: servers.iter().map(|s| s.parse::<IpAddr>().unwrap()).collect(),
+        servers: servers
+            .iter()
+            .map(|s| s.parse::<IpAddr>().unwrap())
+            .collect(),
         block_dot: false,
     }
 }
@@ -77,23 +75,33 @@ fn dns_policy_validates_and_serializes() {
     assert!(!defaults.block_dot);
     assert!(defaults.is_empty());
 
-    assert!(DnsPolicy {
-        mode: DnsPolicyMode::AllowAll,
-        servers: vec!["1.1.1.1".parse().unwrap()],
-        block_dot: false,
-    }
-    .validate()
-    .is_err());
-    assert!(DnsPolicy {
-        mode: DnsPolicyMode::DenyAll,
-        servers: vec!["1.1.1.1".parse().unwrap()],
-        block_dot: false,
-    }
-    .validate()
-    .is_err());
+    assert!(
+        DnsPolicy {
+            mode: DnsPolicyMode::AllowAll,
+            servers: vec!["1.1.1.1".parse().unwrap()],
+            block_dot: false,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        DnsPolicy {
+            mode: DnsPolicyMode::DenyAll,
+            servers: vec!["1.1.1.1".parse().unwrap()],
+            block_dot: false,
+        }
+        .validate()
+        .is_err()
+    );
     assert!(allow_list(&[]).validate().is_err());
 
-    for bad in ["0.0.0.0", "::", "224.0.0.251", "ff02::fb", "255.255.255.255"] {
+    for bad in [
+        "0.0.0.0",
+        "::",
+        "224.0.0.251",
+        "ff02::fb",
+        "255.255.255.255",
+    ] {
         let bad_policy = allow_list(&[bad]);
         assert!(
             matches!(bad_policy.validate(), Err(DnsPolicyError::InvalidPolicy(_))),
@@ -103,13 +111,15 @@ fn dns_policy_validates_and_serializes() {
     let too_many: Vec<IpAddr> = (0..=MAX_DNS_SERVERS)
         .map(|i| IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + i as u32)))
         .collect();
-    assert!(DnsPolicy {
-        mode: DnsPolicyMode::AllowList,
-        servers: too_many,
-        block_dot: false,
-    }
-    .validate()
-    .is_err());
+    assert!(
+        DnsPolicy {
+            mode: DnsPolicyMode::AllowList,
+            servers: too_many,
+            block_dot: false,
+        }
+        .validate()
+        .is_err()
+    );
 
     let deny_dot = DnsPolicy {
         mode: DnsPolicyMode::DenyAll,
@@ -139,9 +149,11 @@ fn dns_plan_blocks_dns_and_853_and_allows_resolver_exceptions() {
     };
     let filters = plan_dns_policy_filters(&policy);
     assert_eq!(filters.len(), 12);
-    assert!(filters[..6]
-        .iter()
-        .all(|f| !f.permit && !f.inbound && f.remote.is_none()));
+    assert!(
+        filters[..6]
+            .iter()
+            .all(|f| !f.permit && !f.inbound && f.remote.is_none())
+    );
     for expected in [
         (false, Some(6u8), Some(53u16)),
         (true, Some(6u8), Some(53u16)),
@@ -157,9 +169,11 @@ fn dns_plan_blocks_dns_and_853_and_allows_resolver_exceptions() {
             "missing block rule {expected:?}"
         );
     }
-    assert!(filters[6..]
-        .iter()
-        .all(|f| f.permit && !f.inbound && f.remote.is_some()));
+    assert!(
+        filters[6..]
+            .iter()
+            .all(|f| f.permit && !f.inbound && f.remote.is_some())
+    );
     let v4_allow = filters
         .iter()
         .find(|f| f.permit && !f.ipv6 && f.protocol == Some(6) && f.remote_port == Some(53))
@@ -176,9 +190,11 @@ fn dns_plan_blocks_dns_and_853_and_allows_resolver_exceptions() {
         .find(|f| f.permit && f.ipv6 && f.remote_port == Some(853))
         .unwrap();
     assert_eq!(v6_allow.protocol, Some(6));
-    assert!(filters
-        .iter()
-        .any(|f| f.permit && !f.ipv6 && f.protocol == Some(17) && f.remote_port == Some(53)));
+    assert!(
+        filters
+            .iter()
+            .any(|f| f.permit && !f.ipv6 && f.protocol == Some(17) && f.remote_port == Some(53))
+    );
 
     let dns_block = &filters[0];
     let dns_allow = &v4_allow;
@@ -221,9 +237,11 @@ fn dns_plan_blocks_dns_and_853_and_allows_resolver_exceptions() {
     };
     let deny_filters = plan_dns_policy_filters(&deny);
     assert_eq!(deny_filters.len(), 4);
-    assert!(deny_filters
-        .iter()
-        .all(|f| !f.permit && f.remote_port == Some(53) && f.remote.is_none()));
+    assert!(
+        deny_filters
+            .iter()
+            .all(|f| !f.permit && f.remote_port == Some(53) && f.remote.is_none())
+    );
     assert!(plan_dns_policy_filters(&DnsPolicy::default()).is_empty());
     let dot_only = DnsPolicy {
         mode: DnsPolicyMode::AllowAll,
@@ -232,9 +250,11 @@ fn dns_plan_blocks_dns_and_853_and_allows_resolver_exceptions() {
     };
     let dot_filters = plan_dns_policy_filters(&dot_only);
     assert_eq!(dot_filters.len(), 2);
-    assert!(dot_filters
-        .iter()
-        .all(|f| !f.permit && f.protocol == Some(6) && f.remote_port == Some(853)));
+    assert!(
+        dot_filters
+            .iter()
+            .all(|f| !f.permit && f.protocol == Some(6) && f.remote_port == Some(853))
+    );
     let list_no_dot = plan_dns_policy_filters(&allow_list(&["1.1.1.1"]));
     assert_eq!(list_no_dot.len(), 6);
 }
@@ -311,8 +331,7 @@ fn default_dns_policy_store_writes_box_file() {
         .box_dir(&rec.id)
         .join("dns_policy.json");
     assert!(path.is_file());
-    let parsed: DnsPolicy =
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let parsed: DnsPolicy = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(parsed, policy);
     let store = FileDnsPolicyStore::new(tmp.0.clone());
     assert_eq!(store.get(&rec.id).unwrap(), Some(policy));

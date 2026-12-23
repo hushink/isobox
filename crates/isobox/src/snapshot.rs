@@ -350,7 +350,10 @@ pub(crate) fn clear_virtual_layer(layout: &Layout, id: &BoxId) -> Result<(), Sna
         Ok(meta) if meta.is_dir() => remove_entry(&path),
         Ok(_) => Err(io_at(
             &path,
-            io::Error::new(io::ErrorKind::InvalidInput, "virtual store is not a directory"),
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "virtual store is not a directory",
+            ),
         )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_at(&path, e)),

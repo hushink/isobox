@@ -5,7 +5,7 @@ use isobox::api::{Isobox, IsoboxError};
 use isobox::box_archive::BOX_ARCHIVE_VERSION;
 use isobox::cleanup::CleanupPolicy;
 use isobox::helper::{HelperClient, HelperCommand, HelperError};
-use isobox::net_rules::{NetworkRuleSet, NetworkRuleMode};
+use isobox::net_rules::{NetworkRuleMode, NetworkRuleSet};
 use isobox::persistence::BoxMetadata;
 use isobox::process_rules::{ProcessRule, ProcessRuleAction, ProcessRuleSet};
 use isobox::registry_rules::{RegistryRule, RegistryRuleSet};
@@ -69,9 +69,7 @@ fn sample_rules() -> RuleSet {
 fn export_and_import_box_archive_roundtrip() {
     let tmp = TempRoot::new();
     let api = Isobox::with_helper(&tmp.0, Arc::new(NoopHelper));
-    let rec = api
-        .create_box("Original Box", &sample_policy())
-        .unwrap();
+    let rec = api.create_box("Original Box", &sample_policy()).unwrap();
     let layout = api.store().layout();
     let profile = layout.profile_dir(&rec.id);
     std::fs::create_dir_all(&profile).unwrap();
@@ -104,14 +102,12 @@ fn export_and_import_box_archive_roundtrip() {
             image: "bad.exe".to_string(),
         }],
     };
-    api.set_box_process_rules(&rec.id, &process_rules)
-        .unwrap();
+    api.set_box_process_rules(&rec.id, &process_rules).unwrap();
     let network_rules = NetworkRuleSet {
         mode: NetworkRuleMode::AllowList,
         rules: Vec::new(),
     };
-    api.set_box_network_rules(&rec.id, &network_rules)
-        .unwrap();
+    api.set_box_network_rules(&rec.id, &network_rules).unwrap();
     let cleanup = CleanupPolicy {
         clear_virtual_layer: true,
         clear_temp_files: false,
@@ -133,9 +129,7 @@ fn export_and_import_box_archive_roundtrip() {
     let original_credential = api.store().credential(&rec.id).unwrap().unwrap();
 
     let archive_path = tmp.0.join("box.isobox");
-    let info = api
-        .export_box_archive(&rec.id, &archive_path)
-        .unwrap();
+    let info = api.export_box_archive(&rec.id, &archive_path).unwrap();
     assert_eq!(info.path, archive_path);
     assert_eq!(info.display_name, "Original Box");
     assert_eq!(info.version, BOX_ARCHIVE_VERSION);
@@ -156,14 +150,8 @@ fn export_and_import_box_archive_roundtrip() {
         api.box_registry_rules(&imported.id).unwrap(),
         registry_rules
     );
-    assert_eq!(
-        api.box_process_rules(&imported.id).unwrap(),
-        process_rules
-    );
-    assert_eq!(
-        api.box_network_rules(&imported.id).unwrap(),
-        network_rules
-    );
+    assert_eq!(api.box_process_rules(&imported.id).unwrap(), process_rules);
+    assert_eq!(api.box_network_rules(&imported.id).unwrap(), network_rules);
     assert_eq!(api.box_cleanup_policy(&imported.id).unwrap(), cleanup);
     assert_eq!(
         api.box_snapshot_policy(&imported.id).unwrap(),

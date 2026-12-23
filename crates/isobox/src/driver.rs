@@ -438,12 +438,7 @@ pub fn query_box_audit_details(
     token: &[u8; 32],
     after_seq: u64,
 ) -> Result<AuditDetailBatch, DriverError> {
-    client.query_audit_details(
-        box_id,
-        token,
-        after_seq,
-        crate::audit::AUDIT_QUERY_LIMIT,
-    )
+    client.query_audit_details(box_id, token, after_seq, crate::audit::AUDIT_QUERY_LIMIT)
 }
 
 pub fn decode_audit_batch(bytes: &[u8]) -> Result<AuditBatch, DriverError> {

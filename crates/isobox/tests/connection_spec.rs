@@ -20,8 +20,7 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("isobox-conn-test-{}", BoxId::generate()));
+        let dir = std::env::temp_dir().join(format!("isobox-conn-test-{}", BoxId::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         TempRoot(dir)
     }
@@ -94,9 +93,7 @@ fn platform_lists_own_tcp_and_udp_connections() {
     let listen = connections
         .iter()
         .find(|c| {
-            c.protocol == ConnectionProtocol::Tcp
-                && c.local_port == listen_port
-                && c.pid == pid
+            c.protocol == ConnectionProtocol::Tcp && c.local_port == listen_port && c.pid == pid
         })
         .unwrap_or_else(|| panic!("listener missing from {connections:?}"));
     assert_eq!(listen.local_addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -107,24 +104,20 @@ fn platform_lists_own_tcp_and_udp_connections() {
     let established = connections
         .iter()
         .find(|c| {
-            c.protocol == ConnectionProtocol::Tcp
-                && c.local_port == client_port
-                && c.pid == pid
+            c.protocol == ConnectionProtocol::Tcp && c.local_port == client_port && c.pid == pid
         })
         .unwrap_or_else(|| panic!("client connection missing from {connections:?}"));
     assert_eq!(established.local_addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
-    assert_eq!(established.remote_addr, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-    assert_eq!(established.remote_port, Some(listen_port));
     assert_eq!(
-        established.state,
-        Some(TcpConnectionState::Established)
+        established.remote_addr,
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
     );
+    assert_eq!(established.remote_port, Some(listen_port));
+    assert_eq!(established.state, Some(TcpConnectionState::Established));
 
     let udp_entry = connections
         .iter()
-        .find(|c| {
-            c.protocol == ConnectionProtocol::Udp && c.local_port == udp_port && c.pid == pid
-        })
+        .find(|c| c.protocol == ConnectionProtocol::Udp && c.local_port == udp_port && c.pid == pid)
         .unwrap_or_else(|| panic!("udp socket missing from {connections:?}"));
     assert_eq!(udp_entry.local_addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_eq!(udp_entry.remote_addr, None);

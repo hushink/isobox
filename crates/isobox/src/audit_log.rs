@@ -216,11 +216,7 @@ impl From<AuditLogError> for MetadataStoreError {
 
 /// Application-provided durable audit log storage. Sync cursors are per box.
 pub trait AuditLogStore: Send + Sync {
-    fn append(
-        &self,
-        box_id: &BoxId,
-        records: &[AuditLogRecord],
-    ) -> Result<(), MetadataStoreError>;
+    fn append(&self, box_id: &BoxId, records: &[AuditLogRecord]) -> Result<(), MetadataStoreError>;
 
     fn query(
         &self,
@@ -265,11 +261,7 @@ impl FileAuditLogStore {
 }
 
 impl AuditLogStore for FileAuditLogStore {
-    fn append(
-        &self,
-        box_id: &BoxId,
-        records: &[AuditLogRecord],
-    ) -> Result<(), MetadataStoreError> {
+    fn append(&self, box_id: &BoxId, records: &[AuditLogRecord]) -> Result<(), MetadataStoreError> {
         if records.is_empty() {
             return Ok(());
         }
@@ -397,10 +389,7 @@ impl AuditLogStore for FileAuditLogStore {
             bytes.extend_from_slice(line.as_bytes());
             bytes.push(b'\n');
         }
-        let tmp = path.with_file_name(format!(
-            ".audit_log.tmp-{}",
-            BoxId::generate().as_str()
-        ));
+        let tmp = path.with_file_name(format!(".audit_log.tmp-{}", BoxId::generate().as_str()));
         fs::write(&tmp, &bytes)?;
         if let Err(e) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);

@@ -10,7 +10,7 @@ use crate::net_rules::{NetworkProtocol, NetworkRule, NetworkRuleAction, NetworkR
 use crate::policy::Cidr;
 use crate::process_rules::ProcessRuleAction;
 use crate::rule_pack::{RulePack, RulePackError};
-use crate::rules::{rule_access_code, FileRule, RuleAccess, RuleAction};
+use crate::rules::{FileRule, RuleAccess, RuleAction, rule_access_code};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -225,12 +225,7 @@ fn cidr_contains(cidr: &Cidr, addr: IpAddr) -> bool {
     }
 }
 
-fn file_matches(
-    rule: &FileRule,
-    path: &str,
-    access: RuleAccess,
-    process: Option<&str>,
-) -> bool {
+fn file_matches(rule: &FileRule, path: &str, access: RuleAccess, process: Option<&str>) -> bool {
     if !rule.enabled {
         return false;
     }
@@ -487,10 +482,7 @@ pub fn simulate_rules(
             ))
         }
         SimulationRequest::Process { image } => {
-            let image_name = image
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(image.as_str());
+            let image_name = image.rsplit(['\\', '/']).next().unwrap_or(image.as_str());
             for (index, rule) in pack.process_rules.rules.iter().enumerate() {
                 if !rule.enabled || !glob_match(&rule.image, image_name) {
                     continue;

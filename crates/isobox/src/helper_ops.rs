@@ -19,17 +19,16 @@ use windows::Win32::NetworkManagement::NetManagement::{
 };
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTRL_MATCH_FILTER, FWP_BYTE_BLOB,
-    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0,
-    FWP_RANGE_TYPE, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
+    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE_TYPE,
+    FWP_RANGE0, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT8, FWP_UINT16, FWP_V4_ADDR_AND_MASK,
     FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
     FWPM_ACTION0, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_LOCAL_PORT,
     FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
-    FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
-    FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
-    FwpmProviderAdd0,
+    FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0, FwpmEngineClose0, FwpmEngineOpen0,
+    FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0,
+    FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0, FwpmProviderAdd0,
 };
 use windows::Win32::Security::Authorization::{
     ACCESS_MODE, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
@@ -75,10 +74,10 @@ use crate::netplan::{
     plan_inbound_rule_filters, plan_network_filters_resolved, plan_network_rule_filters,
     plan_proxy_policy_filters,
 };
-use crate::proxy::ProxyPolicy;
 use crate::platform::pipe::token_user_sid_string;
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::policy::{MappingAccess, NetworkPolicy};
+use crate::proxy::ProxyPolicy;
 
 const PROFILE_LIST_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 const USERS_GROUP_SID: &str = "S-1-5-32-545";
@@ -272,7 +271,8 @@ fn reg_set_bytes(
     data: &[u8],
 ) -> Result<(), String> {
     let name_w = to_wide(name);
-    let err = unsafe { RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), None, value_type, Some(data)) };
+    let err =
+        unsafe { RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), None, value_type, Some(data)) };
     if err.is_err() {
         return Err(format!("RegSetValueExW({name}) failed: {}", err.0));
     }
@@ -365,14 +365,13 @@ fn read_service_image_path() -> Result<String, String> {
             Some(&mut size),
         )
     };
-    if result.is_err() || value_type != REG_SZ && value_type != windows::Win32::System::Registry::REG_EXPAND_SZ {
+    if result.is_err()
+        || value_type != REG_SZ && value_type != windows::Win32::System::Registry::REG_EXPAND_SZ
+    {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
-        return Err(format!(
-            "read service ImagePath failed: {}",
-            result.0
-        ));
+        return Err(format!("read service ImagePath failed: {}", result.0));
     }
     let mut data = vec![0u8; size as usize];
     if !data.is_empty() {
@@ -446,8 +445,8 @@ pub fn ensure_driver_from(source: &Path) -> Result<(), String> {
     }
     configure_driver_service_registry()?;
 
-    let source_bytes = fs::read(source)
-        .map_err(|e| format!("read driver source {}: {e}", source.display()))?;
+    let source_bytes =
+        fs::read(source).map_err(|e| format!("read driver source {}: {e}", source.display()))?;
     let target = driver_target_path()?;
     let target_matches = fs::read(&target)
         .map(|bytes| bytes == source_bytes)
@@ -481,9 +480,7 @@ pub fn ensure_driver_from(source: &Path) -> Result<(), String> {
 /// Start/reuse an already installed driver if its version handshake works;
 /// otherwise install/start it from the sibling driver image first.
 pub fn ensure_driver_running() -> Result<(), String> {
-    if let Ok(version) =
-        crate::driver::query_driver_version(&crate::driver::KernelDriverClient)
-    {
+    if let Ok(version) = crate::driver::query_driver_version(&crate::driver::KernelDriverClient) {
         return crate::driver::driver_version_compatible(version);
     }
     ensure_driver()?;
@@ -502,9 +499,7 @@ pub fn uninstall_driver() -> Result<(), String> {
         let state = service_state(&service)?;
         if state != SERVICE_STOPPED.0 {
             let mut status = SERVICE_STATUS::default();
-            match unsafe {
-                ControlService(service.0, SERVICE_CONTROL_STOP, &mut status)
-            } {
+            match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } {
                 Ok(()) => {}
                 Err(e) if win32_code(&e) == 1062 => {}
                 Err(e) => {
@@ -620,12 +615,8 @@ pub fn execute_with_warning(command: &HelperCommand) -> Result<Option<String>, S
             )?;
             if policy.files {
                 let rules = crate::rules::read_materialized_rules(box_dir)?;
-                crate::driver::apply_box_rules(
-                    &crate::driver::KernelDriverClient,
-                    box_id,
-                    &rules,
-                )
-                .map_err(|e| format!("apply file rules: {e}"))?;
+                crate::driver::apply_box_rules(&crate::driver::KernelDriverClient, box_id, &rules)
+                    .map_err(|e| format!("apply file rules: {e}"))?;
                 let registry_rules =
                     crate::registry_rules::read_materialized_registry_rules(box_dir)?;
                 crate::driver::apply_box_registry_rules(
@@ -634,8 +625,7 @@ pub fn execute_with_warning(command: &HelperCommand) -> Result<Option<String>, S
                     &registry_rules,
                 )
                 .map_err(|e| format!("apply registry rules: {e}"))?;
-                let process_rules =
-                    crate::process_rules::read_materialized_process_rules(box_dir)?;
+                let process_rules = crate::process_rules::read_materialized_process_rules(box_dir)?;
                 crate::driver::apply_box_process_rules(
                     &crate::driver::KernelDriverClient,
                     box_id,
@@ -809,12 +799,10 @@ pub fn prepare_virtual_store(box_dir: &Path, sid: &str) -> Result<PathBuf, Strin
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(&virtual_dir).map_err(|e| {
-                format!("create virtual store {}: {e}", virtual_dir.display())
-            })?;
-            let meta = fs::symlink_metadata(&virtual_dir).map_err(|e| {
-                format!("stat virtual store {}: {e}", virtual_dir.display())
-            })?;
+            fs::create_dir_all(&virtual_dir)
+                .map_err(|e| format!("create virtual store {}: {e}", virtual_dir.display()))?;
+            let meta = fs::symlink_metadata(&virtual_dir)
+                .map_err(|e| format!("stat virtual store {}: {e}", virtual_dir.display()))?;
             if is_reparse(&meta) || !meta.is_dir() {
                 return Err(format!(
                     "virtual store {} is not a plain directory",
@@ -823,10 +811,7 @@ pub fn prepare_virtual_store(box_dir: &Path, sid: &str) -> Result<PathBuf, Strin
             }
         }
         Err(e) => {
-            return Err(format!(
-                "stat virtual store {}: {e}",
-                virtual_dir.display()
-            ));
+            return Err(format!("stat virtual store {}: {e}", virtual_dir.display()));
         }
     }
     let _ = apply_explicit_access(&virtual_dir, sid, REVOKE_ACCESS, 0, NO_INHERITANCE);
@@ -995,8 +980,8 @@ fn cleanup_box(box_id: &BoxId, box_dir: &Path) -> Result<(), String> {
 /// Resolve a process image path with elevated access and verify its
 /// Authenticode signature.
 pub fn verify_process_signature(pid: u32) -> Result<crate::signature::ProcessSignature, String> {
-    let process = crate::platform::process::open(pid)
-        .map_err(|e| format!("open process {pid}: {e}"))?;
+    let process =
+        crate::platform::process::open(pid).map_err(|e| format!("open process {pid}: {e}"))?;
     let path = crate::platform::process::image_path(process);
     crate::platform::process::close(process);
     let path = path.ok_or_else(|| format!("process image path unavailable for pid {pid}"))?;
@@ -1221,11 +1206,7 @@ fn apply_process_action(process: HANDLE, pid: u32, action: ProcessAction) -> Res
 /// Terminate, suspend, or resume one process after verifying it belongs to the
 /// box account's SID. The SID check uses the same process handle as the action
 /// to avoid PID-reuse races between validation and mutation.
-pub fn control_process(
-    box_id: &BoxId,
-    pid: u32,
-    action: ProcessAction,
-) -> Result<(), String> {
+pub fn control_process(box_id: &BoxId, pid: u32, action: ProcessAction) -> Result<(), String> {
     if pid == 0 {
         return Err("invalid process pid 0".to_string());
     }

@@ -209,7 +209,10 @@ fn icmp_rules_require_file_virtualize_policy_and_materialize() {
         .start_session(&rec.id, &StartSpec::new(r"C:\Windows\System32\notepad.exe"))
         .unwrap_err();
     assert!(
-        matches!(err, IsoboxError::IcmpRules(IcmpRuleError::UnsupportedPolicy)),
+        matches!(
+            err,
+            IsoboxError::IcmpRules(IcmpRuleError::UnsupportedPolicy)
+        ),
         "{err:?}"
     );
 

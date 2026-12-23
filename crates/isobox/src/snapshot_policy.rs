@@ -105,11 +105,7 @@ pub struct RetentionOutcome {
 
 pub trait SnapshotPolicyStore: Send + Sync {
     fn get(&self, box_id: &BoxId) -> Result<Option<SnapshotPolicy>, MetadataStoreError>;
-    fn put(
-        &self,
-        box_id: &BoxId,
-        policy: &SnapshotPolicy,
-    ) -> Result<(), MetadataStoreError>;
+    fn put(&self, box_id: &BoxId, policy: &SnapshotPolicy) -> Result<(), MetadataStoreError>;
     fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError>;
 }
 
@@ -139,11 +135,7 @@ impl SnapshotPolicyStore for FileSnapshotPolicyStore {
         }
     }
 
-    fn put(
-        &self,
-        box_id: &BoxId,
-        policy: &SnapshotPolicy,
-    ) -> Result<(), MetadataStoreError> {
+    fn put(&self, box_id: &BoxId, policy: &SnapshotPolicy) -> Result<(), MetadataStoreError> {
         let path = self.path(box_id);
         if policy.is_empty() {
             return match fs::remove_file(&path) {

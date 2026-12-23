@@ -1,8 +1,8 @@
+use isobox::BoxId;
 use isobox::driver::{
     DRIVER_ICMP_PROTOCOL_VERSION, DriverClient, DriverError, DriverIcmpCidr, DriverIcmpPolicy,
     IOCTL_ISOBOX_SET_ICMP_POLICY, apply_icmp_policy, decode_icmp_policy, encode_icmp_policy,
 };
-use isobox::BoxId;
 use std::sync::Mutex;
 
 fn box_id() -> BoxId {
@@ -34,7 +34,10 @@ fn sample_policy(mode: u32) -> DriverIcmpPolicy {
         mode,
         cidrs: vec![
             cidr_v4([10, 0, 0, 0], 8),
-            cidr_v6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 32),
+            cidr_v6(
+                [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                32,
+            ),
         ],
     }
 }
@@ -167,10 +170,7 @@ struct FakeIcmpDriver {
 }
 
 impl DriverClient for FakeIcmpDriver {
-    fn set_box_policy(
-        &self,
-        _policy: &isobox::driver::DriverBoxPolicy,
-    ) -> Result<(), DriverError> {
+    fn set_box_policy(&self, _policy: &isobox::driver::DriverBoxPolicy) -> Result<(), DriverError> {
         unreachable!()
     }
 
@@ -179,10 +179,12 @@ impl DriverClient for FakeIcmpDriver {
     }
 
     fn set_icmp_policy(&self, policy: &DriverIcmpPolicy) -> Result<(), DriverError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("icmp:{}:{}:{}", policy.box_id, policy.mode, policy.cidrs.len()));
+        self.calls.lock().unwrap().push(format!(
+            "icmp:{}:{}:{}",
+            policy.box_id,
+            policy.mode,
+            policy.cidrs.len()
+        ));
         if self.unavailable {
             Err(DriverError::Unavailable("no device".to_string()))
         } else if self.reject {
@@ -197,10 +199,7 @@ impl DriverClient for FakeIcmpDriver {
 fn apply_icmp_policy_forwards_and_surfaces_driver_errors() {
     let ok = FakeIcmpDriver::default();
     apply_icmp_policy(&ok, &sample_policy(2)).unwrap();
-    assert_eq!(
-        *ok.calls.lock().unwrap(),
-        vec!["icmp:ibx_0123456789ab:2:2"]
-    );
+    assert_eq!(*ok.calls.lock().unwrap(), vec!["icmp:ibx_0123456789ab:2:2"]);
 
     let unavailable = FakeIcmpDriver {
         unavailable: true,

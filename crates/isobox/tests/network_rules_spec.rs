@@ -10,10 +10,10 @@ use isobox::helper::{
     HelperClient, HelperCommand, HelperError, HelperResponse, NetworkRulesRequest,
 };
 use isobox::net_rules::{
-    FileNetworkRuleStore, NetworkProtocol, NetworkRule, NetworkRuleAction, NetworkRuleError,
-    NetworkRuleMode, NetworkRuleSet, NetworkRuleStore, MAX_NETWORK_RULES,
+    FileNetworkRuleStore, MAX_NETWORK_RULES, NetworkProtocol, NetworkRule, NetworkRuleAction,
+    NetworkRuleError, NetworkRuleMode, NetworkRuleSet, NetworkRuleStore,
 };
-use isobox::netplan::{plan_network_rule_filters, RemoteAddr};
+use isobox::netplan::{RemoteAddr, plan_network_rule_filters};
 use isobox::persistence::MetadataStoreError;
 use isobox::platform::crypto::generate_nonce;
 use isobox::platform::pipe::listen_once;
@@ -25,8 +25,7 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("isobox-netrules-test-{}", BoxId::generate()));
+        let dir = std::env::temp_dir().join(format!("isobox-netrules-test-{}", BoxId::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         TempRoot(dir)
     }
@@ -42,11 +41,7 @@ fn box_id() -> BoxId {
     BoxId::parse("ibx_0123456789ab").unwrap()
 }
 
-fn rule(
-    action: NetworkRuleAction,
-    protocol: NetworkProtocol,
-    port: Option<u16>,
-) -> NetworkRule {
+fn rule(action: NetworkRuleAction, protocol: NetworkProtocol, port: Option<u16>) -> NetworkRule {
     NetworkRule {
         enabled: true,
         action,
@@ -87,38 +82,51 @@ fn network_rules_validate_and_serialize() {
 
     let too_many = NetworkRuleSet {
         mode: Default::default(),
-        rules: vec![rule(NetworkRuleAction::Block, NetworkProtocol::Tcp, None); MAX_NETWORK_RULES + 1],
+        rules: vec![
+            rule(NetworkRuleAction::Block, NetworkProtocol::Tcp, None);
+            MAX_NETWORK_RULES + 1
+        ],
     };
     assert!(matches!(
         too_many.validate(),
         Err(NetworkRuleError::InvalidRule(_))
     ));
-    assert!(NetworkRuleSet {
-        mode: Default::default(),
-        rules: vec![rule(NetworkRuleAction::Block, NetworkProtocol::Tcp, Some(0))],
-    }
-    .validate()
-    .is_err());
-    assert!(NetworkRuleSet {
-        mode: Default::default(),
-        rules: vec![NetworkRule {
-            cidr: Some("10.0.0.0/8".parse().unwrap()),
-            domain: Some("example.com".to_string()),
-            ..rule(NetworkRuleAction::Block, NetworkProtocol::Tcp, None)
-        }],
-    }
-    .validate()
-    .is_err());
-    for bad_domain in ["", "bad domain", "*.example.com", "1.2.3.4"] {
-        assert!(NetworkRuleSet {
+    assert!(
+        NetworkRuleSet {
+            mode: Default::default(),
+            rules: vec![rule(
+                NetworkRuleAction::Block,
+                NetworkProtocol::Tcp,
+                Some(0)
+            )],
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        NetworkRuleSet {
             mode: Default::default(),
             rules: vec![NetworkRule {
-                domain: Some(bad_domain.to_string()),
-                ..rule(NetworkRuleAction::Allow, NetworkProtocol::Tcp, Some(443))
+                cidr: Some("10.0.0.0/8".parse().unwrap()),
+                domain: Some("example.com".to_string()),
+                ..rule(NetworkRuleAction::Block, NetworkProtocol::Tcp, None)
             }],
         }
         .validate()
-        .is_err());
+        .is_err()
+    );
+    for bad_domain in ["", "bad domain", "*.example.com", "1.2.3.4"] {
+        assert!(
+            NetworkRuleSet {
+                mode: Default::default(),
+                rules: vec![NetworkRule {
+                    domain: Some(bad_domain.to_string()),
+                    ..rule(NetworkRuleAction::Allow, NetworkProtocol::Tcp, Some(443))
+                }],
+            }
+            .validate()
+            .is_err()
+        );
     }
 }
 
@@ -194,9 +202,11 @@ fn allow_list_mode_adds_default_block_below_rule_permits_and_above_base_permits(
     assert!(!empty_allow_list.is_empty());
     let blocked = plan_network_rule_filters(&empty_allow_list, &[]);
     assert_eq!(blocked.len(), 2);
-    assert!(blocked
-        .iter()
-        .all(|rule| !rule.permit && !rule.inbound && rule.remote.is_none()));
+    assert!(
+        blocked
+            .iter()
+            .all(|rule| !rule.permit && !rule.inbound && rule.remote.is_none())
+    );
     assert!(!blocked[0].ipv6 && blocked[1].ipv6);
     assert_eq!(blocked[0].protocol, None);
     assert_eq!(blocked[0].remote_port, None);
@@ -284,7 +294,11 @@ fn network_rule_store_is_injectable_and_cleaned_on_delete() {
 
     let bad = NetworkRuleSet {
         mode: Default::default(),
-        rules: vec![rule(NetworkRuleAction::Block, NetworkProtocol::Tcp, Some(0))],
+        rules: vec![rule(
+            NetworkRuleAction::Block,
+            NetworkProtocol::Tcp,
+            Some(0),
+        )],
     };
     let rec2 = api.store().create("B", &Policy::default()).unwrap();
     let err = api.set_box_network_rules(&rec2.id, &bad).unwrap_err();
@@ -310,7 +324,8 @@ fn default_network_rule_store_writes_box_file() {
         .box_dir(&rec.id)
         .join("network_rules.json");
     assert!(path.is_file());
-    let parsed: NetworkRuleSet = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let parsed: NetworkRuleSet =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(parsed, rules);
     let store = FileNetworkRuleStore::new(tmp.0.clone());
     assert_eq!(store.get(&rec.id).unwrap(), Some(rules));
@@ -361,7 +376,11 @@ fn helper_rejects_network_rules_for_missing_account_or_invalid_rule() {
 
     let invalid = NetworkRuleSet {
         mode: Default::default(),
-        rules: vec![rule(NetworkRuleAction::Block, NetworkProtocol::Tcp, Some(0))],
+        rules: vec![rule(
+            NetworkRuleAction::Block,
+            NetworkProtocol::Tcp,
+            Some(0),
+        )],
     };
     let err = client.apply_network_rules(&box_id(), &invalid).unwrap_err();
     match err {

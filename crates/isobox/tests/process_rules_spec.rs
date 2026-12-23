@@ -96,18 +96,17 @@ fn process_rule_set_validates_and_serializes() {
         );
     }
     let long = "a".repeat(261);
-    assert!(ProcessRuleSet {
-        rules: vec![rule(true, ProcessRuleAction::Block, &long)],
-    }
-    .validate()
-    .is_err());
+    assert!(
+        ProcessRuleSet {
+            rules: vec![rule(true, ProcessRuleAction::Block, &long)],
+        }
+        .validate()
+        .is_err()
+    );
     let trimmed = ProcessRuleSet {
         rules: vec![rule(true, ProcessRuleAction::Allow, "  notepad.exe  ")],
     };
-    assert_eq!(
-        trimmed.expanded().unwrap().rules[0].image,
-        "notepad.exe"
-    );
+    assert_eq!(trimmed.expanded().unwrap().rules[0].image, "notepad.exe");
 }
 
 #[derive(Default)]
@@ -139,21 +138,12 @@ impl RuleStore for MemoryRuleStore {
 
     fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError> {
         self.files.lock().unwrap().retain(|(id, _)| id != box_id);
-        self.registry
-            .lock()
-            .unwrap()
-            .retain(|(id, _)| id != box_id);
-        self.process
-            .lock()
-            .unwrap()
-            .retain(|(id, _)| id != box_id);
+        self.registry.lock().unwrap().retain(|(id, _)| id != box_id);
+        self.process.lock().unwrap().retain(|(id, _)| id != box_id);
         Ok(())
     }
 
-    fn get_registry(
-        &self,
-        box_id: &BoxId,
-    ) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
+    fn get_registry(&self, box_id: &BoxId) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
         Ok(self
             .registry
             .lock()
@@ -176,10 +166,7 @@ impl RuleStore for MemoryRuleStore {
         Ok(())
     }
 
-    fn get_process(
-        &self,
-        box_id: &BoxId,
-    ) -> Result<Option<ProcessRuleSet>, MetadataStoreError> {
+    fn get_process(&self, box_id: &BoxId) -> Result<Option<ProcessRuleSet>, MetadataStoreError> {
         Ok(self
             .process
             .lock()

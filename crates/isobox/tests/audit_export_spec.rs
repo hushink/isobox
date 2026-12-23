@@ -1,14 +1,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use isobox::BoxId;
 use isobox::api::{Isobox, IsoboxError};
 use isobox::audit::AuditResult;
-use isobox::audit_log::{
-    AuditLogQuery, AuditLogRecord, AuditLogStore, FileAuditLogStore,
-};
+use isobox::audit_log::{AuditLogQuery, AuditLogRecord, AuditLogStore, FileAuditLogStore};
 use isobox::helper::{HelperClient, HelperCommand, HelperError};
 use isobox::rules::RuleAccess;
-use isobox::BoxId;
 
 struct TempRoot(PathBuf);
 
@@ -86,7 +84,10 @@ fn export_audit_log_streams_filtered_pages_and_prunes_old_records() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(exported, vec![records[0].clone(), records[2].clone(), records[4].clone()]);
+    assert_eq!(
+        exported,
+        vec![records[0].clone(), records[2].clone(), records[4].clone()]
+    );
 
     let page = api
         .query_audit_log(
@@ -113,9 +114,10 @@ fn export_audit_log_streams_filtered_pages_and_prunes_old_records() {
 
     let removed = api.prune_audit_log(&rec.id, 0).unwrap();
     assert_eq!(removed, 0);
-    assert!(api
-        .export_audit_log(&rec.id, &AuditLogQuery::default(), &export_path)
-        .is_err());
+    assert!(
+        api.export_audit_log(&rec.id, &AuditLogQuery::default(), &export_path)
+            .is_err()
+    );
     assert!(matches!(
         api.export_audit_log(
             &BoxId::generate(),

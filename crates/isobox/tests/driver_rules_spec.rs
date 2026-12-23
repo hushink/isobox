@@ -1,6 +1,6 @@
-use isobox::driver::{encode_box_rules, DRIVER_RULE_PROTOCOL_VERSION, IOCTL_ISOBOX_SET_BOX_RULES};
-use isobox::rules::{FileRule, RuleAccess, RuleAction, RuleSet};
 use isobox::BoxId;
+use isobox::driver::{DRIVER_RULE_PROTOCOL_VERSION, IOCTL_ISOBOX_SET_BOX_RULES, encode_box_rules};
+use isobox::rules::{FileRule, RuleAccess, RuleAction, RuleSet};
 
 fn take_u32(bytes: &[u8], pos: &mut usize) -> u32 {
     let value = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());

@@ -110,8 +110,7 @@ fn template_model_store_is_injectable_and_persists_files() {
     let memory = Arc::new(MemoryTemplateStore {
         items: Mutex::new(Vec::new()),
     });
-    let api = Isobox::with_helper(&tmp.0, Arc::new(NoopHelper))
-        .with_template_store(memory.clone());
+    let api = Isobox::with_helper(&tmp.0, Arc::new(NoopHelper)).with_template_store(memory.clone());
     let t = template("browser", "1.0");
     api.save_template(&t).unwrap();
     assert_eq!(api.get_template("browser").unwrap(), t);
@@ -164,7 +163,9 @@ fn create_apply_and_reset_boxes_from_templates() {
     let t = template("browser", "2");
     api.save_template(&t).unwrap();
 
-    let rec = api.create_box_from_template("From Template", "browser").unwrap();
+    let rec = api
+        .create_box_from_template("From Template", "browser")
+        .unwrap();
     assert_eq!(rec.policy, t.policy);
     assert_eq!(api.box_rules(&rec.id).unwrap(), t.rules.rules);
     let meta = api.box_metadata(&rec.id).unwrap();

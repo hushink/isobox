@@ -112,9 +112,12 @@ fn filtered_subscriptions_receive_only_requested_categories() {
     let hub = EventHub::new();
     let all = hub.subscribe();
     let snapshots = hub.subscribe_categories(&[EventCategory::Snapshot]);
-    let policy_or_session = hub.subscribe_categories(&[EventCategory::Policy, EventCategory::Session]);
+    let policy_or_session =
+        hub.subscribe_categories(&[EventCategory::Policy, EventCategory::Session]);
 
-    hub.publish(EventKind::PolicyChanged { box_id: BoxId::generate() });
+    hub.publish(EventKind::PolicyChanged {
+        box_id: BoxId::generate(),
+    });
     hub.publish(EventKind::SnapshotCreated {
         box_id: BoxId::generate(),
         name: "s1".to_string(),
@@ -128,7 +131,10 @@ fn filtered_subscriptions_receive_only_requested_categories() {
     let received: Vec<EventKind> = snapshots.try_iter().map(|event| event.kind).collect();
     assert_eq!(received.len(), 1);
     assert!(matches!(received[0], EventKind::SnapshotCreated { .. }));
-    let received: Vec<EventKind> = policy_or_session.try_iter().map(|event| event.kind).collect();
+    let received: Vec<EventKind> = policy_or_session
+        .try_iter()
+        .map(|event| event.kind)
+        .collect();
     assert_eq!(received.len(), 2);
     assert!(matches!(received[0], EventKind::PolicyChanged { .. }));
     assert!(matches!(received[1], EventKind::SessionStarted { .. }));

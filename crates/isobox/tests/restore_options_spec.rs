@@ -11,8 +11,7 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("isobox-restore-opt-{}", BoxId::generate()));
+        let dir = std::env::temp_dir().join(format!("isobox-restore-opt-{}", BoxId::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         TempRoot(dir)
     }
@@ -70,7 +69,10 @@ fn restore_with_options_preserves_pre_restore_snapshot_and_returns_outcome() {
     let pre_name = outcome.pre_restore_snapshot.expect("pre-restore snapshot");
     assert!(pre_name.starts_with("pre-restore-"));
 
-    assert_eq!(std::fs::read_to_string(profile.join("a.txt")).unwrap(), "v1");
+    assert_eq!(
+        std::fs::read_to_string(profile.join("a.txt")).unwrap(),
+        "v1"
+    );
     assert!(!profile.join("added.txt").exists());
     assert_eq!(
         std::fs::read_to_string(virtual_dir.join("C").join("x.txt")).unwrap(),
@@ -124,8 +126,14 @@ fn restore_with_options_checks_missing_snapshot_before_pre_restore_snapshot() {
         matches!(err, IsoboxError::Snapshot(SnapshotError::NotFound(_))),
         "{err:?}"
     );
-    assert_eq!(std::fs::read_to_string(profile.join("a.txt")).unwrap(), "v2");
-    assert_eq!(api.list_snapshots(&rec.id).unwrap(), vec!["base".to_string()]);
+    assert_eq!(
+        std::fs::read_to_string(profile.join("a.txt")).unwrap(),
+        "v2"
+    );
+    assert_eq!(
+        api.list_snapshots(&rec.id).unwrap(),
+        vec!["base".to_string()]
+    );
 }
 
 #[test]
@@ -144,7 +152,10 @@ fn restore_with_options_current_snapshot_is_optional() {
     assert_eq!(outcome.restored_snapshot, "base");
     assert_eq!(outcome.pre_restore_snapshot, None);
     assert_eq!(outcome.terminated_session_id, None);
-    assert_eq!(api.list_snapshots(&rec.id).unwrap(), vec!["base".to_string()]);
+    assert_eq!(
+        api.list_snapshots(&rec.id).unwrap(),
+        vec!["base".to_string()]
+    );
 }
 
 #[test]

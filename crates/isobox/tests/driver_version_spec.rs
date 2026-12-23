@@ -1,9 +1,9 @@
+use isobox::BoxId;
 use isobox::driver::{
     DRIVER_ICMP_PROTOCOL_VERSION, DRIVER_PROTOCOL_VERSION, DriverBoxPolicy, DriverClient,
     DriverError, DriverVersion, IOCTL_ISOBOX_QUERY_DRIVER_VERSION, decode_driver_version,
     driver_version_compatible, query_driver_version,
 };
-use isobox::BoxId;
 use std::sync::Mutex;
 
 #[test]
@@ -21,7 +21,12 @@ fn query_version_constant_and_decode_contract() {
             icmp_protocol: DRIVER_ICMP_PROTOCOL_VERSION,
         }
     );
-    for bad in [&b""[..], &b"\x02\x00\x00"[..], &bytes[..7], &b"\x02\x00\x00\x00\x01\x00\x00\x00\x00"[..]] {
+    for bad in [
+        &b""[..],
+        &b"\x02\x00\x00"[..],
+        &bytes[..7],
+        &b"\x02\x00\x00\x00\x01\x00\x00\x00\x00"[..],
+    ] {
         assert!(
             matches!(decode_driver_version(bad), Err(DriverError::Protocol(_))),
             "bad length {} must be rejected",
@@ -32,11 +37,13 @@ fn query_version_constant_and_decode_contract() {
 
 #[test]
 fn version_compatibility_rejects_protocol_mismatch() {
-    assert!(driver_version_compatible(DriverVersion {
-        protocol: 2,
-        icmp_protocol: 1,
-    })
-    .is_ok());
+    assert!(
+        driver_version_compatible(DriverVersion {
+            protocol: 2,
+            icmp_protocol: 1,
+        })
+        .is_ok()
+    );
     let err = driver_version_compatible(DriverVersion {
         protocol: 1,
         icmp_protocol: 1,

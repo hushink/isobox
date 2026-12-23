@@ -34,9 +34,9 @@ use crate::helper::{
 use crate::id::BoxId;
 use crate::inbound_rules::InboundRuleSet;
 use crate::net_rules::NetworkRuleSet;
+use crate::platform::{PlatformError, crypto, pipe};
 use crate::proxy::ProxyPolicy;
 use crate::signature::ProcessSignature;
-use crate::platform::{PlatformError, crypto, pipe};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LINE: usize = 64 * 1024;
@@ -130,10 +130,7 @@ impl HelperClient for ElevatedHelper {
         self.execute_with_warning(command).map(|_| ())
     }
 
-    fn execute_with_warning(
-        &self,
-        command: HelperCommand,
-    ) -> Result<Option<String>, HelperError> {
+    fn execute_with_warning(&self, command: HelperCommand) -> Result<Option<String>, HelperError> {
         self.check_elevation_path()?;
         let nonce = crypto::generate_nonce()?;
         let pipe_name = format!(r"\\.\pipe\isobox-{nonce}");
@@ -297,11 +294,7 @@ impl HelperClient for ElevatedHelper {
         }
     }
 
-    fn apply_dns_policy(
-        &self,
-        box_id: &BoxId,
-        policy: &DnsPolicy,
-    ) -> Result<(), HelperError> {
+    fn apply_dns_policy(&self, box_id: &BoxId, policy: &DnsPolicy) -> Result<(), HelperError> {
         self.check_elevation_path()?;
         let nonce = crypto::generate_nonce()?;
         let pipe_name = format!(r"\\.\pipe\isobox-{nonce}");
@@ -338,11 +331,7 @@ impl HelperClient for ElevatedHelper {
         }
     }
 
-    fn apply_proxy_policy(
-        &self,
-        box_id: &BoxId,
-        policy: &ProxyPolicy,
-    ) -> Result<(), HelperError> {
+    fn apply_proxy_policy(&self, box_id: &BoxId, policy: &ProxyPolicy) -> Result<(), HelperError> {
         self.check_elevation_path()?;
         let nonce = crypto::generate_nonce()?;
         let pipe_name = format!(r"\\.\pipe\isobox-{nonce}");

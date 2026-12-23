@@ -66,7 +66,13 @@ fn v3_queries_and_templates_through_c_abi() {
     let caps = unsafe { isobox_capabilities_json(handle, &mut err) };
     assert!(err.is_null());
     let caps: serde_json::Value = serde_json::from_str(&unsafe { take_string(caps) }).unwrap();
-    assert!(caps["features"].as_array().unwrap().iter().any(|f| f == "rule-simulation"));
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "rule-simulation")
+    );
     assert_eq!(caps["helper_protocol"], 1);
 
     let summaries = unsafe { isobox_box_summaries_json(handle, &mut err) };
@@ -75,8 +81,8 @@ fn v3_queries_and_templates_through_c_abi() {
     assert_eq!(summaries[0]["box_id"], rec.id.as_str());
     assert_eq!(summaries[0]["state"], "stopped");
 
-    let meta_json = CString::new(r#"{"archived":false,"template_id":"t1","template_version":"1"}"#)
-        .unwrap();
+    let meta_json =
+        CString::new(r#"{"archived":false,"template_id":"t1","template_version":"1"}"#).unwrap();
     assert_eq!(
         unsafe { isobox_set_box_metadata_json(handle, id.as_ptr(), meta_json.as_ptr(), &mut err) },
         ISOBOX_OK,
@@ -103,7 +109,8 @@ fn v3_queries_and_templates_through_c_abi() {
     assert_eq!(layer["entries"][0]["host_path"], r"C:\Temp\v.txt");
 
     let request = CString::new(r#"{"kind":"process","image":"x.exe"}"#).unwrap();
-    let decision = unsafe { isobox_simulate_rules_json(handle, id.as_ptr(), request.as_ptr(), &mut err) };
+    let decision =
+        unsafe { isobox_simulate_rules_json(handle, id.as_ptr(), request.as_ptr(), &mut err) };
     let decision: serde_json::Value =
         serde_json::from_str(&unsafe { take_string(decision) }).unwrap();
     assert_eq!(decision["action"], "unmatched");
@@ -207,7 +214,11 @@ fn v3_archives_audit_rules_and_snapshot_info_through_c_abi() {
         "{}",
         unsafe { take_error(err) }
     );
-    assert!(std::fs::read_to_string(&export_dest).unwrap().contains("cmd.exe"));
+    assert!(
+        std::fs::read_to_string(&export_dest)
+            .unwrap()
+            .contains("cmd.exe")
+    );
 
     let pack_path = tmp.0.join("rules.json");
     let pack_path_c = CString::new(pack_path.to_str().unwrap()).unwrap();

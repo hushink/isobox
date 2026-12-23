@@ -10,7 +10,7 @@ use isobox::net_rules::{
 use isobox::process_rules::{ProcessRule, ProcessRuleAction, ProcessRuleSet};
 use isobox::registry_rules::{RegistryRule, RegistryRuleSet};
 use isobox::registry_value_rules::{RegistryValueRule, RegistryValueRuleSet};
-use isobox::rule_pack::{RulePack, RulePackImportMode, RULE_PACK_VERSION};
+use isobox::rule_pack::{RULE_PACK_VERSION, RulePack, RulePackImportMode};
 use isobox::rules::{FileRule, RuleAccess, RuleAction, RuleSet};
 use isobox::{BoxId, Policy};
 
@@ -128,15 +128,7 @@ fn export_and_replace_import_rule_pack_roundtrip() {
     let tmp = TempRoot::new();
     let api = Isobox::with_helper(&tmp.0, Arc::new(NoopHelper));
     let source = api.store().create("Source", &Policy::default()).unwrap();
-    let (
-        rules,
-        registry,
-        process,
-        inbound,
-        registry_values,
-        icmp,
-        network,
-    ) = sample_sets();
+    let (rules, registry, process, inbound, registry_values, icmp, network) = sample_sets();
     api.set_box_rules(&source.id, &rules).unwrap();
     api.set_box_registry_rules(&source.id, &registry).unwrap();
     api.set_box_process_rules(&source.id, &process).unwrap();
@@ -287,11 +279,7 @@ fn invalid_rule_packs_are_rejected() {
     ));
     assert!(api.box_rules(&target.id).unwrap().is_empty());
     assert!(matches!(
-        api.import_rule_pack(
-            &BoxId::generate(),
-            &path,
-            RulePackImportMode::Replace
-        ),
+        api.import_rule_pack(&BoxId::generate(), &path, RulePackImportMode::Replace),
         Err(IsoboxError::Store(_))
     ));
 }

@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 
 use crate::audit::AuditError;
 use crate::audit_log::{
-    AuditLogError, AuditLogExportFormat, AuditLogExportInfo, AuditLogPage, AuditLogQuery,
-    AuditLogRecord, AuditLogStore, AuditSummary, AuditSyncOutcome, AuditTimelineBucket,
-    FileAuditLogStore, AUDIT_LOG_MAX_LIMIT, AUDIT_SYNC_MAX_BATCHES,
+    AUDIT_LOG_MAX_LIMIT, AUDIT_SYNC_MAX_BATCHES, AuditLogError, AuditLogExportFormat,
+    AuditLogExportInfo, AuditLogPage, AuditLogQuery, AuditLogRecord, AuditLogStore, AuditSummary,
+    AuditSyncOutcome, AuditTimelineBucket, FileAuditLogStore,
 };
 use crate::box_archive::{BoxArchiveError, BoxArchiveInfo, BoxArchiveManifest};
-use crate::capabilities::{Capabilities, ErrorDetail, LIBRARY_FEATURES};
-use crate::driver::DriverClient;
 use crate::box_lock::{BoxLock, BoxLockError};
+use crate::capabilities::{Capabilities, ErrorDetail, LIBRARY_FEATURES};
 use crate::cleanup::{CleanupPolicy, CleanupPolicyStore, FileCleanupPolicyStore};
 use crate::dns_policy::{DnsPolicy, DnsPolicyError, DnsPolicyStore, FileDnsPolicyStore};
+use crate::driver::DriverClient;
 use crate::event::{Event, EventHub, EventKind};
 use crate::helper::{HelperClient, HelperCommand, HelperError, ProcessAction};
 use crate::icmp_rules::{IcmpRuleError, IcmpRuleSet};
@@ -27,9 +27,7 @@ use crate::id::BoxId;
 use crate::inbound_rules::{InboundRuleError, InboundRuleSet};
 use crate::layout::Layout;
 use crate::mapping::{effective_mappings, same_host_path};
-use crate::net_rules::{
-    FileNetworkRuleStore, NetworkRuleError, NetworkRuleSet, NetworkRuleStore,
-};
+use crate::net_rules::{FileNetworkRuleStore, NetworkRuleError, NetworkRuleSet, NetworkRuleStore};
 use crate::persistence::{
     BoxMetaStore, BoxMetadata, FileBoxMetaStore, IsoboxStores, SnapshotInfo, SnapshotKind,
     SnapshotMetaError, SnapshotMetaStore,
@@ -49,21 +47,12 @@ use crate::proxy::{
 use crate::registry::same_registry_key;
 use crate::registry_rules::{RegistryRuleError, RegistryRuleSet};
 use crate::registry_value_rules::{RegistryValueRuleError, RegistryValueRuleSet};
-use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
 use crate::rule_pack::{
-    RulePack, RulePackError, RulePackImportMode, RulePackImportOutcome, RulePackInfo,
-    RULE_PACK_VERSION,
+    RULE_PACK_VERSION, RulePack, RulePackError, RulePackImportMode, RulePackImportOutcome,
+    RulePackInfo,
 };
 use crate::rule_sim::{SimulationDecision, SimulationError, SimulationRequest};
-use crate::snapshot_policy::{
-    FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
-    SnapshotPolicyStore,
-};
-use crate::storage::{BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport};
-use crate::template::{BoxTemplate, FileTemplateStore, TemplateError, TemplateStore};
-use crate::virtual_layer::{
-    VirtualLayerError, VirtualLayerPage, VirtualLayerQuery,
-};
+use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
 };
@@ -71,7 +60,14 @@ use crate::signature::{ProcessSignature, SignatureError};
 use crate::snapshot::{
     self, ExportArea, RestoreOptions, RestoreOutcome, RestorePlan, SnapshotDiff, SnapshotError,
 };
+use crate::snapshot_policy::{
+    FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
+    SnapshotPolicyStore,
+};
+use crate::storage::{BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport};
 use crate::store::{BoxRecord, Store, StoreError};
+use crate::template::{BoxTemplate, FileTemplateStore, TemplateError, TemplateStore};
+use crate::virtual_layer::{VirtualLayerError, VirtualLayerPage, VirtualLayerQuery};
 
 /// What to launch inside a box.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,9 +633,7 @@ impl Isobox {
         rules: &RegistryValueRuleSet,
     ) -> Result<(), IsoboxError> {
         self.store.get(id)?;
-        let expanded = rules
-            .expanded()
-            .map_err(IsoboxError::RegistryValueRules)?;
+        let expanded = rules.expanded().map_err(IsoboxError::RegistryValueRules)?;
         self.rule_store.put_registry_values(id, &expanded)?;
         Ok(())
     }
@@ -715,11 +709,7 @@ impl Isobox {
 
     /// Persist the box's DNS egress policy; it is applied to WFP on the next
     /// session start (and cleared before re-applying base network policy).
-    pub fn set_box_dns_policy(
-        &self,
-        id: &BoxId,
-        policy: &DnsPolicy,
-    ) -> Result<(), IsoboxError> {
+    pub fn set_box_dns_policy(&self, id: &BoxId, policy: &DnsPolicy) -> Result<(), IsoboxError> {
         self.store.get(id)?;
         policy.validate().map_err(IsoboxError::DnsPolicy)?;
         self.dns_policy_store.put(id, policy)?;
@@ -799,10 +789,7 @@ impl Isobox {
     /// Capture an automatic snapshot when the configured interval has elapsed
     /// since the newest auto snapshot, then apply retention. Requires no active
     /// session; returns `None` when no interval is configured or not yet due.
-    pub fn run_snapshot_policy(
-        &self,
-        id: &BoxId,
-    ) -> Result<Option<SnapshotInfo>, IsoboxError> {
+    pub fn run_snapshot_policy(&self, id: &BoxId) -> Result<Option<SnapshotInfo>, IsoboxError> {
         self.store.get(id)?;
         let policy = self.snapshot_policy_store.get(id)?.unwrap_or_default();
         policy.validate()?;
@@ -830,13 +817,7 @@ impl Isobox {
         if self.sessions.get(id).is_some() {
             let name = unique_snapshot_name(layout, id, &format!("auto-{now}"))?;
             let info = self.create_snapshot_online_with_kind(id, &name, SnapshotKind::Auto)?;
-            apply_snapshot_retention_locked(
-                &self.hub,
-                layout,
-                id,
-                &self.snapshot_store,
-                &policy,
-            )?;
+            apply_snapshot_retention_locked(&self.hub, layout, id, &self.snapshot_store, &policy)?;
             return Ok(Some(info));
         }
         let _lock = acquire_exclusive(layout, id)?;
@@ -849,13 +830,7 @@ impl Isobox {
             &name,
             SnapshotKind::Auto,
         )?;
-        apply_snapshot_retention_locked(
-            &self.hub,
-            layout,
-            id,
-            &self.snapshot_store,
-            &policy,
-        )?;
+        apply_snapshot_retention_locked(&self.hub, layout, id, &self.snapshot_store, &policy)?;
         Ok(Some(info))
     }
 
@@ -904,8 +879,13 @@ impl Isobox {
         if options.apply_snapshot_retention {
             let policy = self.snapshot_policy_store.get(id)?.unwrap_or_default();
             policy.validate()?;
-            let outcome =
-                apply_snapshot_retention_locked(&self.hub, layout, id, &self.snapshot_store, &policy)?;
+            let outcome = apply_snapshot_retention_locked(
+                &self.hub,
+                layout,
+                id,
+                &self.snapshot_store,
+                &policy,
+            )?;
             deleted_snapshots = outcome.deleted;
         }
         let after = crate::storage::box_storage_info(layout, id)?.total_bytes;
@@ -930,10 +910,7 @@ impl Isobox {
 
     /// Delete oldest automatic snapshots until count/byte limits hold. Manual
     /// and pre-restore snapshots are never removed by retention.
-    pub fn apply_snapshot_retention(
-        &self,
-        id: &BoxId,
-    ) -> Result<RetentionOutcome, IsoboxError> {
+    pub fn apply_snapshot_retention(&self, id: &BoxId) -> Result<RetentionOutcome, IsoboxError> {
         self.store.get(id)?;
         let policy = self.snapshot_policy_store.get(id)?.unwrap_or_default();
         policy.validate()?;
@@ -1002,8 +979,7 @@ impl Isobox {
             return Err(RulePackError::InvalidPack("rule pack is too large".to_string()).into());
         }
         let text = std::fs::read_to_string(source).map_err(RulePackError::Io)?;
-        let pack: RulePack =
-            serde_json::from_str(&text).map_err(RulePackError::Json)?;
+        let pack: RulePack = serde_json::from_str(&text).map_err(RulePackError::Json)?;
         let pack = pack.validate_and_expand()?;
         let imported_rules = pack.total_rules();
         let final_pack = match mode {
@@ -1011,23 +987,12 @@ impl Isobox {
             RulePackImportMode::Merge => {
                 let mut rules = self.rule_store.get(id)?.unwrap_or_default().rules;
                 rules.extend(pack.rules.rules);
-                let mut registry_rules = self
-                    .rule_store
-                    .get_registry(id)?
-                    .unwrap_or_default()
-                    .rules;
+                let mut registry_rules =
+                    self.rule_store.get_registry(id)?.unwrap_or_default().rules;
                 registry_rules.extend(pack.registry_rules.rules);
-                let mut process_rules = self
-                    .rule_store
-                    .get_process(id)?
-                    .unwrap_or_default()
-                    .rules;
+                let mut process_rules = self.rule_store.get_process(id)?.unwrap_or_default().rules;
                 process_rules.extend(pack.process_rules.rules);
-                let mut inbound_rules = self
-                    .rule_store
-                    .get_inbound(id)?
-                    .unwrap_or_default()
-                    .rules;
+                let mut inbound_rules = self.rule_store.get_inbound(id)?.unwrap_or_default().rules;
                 inbound_rules.extend(pack.inbound_rules.rules);
                 let mut registry_value_rules = self
                     .rule_store
@@ -1035,7 +1000,11 @@ impl Isobox {
                     .unwrap_or_default()
                     .rules;
                 registry_value_rules.extend(pack.registry_value_rules.rules);
-                let mut icmp_rules = self.rule_store.get_icmp_rules(id)?.unwrap_or_default().rules;
+                let mut icmp_rules = self
+                    .rule_store
+                    .get_icmp_rules(id)?
+                    .unwrap_or_default()
+                    .rules;
                 icmp_rules.extend(pack.icmp_rules.rules);
                 let network_rules = crate::rule_pack::merge_network_rules(
                     self.network_rule_store.get(id)?.unwrap_or_default(),
@@ -1071,10 +1040,8 @@ impl Isobox {
         self.rule_store.put_inbound(id, &final_pack.inbound_rules)?;
         self.rule_store
             .put_registry_values(id, &final_pack.registry_value_rules)?;
-        self.rule_store
-            .put_icmp_rules(id, &final_pack.icmp_rules)?;
-        self.network_rule_store
-            .put(id, &final_pack.network_rules)?;
+        self.rule_store.put_icmp_rules(id, &final_pack.icmp_rules)?;
+        self.network_rule_store.put(id, &final_pack.network_rules)?;
         Ok(RulePackImportOutcome {
             version: final_pack.version,
             mode,
@@ -1106,11 +1073,7 @@ impl Isobox {
         Ok(crate::rule_sim::simulate_rules(&pack, request)?)
     }
 
-    fn apply_rule_pack_stores(
-        &self,
-        id: &BoxId,
-        pack: &RulePack,
-    ) -> Result<(), IsoboxError> {
+    fn apply_rule_pack_stores(&self, id: &BoxId, pack: &RulePack) -> Result<(), IsoboxError> {
         self.rule_store.put(id, &pack.rules)?;
         self.rule_store.put_registry(id, &pack.registry_rules)?;
         self.rule_store.put_process(id, &pack.process_rules)?;
@@ -1593,10 +1556,7 @@ impl Isobox {
         {
             std::fs::create_dir_all(parent).map_err(AuditLogError::Io)?;
         }
-        let tmp = dest.with_file_name(format!(
-            ".audit-export.tmp-{}",
-            BoxId::generate().as_str()
-        ));
+        let tmp = dest.with_file_name(format!(".audit-export.tmp-{}", BoxId::generate().as_str()));
         let result = (|| -> Result<AuditLogExportInfo, IsoboxError> {
             let mut out = std::fs::File::create(&tmp).map_err(AuditLogError::Io)?;
             let mut records = 0u64;
@@ -1626,8 +1586,8 @@ impl Isobox {
                 for record in &page.records {
                     let mut line = match format {
                         AuditLogExportFormat::Jsonl => {
-                            let mut line = serde_json::to_vec(record)
-                                .map_err(AuditLogError::Json)?;
+                            let mut line =
+                                serde_json::to_vec(record).map_err(AuditLogError::Json)?;
                             line.push(b'\n');
                             line
                         }
@@ -1719,10 +1679,7 @@ impl Isobox {
         self.store.get(id)?;
         crate::audit_log::validate_range(from_ms, to_ms)?;
         if bucket_ms == 0 {
-            return Err(AuditLogError::InvalidQuery(
-                "bucket_ms must be >= 1".to_string(),
-            )
-            .into());
+            return Err(AuditLogError::InvalidQuery("bucket_ms must be >= 1".to_string()).into());
         }
         let records = self.collect_audit_records(id, from_ms, to_ms)?;
         let mut buckets: std::collections::BTreeMap<u64, AuditTimelineBucket> =
@@ -1885,12 +1842,18 @@ impl Isobox {
             .registry_value_rules
             .expanded()
             .map_err(IsoboxError::RegistryValueRules)?;
-        manifest.icmp_rules.validate().map_err(IsoboxError::IcmpRules)?;
+        manifest
+            .icmp_rules
+            .validate()
+            .map_err(IsoboxError::IcmpRules)?;
         manifest
             .network_rules
             .validate()
             .map_err(IsoboxError::NetworkRules)?;
-        manifest.dns_policy.validate().map_err(IsoboxError::DnsPolicy)?;
+        manifest
+            .dns_policy
+            .validate()
+            .map_err(IsoboxError::DnsPolicy)?;
         manifest
             .proxy_policy
             .validate()
@@ -1917,14 +1880,16 @@ impl Isobox {
                 self.rule_store.put_process(&rec.id, &process_rules)?;
             }
             if !manifest.inbound_rules.is_empty() {
-                self.rule_store.put_inbound(&rec.id, &manifest.inbound_rules)?;
+                self.rule_store
+                    .put_inbound(&rec.id, &manifest.inbound_rules)?;
             }
             if !registry_value_rules.is_empty() {
                 self.rule_store
                     .put_registry_values(&rec.id, &registry_value_rules)?;
             }
             if !manifest.icmp_rules.is_empty() {
-                self.rule_store.put_icmp_rules(&rec.id, &manifest.icmp_rules)?;
+                self.rule_store
+                    .put_icmp_rules(&rec.id, &manifest.icmp_rules)?;
             }
             if !manifest.network_rules.is_empty() {
                 self.network_rule_store
@@ -1934,7 +1899,8 @@ impl Isobox {
                 self.dns_policy_store.put(&rec.id, &manifest.dns_policy)?;
             }
             if !manifest.proxy_policy.is_empty() {
-                self.proxy_policy_store.put(&rec.id, &manifest.proxy_policy)?;
+                self.proxy_policy_store
+                    .put(&rec.id, &manifest.proxy_policy)?;
             }
             if !manifest.cleanup_policy.is_empty() {
                 self.cleanup_policy_store
@@ -2022,10 +1988,12 @@ impl Isobox {
             Ok(_lock) => {
                 // No active session: apply network rules now. During a session
                 // the policy is frozen and applied when the next session starts.
-                match self.helper.execute_with_warning(HelperCommand::ApplyNetworkPolicy {
-                    box_id: id.clone(),
-                    policy: policy.network.clone(),
-                }) {
+                match self
+                    .helper
+                    .execute_with_warning(HelperCommand::ApplyNetworkPolicy {
+                        box_id: id.clone(),
+                        policy: policy.network.clone(),
+                    }) {
                     Ok(w) => warning = w,
                     Err(e) => {
                         let _ = self.store.save_policy(id, &old);
@@ -2081,10 +2049,7 @@ impl Isobox {
             .session_control
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _online_guard = self
-            .online_guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _online_guard = self.online_guard.lock().unwrap_or_else(|e| e.into_inner());
         let session = self
             .sessions
             .get(id)
@@ -2441,10 +2406,7 @@ impl Isobox {
                 RegistryValueRuleError::UnsupportedPolicy,
             ));
         }
-        let icmp_rules = self
-            .rule_store
-            .get_icmp_rules(id)?
-            .unwrap_or_default();
+        let icmp_rules = self.rule_store.get_icmp_rules(id)?.unwrap_or_default();
         icmp_rules.validate().map_err(IsoboxError::IcmpRules)?;
         if !icmp_rules.is_empty()
             && (!policy.virtualization.files
@@ -2461,9 +2423,13 @@ impl Isobox {
             ));
         }
         let network_rules = self.network_rule_store.get(id)?.unwrap_or_default();
-        network_rules.validate().map_err(IsoboxError::NetworkRules)?;
+        network_rules
+            .validate()
+            .map_err(IsoboxError::NetworkRules)?;
         let inbound_rules = self.rule_store.get_inbound(id)?.unwrap_or_default();
-        inbound_rules.validate().map_err(IsoboxError::InboundRules)?;
+        inbound_rules
+            .validate()
+            .map_err(IsoboxError::InboundRules)?;
         let dns_policy = self.dns_policy_store.get(id)?.unwrap_or_default();
         dns_policy.validate().map_err(IsoboxError::DnsPolicy)?;
         let proxy_policy = self.proxy_policy_store.get(id)?.unwrap_or_default();
@@ -2479,8 +2445,11 @@ impl Isobox {
             .map_err(IsoboxError::RegistryRules)?;
         crate::process_rules::materialize_for_helper(&layout.box_dir(id), &process_rules)
             .map_err(IsoboxError::ProcessRules)?;
-        crate::registry_value_rules::materialize_for_helper(&layout.box_dir(id), &registry_value_rules)
-            .map_err(IsoboxError::RegistryValueRules)?;
+        crate::registry_value_rules::materialize_for_helper(
+            &layout.box_dir(id),
+            &registry_value_rules,
+        )
+        .map_err(IsoboxError::RegistryValueRules)?;
         crate::icmp_rules::materialize_for_helper(&layout.box_dir(id), &icmp_rules)
             .map_err(IsoboxError::IcmpRules)?;
         crate::audit::materialize_for_helper(&layout.box_dir(id))?;
@@ -2805,10 +2774,7 @@ impl Isobox {
 }
 
 fn csv_escape(value: &str) -> String {
-    if value
-        .chars()
-        .any(|c| matches!(c, ',' | '"' | '\n' | '\r'))
-    {
+    if value.chars().any(|c| matches!(c, ',' | '"' | '\n' | '\r')) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
         value.to_string()
@@ -2836,10 +2802,7 @@ fn csv_line(record: &AuditLogRecord) -> String {
         csv_escape(&record.path),
         access,
         result,
-        record
-            .rule_index
-            .map(|v| v.to_string())
-            .unwrap_or_default(),
+        record.rule_index.map(|v| v.to_string()).unwrap_or_default(),
         record.rule_id.map(|v| v.to_string()).unwrap_or_default(),
         csv_escape(record.redirect.as_deref().unwrap_or("")),
     )
@@ -2873,11 +2836,7 @@ fn create_snapshot_recorded(
     Ok(info)
 }
 
-fn unique_snapshot_name(
-    layout: &Layout,
-    id: &BoxId,
-    prefix: &str,
-) -> Result<String, IsoboxError> {
+fn unique_snapshot_name(layout: &Layout, id: &BoxId, prefix: &str) -> Result<String, IsoboxError> {
     for suffix in 0..1000u32 {
         let name = if suffix == 0 {
             prefix.to_string()
@@ -3013,7 +2972,8 @@ fn finish_session_monitor_full(
     online_guard: Option<&Mutex<()>>,
 ) {
     let _online_guard = online_guard.map(|guard| guard.lock().unwrap_or_else(|e| e.into_inner()));
-    if let Err(message) = crate::cleanup::apply_session_end_cleanup(layout, box_id, cleanup_policy) {
+    if let Err(message) = crate::cleanup::apply_session_end_cleanup(layout, box_id, cleanup_policy)
+    {
         hub.publish(EventKind::PolicyWarning {
             box_id: box_id.clone(),
             message: format!("session-end cleanup failed: {message}"),
@@ -3814,8 +3774,7 @@ mod session_cleanup_tests {
 
     #[test]
     fn failed_cleanup_publishes_warning_before_session_end() {
-        let root =
-            std::env::temp_dir().join(format!("isobox-cleanup-warn-{}", BoxId::generate()));
+        let root = std::env::temp_dir().join(format!("isobox-cleanup-warn-{}", BoxId::generate()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(&root);
         let rec = store.create("A", &Policy::default()).unwrap();
@@ -3852,8 +3811,7 @@ mod snapshot_policy_api_tests {
 
     #[test]
     fn session_end_snapshot_runs_under_lock_and_applies_retention() {
-        let root =
-            std::env::temp_dir().join(format!("isobox-snap-end-api-{}", BoxId::generate()));
+        let root = std::env::temp_dir().join(format!("isobox-snap-end-api-{}", BoxId::generate()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(&root);
         let rec = store.create("A", &Policy::default()).unwrap();
@@ -3949,8 +3907,7 @@ mod online_snapshot_tests {
 
     #[test]
     fn online_snapshot_freezes_running_session_and_restores_state() {
-        let root =
-            std::env::temp_dir().join(format!("isobox-online-snap-{}", BoxId::generate()));
+        let root = std::env::temp_dir().join(format!("isobox-online-snap-{}", BoxId::generate()));
         std::fs::create_dir_all(&root).unwrap();
         let helper = Arc::new(RecordListHelper {
             list_actions: Mutex::new(Vec::new()),
@@ -3991,18 +3948,23 @@ mod online_snapshot_tests {
         let info = api.create_snapshot_online(&rec.id, "online").unwrap();
         assert_eq!(info.name, "online");
         assert_eq!(info.kind, SnapshotKind::Manual);
-        assert_eq!(api.get_session(&rec.id).unwrap().state, SessionState::Running);
+        assert_eq!(
+            api.get_session(&rec.id).unwrap().state,
+            SessionState::Running
+        );
         let calls = helper.list_actions.lock().unwrap().clone();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].2, ProcessAction::Suspend);
         assert!(calls[0].1.contains(&pid));
         assert_eq!(calls[1].2, ProcessAction::Resume);
         assert!(calls[1].1.contains(&pid));
-        assert!(layout
-            .snapshot_dir(&rec.id, "online")
-            .unwrap()
-            .join("state.txt")
-            .is_file());
+        assert!(
+            layout
+                .snapshot_dir(&rec.id, "online")
+                .unwrap()
+                .join("state.txt")
+                .is_file()
+        );
         let mut saw_created = false;
         while let Ok(event) = events.try_recv() {
             if matches!(event.kind, EventKind::SnapshotCreated { ref name, .. } if name == "online")
@@ -4018,13 +3980,18 @@ mod online_snapshot_tests {
             .create_snapshot_online(&rec.id, "online-frozen")
             .unwrap();
         assert_eq!(info.name, "online-frozen");
-        assert_eq!(api.get_session(&rec.id).unwrap().state, SessionState::Frozen);
+        assert_eq!(
+            api.get_session(&rec.id).unwrap().state,
+            SessionState::Frozen
+        );
         assert_eq!(helper.list_actions.lock().unwrap().len(), 3);
-        assert!(layout
-            .snapshot_dir(&rec.id, "online-frozen")
-            .unwrap()
-            .join("state.txt")
-            .is_file());
+        assert!(
+            layout
+                .snapshot_dir(&rec.id, "online-frozen")
+                .unwrap()
+                .join("state.txt")
+                .is_file()
+        );
 
         assert!(matches!(
             api.create_snapshot_online(&rec.id, "online"),
@@ -4046,7 +4013,10 @@ mod online_snapshot_tests {
         let scheduled = api.run_snapshot_policy(&rec.id).unwrap().unwrap();
         assert_eq!(scheduled.kind, SnapshotKind::Auto);
         assert!(scheduled.name.starts_with("auto-"));
-        assert_eq!(api.get_session(&rec.id).unwrap().state, SessionState::Running);
+        assert_eq!(
+            api.get_session(&rec.id).unwrap().state,
+            SessionState::Running
+        );
         let actions = helper.list_actions.lock().unwrap().clone();
         assert_eq!(actions.len(), actions_before_schedule + 2);
         assert_eq!(actions[actions.len() - 2].2, ProcessAction::Suspend);

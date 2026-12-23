@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use isobox::api::{Isobox, IsoboxError, StartSpec};
 use isobox::driver::{
-    DriverBoxPolicy, DriverClient, DriverError, DRIVER_REGISTRY_RULE_PROTOCOL_VERSION,
+    DRIVER_REGISTRY_RULE_PROTOCOL_VERSION, DriverBoxPolicy, DriverClient, DriverError,
     IOCTL_ISOBOX_SET_BOX_REGISTRY_RULES, encode_box_registry_rules,
 };
 use isobox::helper::{HelperClient, HelperCommand, HelperError};
@@ -24,8 +24,7 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("isobox-regrules-test-{}", BoxId::generate()));
+        let dir = std::env::temp_dir().join(format!("isobox-regrules-test-{}", BoxId::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         TempRoot(dir)
     }
@@ -56,7 +55,11 @@ fn sample_rules() -> RegistryRuleSet {
         rules: vec![
             RegistryRule {
                 process: Some("msedge.exe".to_string()),
-                ..rule(RuleAction::Isolate, RuleAccess::Any, r"HKCU\Software\Example\**")
+                ..rule(
+                    RuleAction::Isolate,
+                    RuleAccess::Any,
+                    r"HKCU\Software\Example\**",
+                )
             },
             rule(
                 RuleAction::Block,
@@ -71,10 +74,7 @@ fn sample_rules() -> RegistryRuleSet {
 fn registry_rules_validate_normalize_aliases_and_json() {
     let rules = sample_rules();
     let expanded = rules.expanded().unwrap();
-    assert_eq!(
-        expanded.rules[0].path,
-        r"HKCU\Software\Example\**"
-    );
+    assert_eq!(expanded.rules[0].path, r"HKCU\Software\Example\**");
     assert_eq!(expanded.rules[1].path, r"HKLM\Software\Protected");
     assert_eq!(expanded.rules[0].action, RuleAction::Isolate);
 
@@ -98,7 +98,10 @@ fn registry_rules_validate_normalize_aliases_and_json() {
     assert_eq!(value["rules"][0]["action"], "isolate");
     assert_eq!(value["rules"][0]["access"], "any");
     assert_eq!(value["rules"][0]["process"], "msedge.exe");
-    assert_eq!(value["rules"][1]["path"], r"HKEY_LOCAL_MACHINE\Software\Protected");
+    assert_eq!(
+        value["rules"][1]["path"],
+        r"HKEY_LOCAL_MACHINE\Software\Protected"
+    );
     let parsed: RegistryRuleSet = serde_json::from_value(value).unwrap();
     assert_eq!(parsed, rules);
 
@@ -113,7 +116,10 @@ fn registry_rules_validate_normalize_aliases_and_json() {
         let bad = RegistryRuleSet {
             rules: vec![rule(RuleAction::Block, RuleAccess::Any, bad_path)],
         };
-        assert!(bad.expanded().is_err(), "expected rejection for {bad_path:?}");
+        assert!(
+            bad.expanded().is_err(),
+            "expected rejection for {bad_path:?}"
+        );
     }
     let bad_process = RegistryRuleSet {
         rules: vec![RegistryRule {
@@ -155,17 +161,11 @@ impl RuleStore for MemoryStore {
 
     fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError> {
         self.files.lock().unwrap().retain(|(id, _)| id != box_id);
-        self.registry
-            .lock()
-            .unwrap()
-            .retain(|(id, _)| id != box_id);
+        self.registry.lock().unwrap().retain(|(id, _)| id != box_id);
         Ok(())
     }
 
-    fn get_registry(
-        &self,
-        box_id: &BoxId,
-    ) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
+    fn get_registry(&self, box_id: &BoxId) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
         Ok(self
             .registry
             .lock()
@@ -295,7 +295,11 @@ fn registry_rules_wire_contract() {
     let rules = RegistryRuleSet {
         rules: vec![RegistryRule {
             process: Some("msedge.exe".to_string()),
-            ..rule(RuleAction::Isolate, RuleAccess::Write, r"HKLM\Software\Example\**")
+            ..rule(
+                RuleAction::Isolate,
+                RuleAccess::Write,
+                r"HKLM\Software\Example\**",
+            )
         }],
     };
     let bytes = encode_box_registry_rules(&box_id(), &rules).unwrap();
@@ -314,13 +318,25 @@ fn registry_rules_wire_contract() {
     .unwrap();
     assert_eq!(id, "ibx_0123456789ab");
     pos += id_len;
-    assert_eq!(u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()),
+        1
+    );
     pos += 4;
-    assert_eq!(u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()),
+        1
+    );
     pos += 4;
-    assert_eq!(u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()),
+        1
+    );
     pos += 4;
-    assert_eq!(u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()), 2);
+    assert_eq!(
+        u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()),
+        2
+    );
     pos += 4;
     let proc_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;

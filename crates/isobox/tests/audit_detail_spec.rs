@@ -157,9 +157,7 @@ fn audit_detail_batch_decodes_details_and_rejects_malformed() {
             result: AuditResult::Isolated,
             rule_index: Some(3),
             rule_id: Some(0x73B2_2CD5_A575_FC3B),
-            redirect: Some(
-                r"C:\Sandbox\boxes\ibx_0123456789ab\virtual\C\Temp\App.exe".to_string()
-            ),
+            redirect: Some(r"C:\Sandbox\boxes\ibx_0123456789ab\virtual\C\Temp\App.exe".to_string()),
         }
     );
     assert_eq!(batch.records[1].seq, 9);
@@ -231,10 +229,7 @@ fn rule_ids_are_stable_content_hashes() {
         path: r"HKLM\Software\Example".to_string(),
         process: None,
     };
-    assert_eq!(
-        registry_rule.rule_id().unwrap(),
-        0x3669_CB93_990A_7F57
-    );
+    assert_eq!(registry_rule.rule_id().unwrap(), 0x3669_CB93_990A_7F57);
     let mut lower = registry_rule.clone();
     lower.path = r"hklm\software\example".to_string();
     assert_eq!(lower.rule_id().unwrap(), registry_rule.rule_id().unwrap());
@@ -328,10 +323,11 @@ fn query_audit_details_requires_box_and_valid_token_file() {
     let spec = StartSpec::new(r"C:\Windows\System32\notepad.exe");
     let err = api.start_session(&rec.id, &spec).unwrap_err();
     assert!(matches!(err, IsoboxError::MissingCredential(_)), "{err:?}");
-    assert!(api
-        .store()
-        .layout()
-        .box_dir(&rec.id)
-        .join("audit.token")
-        .exists());
+    assert!(
+        api.store()
+            .layout()
+            .box_dir(&rec.id)
+            .join("audit.token")
+            .exists()
+    );
 }

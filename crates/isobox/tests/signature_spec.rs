@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use isobox::signature::{
-    verify_process_signature, verify_signature, ProcessSignature, SignatureError, SignatureStatus,
+    ProcessSignature, SignatureError, SignatureStatus, verify_process_signature, verify_signature,
 };
 
 #[test]
@@ -94,6 +94,7 @@ fn process_signature_models_serialize_as_ui_contract() {
     assert_eq!(value["failure_code"], 0x8009_6010u32);
     assert_eq!(value["failure_reason"], "bad digest");
 
-    let parsed: ProcessSignature = serde_json::from_value(serde_json::to_value(&sig).unwrap()).unwrap();
+    let parsed: ProcessSignature =
+        serde_json::from_value(serde_json::to_value(&sig).unwrap()).unwrap();
     assert_eq!(parsed, sig);
 }

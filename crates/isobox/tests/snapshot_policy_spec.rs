@@ -14,8 +14,7 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("isobox-snap-policy-{}", BoxId::generate()));
+        let dir = std::env::temp_dir().join(format!("isobox-snap-policy-{}", BoxId::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         TempRoot(dir)
     }
@@ -65,11 +64,7 @@ impl SnapshotPolicyStore for MemorySnapshotPolicyStore {
     }
 }
 
-fn install_metadata(
-    api: &Isobox,
-    id: &BoxId,
-    entries: &[(&str, u64, SnapshotKind, u64)],
-) {
+fn install_metadata(api: &Isobox, id: &BoxId, entries: &[(&str, u64, SnapshotKind, u64)]) {
     let layout = api.store().layout();
     for (name, _, _, _) in entries {
         isobox::snapshot::create(&layout, id, name).unwrap();
@@ -122,13 +117,22 @@ fn snapshot_policy_model_json_and_validation() {
     assert!(policy.validate().is_ok());
     let mut bad = policy.clone();
     bad.auto_snapshot_interval_secs = Some(0);
-    assert!(matches!(bad.validate(), Err(SnapshotPolicyError::InvalidPolicy(_))));
+    assert!(matches!(
+        bad.validate(),
+        Err(SnapshotPolicyError::InvalidPolicy(_))
+    ));
     let mut bad = policy.clone();
     bad.max_auto_snapshots = Some(0);
-    assert!(matches!(bad.validate(), Err(SnapshotPolicyError::InvalidPolicy(_))));
+    assert!(matches!(
+        bad.validate(),
+        Err(SnapshotPolicyError::InvalidPolicy(_))
+    ));
     let mut bad = policy;
     bad.max_auto_bytes = Some(0);
-    assert!(matches!(bad.validate(), Err(SnapshotPolicyError::InvalidPolicy(_))));
+    assert!(matches!(
+        bad.validate(),
+        Err(SnapshotPolicyError::InvalidPolicy(_))
+    ));
 }
 
 #[test]
@@ -137,8 +141,7 @@ fn snapshot_policy_store_is_injectable_and_cleaned_on_delete() {
     let memory = Arc::new(MemorySnapshotPolicyStore {
         items: Mutex::new(Vec::new()),
     });
-    let api =
-        Isobox::with_snapshot_policy_store(&tmp.0, Arc::new(NoopHelper), memory.clone());
+    let api = Isobox::with_snapshot_policy_store(&tmp.0, Arc::new(NoopHelper), memory.clone());
     let rec = api.store().create("A", &Policy::default()).unwrap();
     assert_eq!(
         api.box_snapshot_policy(&rec.id).unwrap(),
@@ -196,8 +199,7 @@ fn invalid_stored_policy_rejects_session_start() {
     let memory = Arc::new(MemorySnapshotPolicyStore {
         items: Mutex::new(Vec::new()),
     });
-    let api =
-        Isobox::with_snapshot_policy_store(&tmp.0, Arc::new(NoopHelper), memory.clone());
+    let api = Isobox::with_snapshot_policy_store(&tmp.0, Arc::new(NoopHelper), memory.clone());
     let rec = api.store().create("A", &Policy::default()).unwrap();
     api.set_box_snapshot_policy(
         &rec.id,
@@ -207,23 +209,16 @@ fn invalid_stored_policy_rejects_session_start() {
         },
     )
     .unwrap_err();
-    memory
-        .items
-        .lock()
-        .unwrap()
-        .push((
-            rec.id.clone(),
-            SnapshotPolicy {
-                snapshot_on_session_start: true,
-                auto_snapshot_interval_secs: Some(0),
-                ..Default::default()
-            },
-        ));
+    memory.items.lock().unwrap().push((
+        rec.id.clone(),
+        SnapshotPolicy {
+            snapshot_on_session_start: true,
+            auto_snapshot_interval_secs: Some(0),
+            ..Default::default()
+        },
+    ));
     let err = api
-        .start_session(
-            &rec.id,
-            &StartSpec::new(r"C:\Windows\System32\notepad.exe"),
-        )
+        .start_session(&rec.id, &StartSpec::new(r"C:\Windows\System32\notepad.exe"))
         .unwrap_err();
     assert!(matches!(err, IsoboxError::SnapshotPolicy(_)), "{err:?}");
     assert!(api.list_snapshot_info(&rec.id).unwrap().is_empty());
@@ -264,10 +259,12 @@ fn retention_prunes_only_auto_snapshots_by_count_and_bytes() {
     assert!(layout.snapshot_dir(&rec.id, "auto-3").unwrap().is_dir());
     assert!(layout.snapshot_dir(&rec.id, "auto-4").unwrap().is_dir());
     assert!(layout.snapshot_dir(&rec.id, "manual-old").unwrap().is_dir());
-    assert!(layout
-        .snapshot_dir(&rec.id, "pre-restore-old")
-        .unwrap()
-        .is_dir());
+    assert!(
+        layout
+            .snapshot_dir(&rec.id, "pre-restore-old")
+            .unwrap()
+            .is_dir()
+    );
     let names: Vec<String> = api
         .list_snapshot_info(&rec.id)
         .unwrap()
@@ -338,10 +335,11 @@ fn run_snapshot_policy_creates_due_auto_snapshots_and_enforces_retention() {
     let infos = api.list_snapshot_info(&rec.id).unwrap();
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0].name, second.name);
-    assert!(!api
-        .store()
-        .layout()
-        .snapshot_dir(&rec.id, &first.name)
-        .unwrap()
-        .exists());
+    assert!(
+        !api.store()
+            .layout()
+            .snapshot_dir(&rec.id, &first.name)
+            .unwrap()
+            .exists()
+    );
 }

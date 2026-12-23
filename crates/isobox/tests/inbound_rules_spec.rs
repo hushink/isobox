@@ -8,13 +8,9 @@ use isobox::elevated_helper::{ElevatedHelper, LaunchMode};
 use isobox::helper::{
     HelperClient, HelperCommand, HelperError, HelperResponse, InboundRulesRequest,
 };
-use isobox::inbound_rules::{
-    InboundRule, InboundRuleError, InboundRuleSet, MAX_INBOUND_RULES,
-};
+use isobox::inbound_rules::{InboundRule, InboundRuleError, InboundRuleSet, MAX_INBOUND_RULES};
 use isobox::net_rules::{NetworkProtocol, NetworkRuleAction};
-use isobox::netplan::{
-    RemoteAddr, plan_inbound_rule_filters, plan_network_filters,
-};
+use isobox::netplan::{RemoteAddr, plan_inbound_rule_filters, plan_network_filters};
 use isobox::persistence::MetadataStoreError;
 use isobox::platform::crypto::generate_nonce;
 use isobox::platform::pipe::listen_once;
@@ -29,8 +25,7 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("isobox-inbound-test-{}", BoxId::generate()));
+        let dir = std::env::temp_dir().join(format!("isobox-inbound-test-{}", BoxId::generate()));
         std::fs::create_dir_all(&dir).unwrap();
         TempRoot(dir)
     }
@@ -101,7 +96,10 @@ fn inbound_rules_validate_and_serialize() {
     assert!(InboundRuleSet::default().is_empty());
 
     let too_many = InboundRuleSet {
-        rules: vec![rule(NetworkRuleAction::Block, NetworkProtocol::Any, None, None); MAX_INBOUND_RULES + 1],
+        rules: vec![
+            rule(NetworkRuleAction::Block, NetworkProtocol::Any, None, None);
+            MAX_INBOUND_RULES + 1
+        ],
     };
     assert!(matches!(
         too_many.validate(),
@@ -156,7 +154,12 @@ fn inbound_rule_plan_maps_ports_ranges_protocols_and_remotes() {
                     Some(2000),
                 )
             },
-            rule(NetworkRuleAction::Allow, NetworkProtocol::Any, Some(443), None),
+            rule(
+                NetworkRuleAction::Allow,
+                NetworkProtocol::Any,
+                Some(443),
+                None,
+            ),
             InboundRule {
                 enabled: false,
                 ..rule(
@@ -221,27 +224,21 @@ impl RuleStore for MemoryInboundRuleStore {
     }
 
     fn put(&self, box_id: &BoxId, rules: &RuleSet) -> Result<(), MetadataStoreError> {
-        self.files.lock().unwrap().push((box_id.clone(), rules.clone()));
+        self.files
+            .lock()
+            .unwrap()
+            .push((box_id.clone(), rules.clone()));
         Ok(())
     }
 
     fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError> {
         self.files.lock().unwrap().retain(|(id, _)| id != box_id);
-        self.registry
-            .lock()
-            .unwrap()
-            .retain(|(id, _)| id != box_id);
-        self.inbound
-            .lock()
-            .unwrap()
-            .retain(|(id, _)| id != box_id);
+        self.registry.lock().unwrap().retain(|(id, _)| id != box_id);
+        self.inbound.lock().unwrap().retain(|(id, _)| id != box_id);
         Ok(())
     }
 
-    fn get_registry(
-        &self,
-        _box_id: &BoxId,
-    ) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
+    fn get_registry(&self, _box_id: &BoxId) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
         Ok(None)
     }
 
@@ -257,10 +254,7 @@ impl RuleStore for MemoryInboundRuleStore {
         Ok(())
     }
 
-    fn get_inbound(
-        &self,
-        box_id: &BoxId,
-    ) -> Result<Option<InboundRuleSet>, MetadataStoreError> {
+    fn get_inbound(&self, box_id: &BoxId) -> Result<Option<InboundRuleSet>, MetadataStoreError> {
         Ok(self
             .inbound
             .lock()
@@ -402,9 +396,7 @@ fn helper_rejects_inbound_rules_for_missing_account_or_invalid_rule() {
             Some(9000),
         )],
     };
-    let err = client
-        .apply_inbound_rules(&box_id(), &invalid)
-        .unwrap_err();
+    let err = client.apply_inbound_rules(&box_id(), &invalid).unwrap_err();
     match err {
         HelperError::Rejected(msg) => assert!(msg.contains("invalid inbound rule"), "{msg}"),
         other => panic!("expected Rejected, got {other:?}"),

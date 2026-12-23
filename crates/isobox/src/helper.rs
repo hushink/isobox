@@ -8,9 +8,9 @@ use crate::dns_policy::DnsPolicy;
 use crate::id::BoxId;
 use crate::inbound_rules::InboundRuleSet;
 use crate::net_rules::NetworkRuleSet;
-use crate::proxy::ProxyPolicy;
 use crate::platform::PlatformError;
 use crate::policy::{Mapping, MappingAccess, NetworkPolicy, RegistryMapping, VirtualizationPolicy};
+use crate::proxy::ProxyPolicy;
 use crate::signature::ProcessSignature;
 
 pub const HELPER_PROTOCOL_VERSION: u32 = 1;
@@ -497,12 +497,7 @@ pub struct ProcessListControlRequest {
 }
 
 impl ProcessListControlRequest {
-    pub fn new(
-        nonce: String,
-        box_id: BoxId,
-        pids: Vec<u32>,
-        action: ProcessAction,
-    ) -> Self {
+    pub fn new(nonce: String, box_id: BoxId, pids: Vec<u32>, action: ProcessAction) -> Self {
         ProcessListControlRequest {
             v: HELPER_PROTOCOL_VERSION,
             nonce,
@@ -660,10 +655,7 @@ pub trait HelperClient: Send + Sync {
 
     /// Like [`HelperClient::execute`], returning an optional degradation
     /// warning reported by the helper (e.g. ICMP policy without the driver).
-    fn execute_with_warning(
-        &self,
-        command: HelperCommand,
-    ) -> Result<Option<String>, HelperError> {
+    fn execute_with_warning(&self, command: HelperCommand) -> Result<Option<String>, HelperError> {
         self.execute(command).map(|_| None)
     }
 
@@ -718,11 +710,7 @@ pub trait HelperClient: Send + Sync {
     }
 
     /// Replace the per-box DNS egress filters (WFP) via the elevated helper.
-    fn apply_dns_policy(
-        &self,
-        _box_id: &BoxId,
-        _policy: &DnsPolicy,
-    ) -> Result<(), HelperError> {
+    fn apply_dns_policy(&self, _box_id: &BoxId, _policy: &DnsPolicy) -> Result<(), HelperError> {
         Err(HelperError::Rejected(
             "DNS policy is not supported by this helper client".to_string(),
         ))

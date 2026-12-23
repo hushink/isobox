@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use isobox::signature::{verify_signature, SignatureStatus};
+use isobox::signature::{SignatureStatus, verify_signature};
 
 #[test]
 fn catalog_signed_system_binary_is_valid() {

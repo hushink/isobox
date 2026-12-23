@@ -11,9 +11,9 @@ use windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess, TerminateProcess,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW,
+    GetExitCodeProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
+    PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW, TerminateProcess,
 };
 use windows::core::PWSTR;
 
@@ -88,8 +88,13 @@ pub(crate) fn close(handle: HANDLE) {
 }
 
 pub fn terminate_process(pid: u32) -> Result<(), PlatformError> {
-    let process =
-        unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)? };
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )?
+    };
     let result = terminate_handle(process);
     close(process);
     result

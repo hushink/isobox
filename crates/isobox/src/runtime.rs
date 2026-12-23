@@ -103,10 +103,7 @@ impl SessionRegistry {
         proxy: Option<Arc<Socks5Proxy>>,
     ) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(
-            info.box_id.clone(),
-            ActiveSession { info, job, proxy },
-        );
+        map.insert(info.box_id.clone(), ActiveSession { info, job, proxy });
     }
 
     pub(crate) fn unregister(&self, id: &BoxId, session_id: u64) {

@@ -401,8 +401,8 @@ fn network_policy_blocks_sandbox_icmp_with_driver() {
         let spec = StartSpec::new(&probe_exe)
             .args(format!("{mode} \"{target}\" \"{}\"", result_path.display()));
         api.start_session(&rec.id, &spec).unwrap().wait();
-        let content = std::fs::read_to_string(&result_path)
-            .unwrap_or_else(|e| format!("<missing: {e}>"));
+        let content =
+            std::fs::read_to_string(&result_path).unwrap_or_else(|e| format!("<missing: {e}>"));
         content.trim() == "ok"
     };
     let policy_with = |mode: NetworkMode, cidrs: Vec<&str>| Policy {
@@ -456,8 +456,14 @@ fn network_policy_blocks_sandbox_icmp_with_driver() {
         }
     };
 
-    assert!(ping("127.0.0.1", false), "allow-all must permit IPv4 loopback ping");
-    assert!(ping("::1", true), "allow-all must permit IPv6 loopback ping");
+    assert!(
+        ping("127.0.0.1", false),
+        "allow-all must permit IPv4 loopback ping"
+    );
+    assert!(
+        ping("::1", true),
+        "allow-all must permit IPv6 loopback ping"
+    );
     assert!(tcp_loopback(), "allow-all must permit TCP loopback");
     assert!(udp_loopback(), "allow-all must permit UDP loopback");
 
@@ -474,7 +480,10 @@ fn network_policy_blocks_sandbox_icmp_with_driver() {
     )
     .unwrap();
     assert!(!ping("127.0.0.1", false), "only 127.0.0.2 is allow-listed");
-    assert!(ping("127.0.0.2", false), "allow-listed 127.0.0.2 must be permitted");
+    assert!(
+        ping("127.0.0.2", false),
+        "allow-listed 127.0.0.2 must be permitted"
+    );
     assert!(!ping("::1", true), "IPv6 is not in the IPv4 allow-list");
 
     api.save_policy(
@@ -491,7 +500,10 @@ fn network_policy_blocks_sandbox_icmp_with_driver() {
         &policy_with(NetworkMode::AllowList, vec!["::1/128"]),
     )
     .unwrap();
-    assert!(!ping("127.0.0.1", false), "IPv4 is not in the IPv6 allow-list");
+    assert!(
+        !ping("127.0.0.1", false),
+        "IPv4 is not in the IPv6 allow-list"
+    );
     assert!(ping("::1", true), "allow-listed ::1 must be permitted");
 
     let domain_policy = Policy {
@@ -504,11 +516,20 @@ fn network_policy_blocks_sandbox_icmp_with_driver() {
         ..Policy::default()
     };
     api.save_policy(&rec.id, &domain_policy).unwrap();
-    assert!(ping("127.0.0.1", false), "resolved localhost must permit 127.0.0.1");
-    assert!(!ping("127.0.0.2", false), "resolved localhost must not permit 127.0.0.2");
+    assert!(
+        ping("127.0.0.1", false),
+        "resolved localhost must permit 127.0.0.1"
+    );
+    assert!(
+        !ping("127.0.0.2", false),
+        "resolved localhost must not permit 127.0.0.2"
+    );
 
     api.save_policy(&rec.id, &Policy::default()).unwrap();
-    assert!(ping("127.0.0.1", false), "allow-all must clear ICMP restrictions");
+    assert!(
+        ping("127.0.0.1", false),
+        "allow-all must clear ICMP restrictions"
+    );
     assert!(ping("::1", true), "allow-all must clear IPv6 restrictions");
     assert!(tcp_loopback(), "allow-all must clear TCP restrictions");
     assert!(udp_loopback(), "allow-all must clear UDP restrictions");
@@ -528,7 +549,9 @@ fn network_policy_without_driver_reports_icmp_degradation() {
         &tmp.0,
         Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
     );
-    let rec = api.create_box("os-test-icmp-nodrv", &Policy::default()).unwrap();
+    let rec = api
+        .create_box("os-test-icmp-nodrv", &Policy::default())
+        .unwrap();
     let mut guard = BoxGuard::new(&api, rec.id.clone());
     let sid = lookup_account_sid(rec.id.as_str()).unwrap();
 
@@ -561,8 +584,10 @@ fn network_policy_without_driver_reports_icmp_degradation() {
         let profile = api.store().layout().profile_dir(&rec.id);
         let result_path = profile.join("icmp-nodrv.txt");
         let _ = std::fs::remove_file(&result_path);
-        let spec = StartSpec::new(&probe_exe)
-            .args(format!("ping-v4 \"{target}\" \"{}\"", result_path.display()));
+        let spec = StartSpec::new(&probe_exe).args(format!(
+            "ping-v4 \"{target}\" \"{}\"",
+            result_path.display()
+        ));
         api.start_session(&rec.id, &spec).unwrap().wait();
         std::fs::read_to_string(&result_path)
             .map(|s| s.trim() == "ok")
@@ -599,7 +624,10 @@ fn network_policy_without_driver_reports_icmp_degradation() {
         },
     )
     .unwrap();
-    assert!(!tcp_loopback(), "TCP filtering must remain active without driver");
+    assert!(
+        !tcp_loopback(),
+        "TCP filtering must remain active without driver"
+    );
     assert!(
         ping("127.0.0.1"),
         "without the driver ICMP stays unblocked (documented v1 degradation)"
@@ -617,7 +645,10 @@ fn network_policy_without_driver_reports_icmp_degradation() {
     );
 
     api.save_policy(&rec.id, &Policy::default()).unwrap();
-    assert!(tcp_loopback(), "allow-all must clear TCP filters without driver");
+    assert!(
+        tcp_loopback(),
+        "allow-all must clear TCP filters without driver"
+    );
     assert!(ping("127.0.0.1"), "allow-all must keep ICMP permitted");
 
     api.delete_box(&rec.id).unwrap();
@@ -683,8 +714,8 @@ fn driver_service_is_uninstalled_by_helper() {
     );
     api.ensure_driver().unwrap();
     api.uninstall_driver().unwrap();
-    let err = isobox::driver::query_driver_version(&isobox::driver::KernelDriverClient)
-        .unwrap_err();
+    let err =
+        isobox::driver::query_driver_version(&isobox::driver::KernelDriverClient).unwrap_err();
     assert!(
         matches!(err, isobox::driver::DriverError::Unavailable(_)),
         "driver must be unavailable after uninstall: {err:?}"
@@ -2570,13 +2601,7 @@ impl Drop for FirewallRuleGuard {
     fn drop(&mut self) {
         let name = format!("name={}", self.0);
         let _ = std::process::Command::new("netsh")
-            .args([
-                "advfirewall",
-                "firewall",
-                "delete",
-                "rule",
-                name.as_str(),
-            ])
+            .args(["advfirewall", "firewall", "delete", "rule", name.as_str()])
             .status();
     }
 }
@@ -2650,7 +2675,10 @@ fn real_box_virtualizes_unmapped_writes_with_driver() {
         api.start_session(&rec.id, &spec).unwrap().wait();
     };
 
-    run_probe(format!("write \"{}\" \"sandbox-write\"", existing.display()));
+    run_probe(format!(
+        "write \"{}\" \"sandbox-write\"",
+        existing.display()
+    ));
     let new_host = host.join("new.txt");
     run_probe(format!("write \"{}\" \"new-virtual\"", new_host.display()));
     let readback_path = profile.join("readback.txt");
@@ -2669,7 +2697,11 @@ fn real_box_virtualizes_unmapped_writes_with_driver() {
     let v_existing = virtual_root.join("C").join(host_rel).join("existing.txt");
     let v_new = virtual_root.join("C").join(host_rel).join("new.txt");
     assert!(v_existing.is_file(), "missing {}", v_existing.display());
-    assert!(std::fs::read_to_string(&v_existing).unwrap().contains("sandbox-write"));
+    assert!(
+        std::fs::read_to_string(&v_existing)
+            .unwrap()
+            .contains("sandbox-write")
+    );
     assert!(v_new.is_file(), "missing {}", v_new.display());
     assert!(
         isobox::helper_ops::sid_has_ace(&virtual_root, &sid).unwrap(),
@@ -2682,7 +2714,10 @@ fn real_box_virtualizes_unmapped_writes_with_driver() {
         existing.display(),
         delprobe.display()
     ));
-    assert_eq!(std::fs::read_to_string(&delprobe).unwrap_or_default(), "GONE");
+    assert_eq!(
+        std::fs::read_to_string(&delprobe).unwrap_or_default(),
+        "GONE"
+    );
     assert_eq!(std::fs::read_to_string(&existing).unwrap(), "host-original");
     assert!(!v_existing.exists(), "virtual file must be removed");
     let tombstone = virtual_root
@@ -2773,12 +2808,19 @@ fn real_box_virtualizes_rename_and_directory_delete_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
     let list_sandbox = |path: &Path, out_name: &str| -> String {
@@ -2815,7 +2857,10 @@ fn real_box_virtualizes_rename_and_directory_delete_with_driver() {
         read_sandbox(&src, "read-src.txt").is_none(),
         "renamed source must be hidden from the sandbox"
     );
-    assert_eq!(std::fs::read_to_string(&src).unwrap(), "host-rename-content");
+    assert_eq!(
+        std::fs::read_to_string(&src).unwrap(),
+        "host-rename-content"
+    );
     assert!(!renamed.exists(), "host must not gain the rename target");
     assert_eq!(
         std::fs::read_to_string(v_rel.join("renamed.txt")).unwrap(),
@@ -2838,8 +2883,7 @@ fn real_box_virtualizes_rename_and_directory_delete_with_driver() {
         "ok"
     );
     assert_eq!(
-        read_sandbox(&hostdir_renamed.join("inner.txt"), "read-dir-renamed.txt")
-            .as_deref(),
+        read_sandbox(&hostdir_renamed.join("inner.txt"), "read-dir-renamed.txt").as_deref(),
         Some("host-dir-inner")
     );
     assert!(read_sandbox(&hostdir.join("inner.txt"), "read-dir-old.txt").is_none());
@@ -2852,12 +2896,18 @@ fn real_box_virtualizes_rename_and_directory_delete_with_driver() {
         std::fs::read_to_string(v_rel.join("hostdir-renamed").join("inner.txt")).unwrap(),
         "host-dir-inner"
     );
-    assert!(t_rel.join("hostdir").exists(), "missing directory tombstone");
+    assert!(
+        t_rel.join("hostdir").exists(),
+        "missing directory tombstone"
+    );
 
     // Rename of a purely virtual file within the virtual store.
     let virt_new = host.join("virt-new.txt");
     let virt_moved = host.join("virt-moved.txt");
-    run_probe(format!("write \"{}\" \"virtual-rename-content\"", virt_new.display()));
+    run_probe(format!(
+        "write \"{}\" \"virtual-rename-content\"",
+        virt_new.display()
+    ));
     assert_eq!(
         action(
             format!(
@@ -2914,7 +2964,10 @@ fn real_box_virtualizes_rename_and_directory_delete_with_driver() {
     );
     assert!(host_empty.is_dir());
     let listing = list_sandbox(&host, "list-after-empty.txt");
-    assert!(!listing.lines().any(|name| name == "host-empty"), "{listing}");
+    assert!(
+        !listing.lines().any(|name| name == "host-empty"),
+        "{listing}"
+    );
     assert!(t_rel.join("host-empty").exists());
 
     // Virtual directory delete removes the virtual directory only.
@@ -2930,7 +2983,10 @@ fn real_box_virtualizes_rename_and_directory_delete_with_driver() {
         ),
         "ok"
     );
-    run_probe(format!("write \"{}\" \"vdir-content\"", vdir.join("inside.txt").display()));
+    run_probe(format!(
+        "write \"{}\" \"vdir-content\"",
+        vdir.join("inside.txt").display()
+    ));
     let virt_for_dir = host.join("virt-for-dir.txt");
     run_probe(format!(
         "write \"{}\" \"virt-dir-rename-content\"",
@@ -3084,12 +3140,19 @@ fn real_box_virtualizes_delete_recreate_and_replace_semantics_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
     let list_sandbox = |path: &Path, out_name: &str| -> String {
@@ -3130,7 +3193,10 @@ fn real_box_virtualizes_delete_recreate_and_replace_semantics_with_driver() {
     assert_eq!(std::fs::read_to_string(&recreate).unwrap(), "host-old");
     let listing = list_sandbox(&host, "list-after-recreate-file.txt");
     assert_eq!(
-        listing.lines().filter(|name| *name == "recreate.txt").count(),
+        listing
+            .lines()
+            .filter(|name| *name == "recreate.txt")
+            .count(),
         1,
         "{listing}"
     );
@@ -3167,9 +3233,16 @@ fn real_box_virtualizes_delete_recreate_and_replace_semantics_with_driver() {
     let virt_child = recreated_dir.join("virt-child.txt");
     run_probe(format!("write \"{}\" \"virt-child\"", virt_child.display()));
     let dir_listing = list_sandbox(&recreated_dir, "list-recreated-dir.txt");
-    assert_eq!(dir_listing.lines().collect::<Vec<_>>(), vec!["virt-child.txt"]);
+    assert_eq!(
+        dir_listing.lines().collect::<Vec<_>>(),
+        vec!["virt-child.txt"]
+    );
     assert!(
-        read_sandbox(&recreated_dir.join("host-child.txt"), "read-hidden-child.txt").is_none(),
+        read_sandbox(
+            &recreated_dir.join("host-child.txt"),
+            "read-hidden-child.txt"
+        )
+        .is_none(),
         "host child of a recreated directory must stay hidden"
     );
     assert_eq!(
@@ -3216,7 +3289,10 @@ fn real_box_virtualizes_delete_recreate_and_replace_semantics_with_driver() {
     assert!(t_rel.join("src2.txt").exists());
     let listing = list_sandbox(&host, "list-after-replace.txt");
     assert_eq!(
-        listing.lines().filter(|name| *name == "target2.txt").count(),
+        listing
+            .lines()
+            .filter(|name| *name == "target2.txt")
+            .count(),
         1,
         "{listing}"
     );
@@ -3260,9 +3336,16 @@ fn real_box_virtualizes_delete_recreate_and_replace_semantics_with_driver() {
         ),
         "rename-dir-over-dir.txt",
     );
-    assert_ne!(result, "ok", "directory must not replace existing directory");
+    assert_ne!(
+        result, "ok",
+        "directory must not replace existing directory"
+    );
     assert_eq!(
-        read_sandbox(&replace_dir_src.join("src.txt"), "read-dir-over-dir-src.txt").as_deref(),
+        read_sandbox(
+            &replace_dir_src.join("src.txt"),
+            "read-dir-over-dir-src.txt"
+        )
+        .as_deref(),
         Some("dir-src")
     );
     assert_eq!(
@@ -3357,7 +3440,10 @@ fn real_box_virtualizes_rename_copyup_merge_semantics_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let delete_file = |path: &Path, out_name: &str| -> String {
         let out = profile.join(out_name);
@@ -3367,12 +3453,19 @@ fn real_box_virtualizes_rename_copyup_merge_semantics_with_driver() {
             path.display(),
             out.display()
         ));
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
     let list_sandbox = |path: &Path, out_name: &str| -> String {
@@ -3386,26 +3479,40 @@ fn real_box_virtualizes_rename_copyup_merge_semantics_with_driver() {
         )
     };
 
-    assert_eq!(delete_file(&src.join("deleted.txt"), "del-deleted.txt"), "GONE");
+    assert_eq!(
+        delete_file(&src.join("deleted.txt"), "del-deleted.txt"),
+        "GONE"
+    );
     run_probe(format!(
         "write \"{}\" \"sandbox-override\"",
         src.join("override.txt").display()
     ));
-    assert_eq!(delete_file(&sub.join("gone.txt"), "del-sub-gone.txt"), "GONE");
+    assert_eq!(
+        delete_file(&sub.join("gone.txt"), "del-sub-gone.txt"),
+        "GONE"
+    );
     run_probe(format!(
         "write \"{}\" \"sandbox-sub-over\"",
         sub.join("over.txt").display()
     ));
     assert_eq!(
         action(
-            format!("rmdir \"{}\" \"{}\"", recreated.display(), profile.join("rmdir-recreated.txt").display()),
+            format!(
+                "rmdir \"{}\" \"{}\"",
+                recreated.display(),
+                profile.join("rmdir-recreated.txt").display()
+            ),
             "rmdir-recreated.txt"
         ),
         "ok"
     );
     assert_eq!(
         action(
-            format!("mkdir \"{}\" \"{}\"", recreated.display(), profile.join("mkdir-recreated.txt").display()),
+            format!(
+                "mkdir \"{}\" \"{}\"",
+                recreated.display(),
+                profile.join("mkdir-recreated.txt").display()
+            ),
             "mkdir-recreated.txt"
         ),
         "ok"
@@ -3439,7 +3546,10 @@ fn real_box_virtualizes_rename_copyup_merge_semantics_with_driver() {
     );
     assert_eq!(result, "ok", "directory rename should succeed");
 
-    assert_eq!(std::fs::read_to_string(src.join("keep.txt")).unwrap(), "host-keep");
+    assert_eq!(
+        std::fs::read_to_string(src.join("keep.txt")).unwrap(),
+        "host-keep"
+    );
     assert_eq!(
         std::fs::read_to_string(src.join("deleted.txt")).unwrap(),
         "host-deleted"
@@ -3471,15 +3581,27 @@ fn real_box_virtualizes_rename_copyup_merge_semantics_with_driver() {
         Some("sandbox-override")
     );
     assert_eq!(
-        read_sandbox(&dst.join("sub").join("normal.txt"), "read-copyup-sub-normal.txt").as_deref(),
+        read_sandbox(
+            &dst.join("sub").join("normal.txt"),
+            "read-copyup-sub-normal.txt"
+        )
+        .as_deref(),
         Some("host-sub-normal")
     );
     assert!(
-        read_sandbox(&dst.join("sub").join("gone.txt"), "read-copyup-sub-gone.txt").is_none(),
+        read_sandbox(
+            &dst.join("sub").join("gone.txt"),
+            "read-copyup-sub-gone.txt"
+        )
+        .is_none(),
         "nested tombstoned child must not be copied up"
     );
     assert_eq!(
-        read_sandbox(&dst.join("sub").join("over.txt"), "read-copyup-sub-over.txt").as_deref(),
+        read_sandbox(
+            &dst.join("sub").join("over.txt"),
+            "read-copyup-sub-over.txt"
+        )
+        .as_deref(),
         Some("sandbox-sub-over")
     );
     assert_eq!(
@@ -3635,7 +3757,10 @@ fn real_box_blocks_reparse_and_hardlink_escapes_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let result = action(
         format!(
@@ -3646,7 +3771,10 @@ fn real_box_blocks_reparse_and_hardlink_escapes_with_driver() {
         ),
         "junction-result.txt",
     );
-    assert_eq!(result, "ok", "sandbox account must be able to create a junction inside its profile");
+    assert_eq!(
+        result, "ok",
+        "sandbox account must be able to create a junction inside its profile"
+    );
     let meta = std::fs::symlink_metadata(&junction).unwrap();
     assert!(
         meta.file_attributes() & 0x400 != 0,
@@ -3655,7 +3783,11 @@ fn real_box_blocks_reparse_and_hardlink_escapes_with_driver() {
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -3722,7 +3854,10 @@ fn real_box_blocks_reparse_and_hardlink_escapes_with_driver() {
         ),
         "vjunction-result.txt",
     );
-    assert_eq!(result, "ok", "sandbox must be able to place a reparse point in its virtual store");
+    assert_eq!(
+        result, "ok",
+        "sandbox must be able to place a reparse point in its virtual store"
+    );
     run_probe(format!(
         "write \"{}\" \"escaped-through-virtual-junction\"",
         logical.join("portal").join("escaped.txt").display()
@@ -3826,12 +3961,19 @@ fn real_box_restores_file_after_non_deleting_delete_open_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
     let list_sandbox = |path: &Path, out_name: &str| -> String {
@@ -3907,7 +4049,9 @@ fn real_box_copies_up_existing_host_file_on_open_write_with_driver() {
         },
         ..Policy::default()
     };
-    let rec = api.create_box("virt-write-copyup-os-test", &policy).unwrap();
+    let rec = api
+        .create_box("virt-write-copyup-os-test", &policy)
+        .unwrap();
     let mut guard = BoxGuard::new(&api, rec.id.clone());
     let sid = lookup_account_sid(rec.id.as_str()).unwrap();
 
@@ -3957,12 +4101,19 @@ fn real_box_copies_up_existing_host_file_on_open_write_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -3974,7 +4125,10 @@ fn real_box_copies_up_existing_host_file_on_open_write_with_driver() {
         ),
         "open-write-result.txt",
     );
-    assert_eq!(result, "ok", "opening an existing host file for write must copy it up");
+    assert_eq!(
+        result, "ok",
+        "opening an existing host file for write must copy it up"
+    );
     assert_eq!(
         read_sandbox(&edit, "read-open-write.txt").as_deref(),
         Some("sandbox-edit")
@@ -4078,7 +4232,10 @@ fn real_box_preserves_file_timestamps_on_rename_copyup_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
 
     let moved = host.join("moved.txt");
@@ -4188,12 +4345,19 @@ fn real_box_virtualizes_ads_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -4207,10 +4371,7 @@ fn real_box_virtualizes_ads_with_driver() {
         "ads-new-result.txt",
     );
     assert_eq!(result, "ok");
-    assert!(
-        !new_ads.exists(),
-        "ADS write must not reach host"
-    );
+    assert!(!new_ads.exists(), "ADS write must not reach host");
     assert_eq!(std::fs::read_to_string(&base).unwrap(), "host-base");
     assert_eq!(
         read_sandbox(&base, "read-base-after-ads.txt").as_deref(),
@@ -4329,12 +4490,19 @@ fn real_box_virtualizes_memory_mapped_writes_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -4430,12 +4598,19 @@ fn real_box_allows_profile_hardlinks_but_blocks_host_links_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -4459,7 +4634,10 @@ fn real_box_allows_profile_hardlinks_but_blocks_host_links_with_driver() {
         ),
         "profile-link-result.txt",
     );
-    assert_eq!(result, "ok", "hardlinks inside the box profile must be allowed");
+    assert_eq!(
+        result, "ok",
+        "hardlinks inside the box profile must be allowed"
+    );
     assert_eq!(
         read_sandbox(&profile_dst, "read-link-dst.txt").as_deref(),
         Some("linked-original")
@@ -4490,7 +4668,10 @@ fn real_box_allows_profile_hardlinks_but_blocks_host_links_with_driver() {
         ),
         "host-link-result.txt",
     );
-    assert_ne!(result, "ok", "hardlink to host file outside profile must be rejected");
+    assert_ne!(
+        result, "ok",
+        "hardlink to host file outside profile must be rejected"
+    );
     assert!(!host_link.exists());
     assert_eq!(std::fs::read_to_string(&host_file).unwrap(), "host-secret");
 
@@ -4504,7 +4685,10 @@ fn real_box_allows_profile_hardlinks_but_blocks_host_links_with_driver() {
         ),
         "outside-link-result.txt",
     );
-    assert_ne!(result, "ok", "hardlink into host path outside profile must be rejected");
+    assert_ne!(
+        result, "ok",
+        "hardlink into host path outside profile must be rejected"
+    );
     assert!(!outside_link.exists());
 
     println!("SUMMARY|real-box-hardlink-profile|ok");
@@ -4530,7 +4714,9 @@ fn real_box_keeps_host_file_visible_while_uncommitted_delete_handle_open_with_dr
         },
         ..Policy::default()
     };
-    let rec = api.create_box("virt-delete-window-os-test", &policy).unwrap();
+    let rec = api
+        .create_box("virt-delete-window-os-test", &policy)
+        .unwrap();
     let mut guard = BoxGuard::new(&api, rec.id.clone());
     let sid = lookup_account_sid(rec.id.as_str()).unwrap();
 
@@ -4579,12 +4765,19 @@ fn real_box_keeps_host_file_visible_while_uncommitted_delete_handle_open_with_dr
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -4675,12 +4868,19 @@ fn real_box_fails_closed_transactional_file_creates_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -4787,12 +4987,19 @@ fn real_box_does_not_confuse_host_marker_name_with_directory_tombstone_with_driv
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -4901,12 +5108,19 @@ fn real_box_preserves_host_content_when_writing_during_uncommitted_delete_window
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -5002,12 +5216,19 @@ fn real_box_keeps_host_directory_listing_visible_during_uncommitted_delete_open_
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -5109,7 +5330,10 @@ fn real_box_virtualizes_sparse_files_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
 
     let target = host.join("sparse.bin");
@@ -5160,7 +5384,9 @@ fn real_box_preserves_sparse_host_file_content_and_attribute_on_copyup_with_driv
         },
         ..Policy::default()
     };
-    let rec = api.create_box("virt-sparse-copyup-os-test", &policy).unwrap();
+    let rec = api
+        .create_box("virt-sparse-copyup-os-test", &policy)
+        .unwrap();
     let mut guard = BoxGuard::new(&api, rec.id.clone());
     let sid = lookup_account_sid(rec.id.as_str()).unwrap();
 
@@ -5220,7 +5446,10 @@ fn real_box_preserves_sparse_host_file_content_and_attribute_on_copyup_with_driv
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
 
     assert_eq!(
@@ -5348,12 +5577,19 @@ fn real_box_virtualizes_cross_volume_host_paths_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -5649,20 +5885,24 @@ fn real_box_isolates_concurrent_multibox_virtual_writes_with_driver() {
         read_in(&rec_b.id, &profile_b, &persist, "b-persist.txt").as_deref(),
         Some("B")
     );
-    assert!(read_in(
-        &rec_a.id,
-        &profile_a,
-        &host.join("only-B.txt"),
-        "a-only-b.txt"
-    )
-    .is_none());
-    assert!(read_in(
-        &rec_b.id,
-        &profile_b,
-        &host.join("only-A.txt"),
-        "b-only-a.txt"
-    )
-    .is_none());
+    assert!(
+        read_in(
+            &rec_a.id,
+            &profile_a,
+            &host.join("only-B.txt"),
+            "a-only-b.txt"
+        )
+        .is_none()
+    );
+    assert!(
+        read_in(
+            &rec_b.id,
+            &profile_b,
+            &host.join("only-A.txt"),
+            "b-only-a.txt"
+        )
+        .is_none()
+    );
     assert_eq!(
         read_in(&rec_a.id, &profile_a, &host_file, "a-host.txt").as_deref(),
         Some("host-base")
@@ -5750,12 +5990,19 @@ fn real_box_virtualizes_oplock_level2_on_redirected_file_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -5799,7 +6046,9 @@ fn real_box_virtualizes_legacy_oplock_levels_with_ack_with_driver() {
         },
         ..Policy::default()
     };
-    let rec = api.create_box("virt-oplock-legacy-os-test", &policy).unwrap();
+    let rec = api
+        .create_box("virt-oplock-legacy-os-test", &policy)
+        .unwrap();
     let mut guard = BoxGuard::new(&api, rec.id.clone());
     let sid = lookup_account_sid(rec.id.as_str()).unwrap();
 
@@ -5848,7 +6097,10 @@ fn real_box_virtualizes_legacy_oplock_levels_with_ack_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
 
     for level in ["l1", "batch", "filter"] {
@@ -5951,12 +6203,19 @@ fn real_box_preserves_hidden_and_system_attributes_on_copyup_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -6003,9 +6262,13 @@ fn network_policy_isolates_multibox_icmp_under_concurrent_updates_with_driver() 
         &tmp.0,
         Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
     );
-    let rec_a = api.create_box("os-test-icmp-a", &Policy::default()).unwrap();
+    let rec_a = api
+        .create_box("os-test-icmp-a", &Policy::default())
+        .unwrap();
     let mut guard_a = BoxGuard::new(&api, rec_a.id.clone());
-    let rec_b = api.create_box("os-test-icmp-b", &Policy::default()).unwrap();
+    let rec_b = api
+        .create_box("os-test-icmp-b", &Policy::default())
+        .unwrap();
     let mut guard_b = BoxGuard::new(&api, rec_b.id.clone());
     let sid_a = lookup_account_sid(rec_a.id.as_str()).unwrap();
     let sid_b = lookup_account_sid(rec_b.id.as_str()).unwrap();
@@ -6055,8 +6318,10 @@ fn network_policy_isolates_multibox_icmp_under_concurrent_updates_with_driver() 
     let ping = |id: &BoxId, profile: &Path, out_name: &str, target: &str| -> bool {
         let result_path = profile.join(out_name);
         let _ = std::fs::remove_file(&result_path);
-        let spec = StartSpec::new(&probe_exe)
-            .args(format!("ping-v4 \"{target}\" \"{}\"", result_path.display()));
+        let spec = StartSpec::new(&probe_exe).args(format!(
+            "ping-v4 \"{target}\" \"{}\"",
+            result_path.display()
+        ));
         api.start_session(id, &spec).unwrap().wait();
         std::fs::read_to_string(&result_path)
             .map(|text| text.trim() == "ok")
@@ -6213,8 +6478,14 @@ fn real_box_isolates_concurrent_multibox_registry_virtualization_with_driver() {
             .trim()
             .to_string()
     };
-    assert_eq!(read_reg(&rec_a.id, &profile_a, "Persist", "a-persist.txt"), "A");
-    assert_eq!(read_reg(&rec_b.id, &profile_b, "Persist", "b-persist.txt"), "B");
+    assert_eq!(
+        read_reg(&rec_a.id, &profile_a, "Persist", "a-persist.txt"),
+        "A"
+    );
+    assert_eq!(
+        read_reg(&rec_b.id, &profile_b, "Persist", "b-persist.txt"),
+        "B"
+    );
     assert_eq!(read_reg(&rec_a.id, &profile_a, "Only-A", "a-only.txt"), "A");
     assert_eq!(read_reg(&rec_b.id, &profile_b, "Only-B", "b-only.txt"), "B");
     assert!(read_reg(&rec_a.id, &profile_a, "Only-B", "a-cross.txt").starts_with("err="));
@@ -6286,7 +6557,10 @@ fn real_box_copies_host_dacl_on_copyup_and_grants_sandbox_access_with_driver() {
         .status()
         .unwrap();
     assert!(status.success());
-    let host_sddl_before = std::fs::read_to_string(&setup_out).unwrap().trim().to_string();
+    let host_sddl_before = std::fs::read_to_string(&setup_out)
+        .unwrap()
+        .trim()
+        .to_string();
     assert!(
         host_sddl_before.contains("D:") && host_sddl_before.contains(&sid),
         "host SDDL: {host_sddl_before}"
@@ -6323,12 +6597,19 @@ fn real_box_copies_host_dacl_on_copyup_and_grants_sandbox_access_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -6465,12 +6746,19 @@ fn real_box_handles_long_paths_traversal_and_soak_with_driver() {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
         run_probe(args);
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let read_sandbox = |path: &Path, out_name: &str| -> Option<String> {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        run_probe(format!("read-to \"{}\" \"{}\"", path.display(), out.display()));
+        run_probe(format!(
+            "read-to \"{}\" \"{}\"",
+            path.display(),
+            out.display()
+        ));
         std::fs::read_to_string(&out).ok()
     };
 
@@ -6489,7 +6777,11 @@ fn real_box_handles_long_paths_traversal_and_soak_with_driver() {
     assert!(long_len > 400, "long path result: {long_result}");
     assert_eq!(std::fs::read_dir(&host).unwrap().count(), 1);
 
-    let traversal = format!(r"{}\..\isobox-virt-pathsoak-{}-outside\outside.txt", host.display(), std::process::id());
+    let traversal = format!(
+        r"{}\..\isobox-virt-pathsoak-{}-outside\outside.txt",
+        host.display(),
+        std::process::id()
+    );
     assert_eq!(
         action(
             format!(
@@ -6505,7 +6797,10 @@ fn real_box_handles_long_paths_traversal_and_soak_with_driver() {
         read_sandbox(&outside_file, "traversal-read.txt").as_deref(),
         Some("TRAVERSED")
     );
-    assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside-original");
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).unwrap(),
+        "outside-original"
+    );
 
     let soak = action(
         format!(
@@ -6535,9 +6830,13 @@ fn network_policy_multibox_icmp_stress_with_firewall_coexist_with_driver() {
         &tmp.0,
         Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
     );
-    let rec_a = api.create_box("os-test-icmp-stress-a", &Policy::default()).unwrap();
+    let rec_a = api
+        .create_box("os-test-icmp-stress-a", &Policy::default())
+        .unwrap();
     let mut guard_a = BoxGuard::new(&api, rec_a.id.clone());
-    let rec_b = api.create_box("os-test-icmp-stress-b", &Policy::default()).unwrap();
+    let rec_b = api
+        .create_box("os-test-icmp-stress-b", &Policy::default())
+        .unwrap();
     let mut guard_b = BoxGuard::new(&api, rec_b.id.clone());
     let sid_a = lookup_account_sid(rec_a.id.as_str()).unwrap();
     let sid_b = lookup_account_sid(rec_b.id.as_str()).unwrap();
@@ -6604,8 +6903,16 @@ fn network_policy_multibox_icmp_stress_with_firewall_coexist_with_driver() {
     };
     let allow_policy = Policy::default();
     for round in 0..6 {
-        let a_policy = if round % 2 == 0 { &deny_policy } else { &allow_policy };
-        let b_policy = if round % 2 == 0 { &allow_policy } else { &deny_policy };
+        let a_policy = if round % 2 == 0 {
+            &deny_policy
+        } else {
+            &allow_policy
+        };
+        let b_policy = if round % 2 == 0 {
+            &allow_policy
+        } else {
+            &deny_policy
+        };
         std::thread::scope(|scope| {
             let update_a = scope.spawn(|| {
                 for _ in 0..3 {
@@ -6662,7 +6969,9 @@ fn raw_non_echo_icmp_queries_are_denied_for_standard_sandbox_with_driver() {
         &tmp.0,
         Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
     );
-    let rec = api.create_box("os-test-icmp-raw", &Policy::default()).unwrap();
+    let rec = api
+        .create_box("os-test-icmp-raw", &Policy::default())
+        .unwrap();
     let mut guard = BoxGuard::new(&api, rec.id.clone());
     let sid = lookup_account_sid(rec.id.as_str()).unwrap();
 
@@ -6699,7 +7008,10 @@ fn raw_non_echo_icmp_queries_are_denied_for_standard_sandbox_with_driver() {
             out.display()
         ));
         api.start_session(&rec.id, &spec).unwrap().wait();
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let deny_policy = Policy {
         network: NetworkPolicy {
@@ -6834,7 +7146,10 @@ fn real_box_file_rules_and_audit_details_with_driver() {
         let _ = std::fs::remove_file(&out);
         let spec = StartSpec::new(&probe_exe).args(args);
         api.start_session(&rec.id, &spec).unwrap().wait();
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let details_after = |id: &BoxId| -> Vec<isobox::AuditDetailRecord> {
         api.query_audit_details(id, 0).unwrap().records
@@ -6857,8 +7172,7 @@ fn real_box_file_rules_and_audit_details_with_driver() {
     let block_rec = records
         .iter()
         .find(|r| {
-            r.result == AuditResult::Blocked
-                && r.path.to_ascii_lowercase().ends_with("blocked.txt")
+            r.result == AuditResult::Blocked && r.path.to_ascii_lowercase().ends_with("blocked.txt")
         })
         .unwrap_or_else(|| panic!("missing blocked audit record: {records:?}"));
     assert_eq!(block_rec.rule_index, Some(0));
@@ -6872,7 +7186,10 @@ fn real_box_file_rules_and_audit_details_with_driver() {
         ),
         "isolate-out.txt",
     );
-    assert_eq!(isolate_result, "ok", "isolate rule must permit virtual write");
+    assert_eq!(
+        isolate_result, "ok",
+        "isolate rule must permit virtual write"
+    );
     assert_eq!(
         std::fs::read_to_string(&isolated).unwrap(),
         "host-isolated",
@@ -6885,9 +7202,11 @@ fn real_box_file_rules_and_audit_details_with_driver() {
         "isolated write must land in virtual layer: {}",
         v_isolated.display()
     );
-    assert!(std::fs::read_to_string(&v_isolated)
-        .unwrap()
-        .starts_with("sandbox-isolated"));
+    assert!(
+        std::fs::read_to_string(&v_isolated)
+            .unwrap()
+            .starts_with("sandbox-isolated")
+    );
     let records = details_after(&rec.id);
     let isolate_rec = records
         .iter()
@@ -6924,8 +7243,7 @@ fn real_box_file_rules_and_audit_details_with_driver() {
     let allow_rec = records
         .iter()
         .find(|r| {
-            r.result == AuditResult::Allowed
-                && r.path.to_ascii_lowercase().ends_with("allowed.txt")
+            r.result == AuditResult::Allowed && r.path.to_ascii_lowercase().ends_with("allowed.txt")
         })
         .unwrap_or_else(|| panic!("missing allowed audit record: {records:?}"));
     assert_eq!(allow_rec.rule_index, Some(2));
@@ -7024,12 +7342,13 @@ fn real_box_icmp_rules_and_audit_details_with_driver() {
     let ping = |mode: &str, target: &str, out_name: &str| -> String {
         let out = profile.join(out_name);
         let _ = std::fs::remove_file(&out);
-        let spec = StartSpec::new(&probe_exe).args(format!(
-            "{mode} \"{target}\" \"{}\"",
-            out.display()
-        ));
+        let spec =
+            StartSpec::new(&probe_exe).args(format!("{mode} \"{target}\" \"{}\"", out.display()));
         api.start_session(&rec.id, &spec).unwrap().wait();
-        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     };
     let details_after = |id: &BoxId| -> Vec<isobox::AuditDetailRecord> {
         api.query_audit_details(id, 0).unwrap().records
@@ -7059,7 +7378,10 @@ fn real_box_icmp_rules_and_audit_details_with_driver() {
     assert_eq!(block_rec.rule_index, Some(1));
 
     let block_v6 = ping("ping-v6", "::1", "icmp-block-v6.txt");
-    assert_eq!(block_v6, "blocked", "IPv6 explicit block rule must deny ping");
+    assert_eq!(
+        block_v6, "blocked",
+        "IPv6 explicit block rule must deny ping"
+    );
     let records = details_after(&rec.id);
     let block_v6_rec = records
         .iter()
@@ -7213,8 +7535,24 @@ fn real_box_registry_rules_and_value_hiding_with_driver() {
     let _key_guard = RegKeyGuard(key_dos.clone());
     for args in [
         vec!["add", key_dos.as_str(), "/ve", "/d", "host-default", "/f"],
-        vec!["add", key_dos.as_str(), "/v", "Blocked", "/d", "host-blocked", "/f"],
-        vec!["add", key_dos.as_str(), "/v", "Visible", "/d", "host-visible", "/f"],
+        vec![
+            "add",
+            key_dos.as_str(),
+            "/v",
+            "Blocked",
+            "/d",
+            "host-blocked",
+            "/f",
+        ],
+        vec![
+            "add",
+            key_dos.as_str(),
+            "/v",
+            "Visible",
+            "/d",
+            "host-visible",
+            "/f",
+        ],
     ] {
         let out = std::process::Command::new("reg.exe")
             .args(&args)
@@ -7311,8 +7649,7 @@ fn real_box_registry_rules_and_value_hiding_with_driver() {
     let value_block = records
         .iter()
         .find(|r| {
-            r.result == AuditResult::Blocked
-                && r.path.to_ascii_lowercase().ends_with("\\blocked")
+            r.result == AuditResult::Blocked && r.path.to_ascii_lowercase().ends_with("\\blocked")
         })
         .unwrap_or_else(|| panic!("missing blocked value audit: {records:?}"));
     assert_eq!(value_block.rule_index, Some(0));
@@ -7326,8 +7663,7 @@ fn real_box_registry_rules_and_value_hiding_with_driver() {
     let value_isolate = records
         .iter()
         .find(|r| {
-            r.result == AuditResult::Isolated
-                && r.path.to_ascii_lowercase().contains("(default)")
+            r.result == AuditResult::Isolated && r.path.to_ascii_lowercase().contains("(default)")
         })
         .unwrap_or_else(|| panic!("missing isolated default value audit: {records:?}"));
     assert_eq!(value_isolate.rule_index, Some(1));
