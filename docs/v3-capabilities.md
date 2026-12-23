@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件/注册表规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络出站/入站规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络出站/入站规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -54,7 +54,11 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `DiffLayer`（`profile`/`virtual`）、`DiffChange`（`added`/`modified`/`removed`）、`DiffEntry`、`DiffSummary`、`SnapshotDiff`、`RestorePlan`；
   - 新增 `snapshot::diff_snapshot_to_current`、`snapshot::diff_snapshots`、`snapshot::plan_restore` 及 `Isobox::diff_snapshot_to_current`、`diff_snapshots`、`preview_restore`；
   - 文件差异按内容（流式字节比较）和大小识别新增/修改/删除，覆盖 profile 与虚拟层；恢复计划以 `current -> snapshot` 方向给出待恢复/删除文件、计数、字节与预计释放空间；
-  - 当前仅覆盖文件层，注册表 hive 的结构化键值差异、差异分页/过滤、恢复时自动创建快照与运行中终止/冻结进程尚未实现；实际回滚仍使用现有 `restore_snapshot`。
+  - 当前仅覆盖文件层，注册表 hive 的结构化键值差异、差异分页/过滤与真正在线一致恢复尚未实现；恢复执行选项见下一项，实际回滚仍使用现有 `restore_snapshot`。
+- **V3-20（基础，恢复执行与活动会话处理）**：已实现 `RestoreOptions` / `RestoreOutcome` 与 `Isobox::restore_snapshot_with_plan`：
+  - `preserve_current_snapshot` 在恢复前自动创建 `pre-restore-<unix_ms>[-n]` 快照，并在 `SnapshotInfo.kind` 标记为 `pre-restore`，发布 `SnapshotCreated`/`BoxRestored` 事件；目标快照不存在时先返回 `Snapshot(NotFound)`，不会创建无用的 pre-restore 快照；
+  - `terminate_active_session` 开启时，如果本 `Isobox` 实例注册了该盒的活动会话，通过其 Job Object 终止整棵进程树、等待活动进程归零与 BoxLock 释放，再执行 profile+virtual 原子交换；未开启时返回 `SessionActive`；由外部进程/未知持有者持有的锁仍返回 `SessionActive`（不跨进程终止）；返回 `RestoreOutcome { restored_snapshot, pre_restore_snapshot, terminated_session_id }`；
+  - 尚未实现：恢复前冻结而不是终止、恢复进度与取消（V3-10）、VSS/在线一致性、恢复前自动快照命名/保留策略联动以及恢复时终止后的规则/策略回滚（盒策略与规则存储仍保留当前配置）；`restore_snapshot` 原有行为保持兼容。
 - **V3-22（基础）/ V3-23（文件/注册表规则基础）**：已实现有序文件与注册表规则模型、应用可注入存储、wire 协议与驱动执行：
   - 新增 `RuleSet` / `FileRule` / `RuleAction`（`block`/`isolate`/`allow`）/ `RuleAccess`（`read`/`write`/`delete`/`any`）与 JSON schema（`rules.rs`）；规则按声明顺序匹配，支持进程名 glob 与大小写不敏感路径 glob（`*` 不跨目录、`**` 跨目录）；
   - 新增 `RuleStore` 抽象、默认 `FileRuleStore`（`<box_dir>/rules.json`）以及 `Isobox::with_rule_store(...)`、`box_rules` / `set_box_rules`；应用可注入自己的持久存储；规则保存前展开 `%ENV%`、规范化路径并校验绝对 `<drive>:\` 路径与进程名；

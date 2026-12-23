@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audit::AuditError;
 use crate::box_lock::{BoxLock, BoxLockError};
@@ -21,8 +21,8 @@ use crate::net_rules::{
     FileNetworkRuleStore, NetworkRuleError, NetworkRuleSet, NetworkRuleStore,
 };
 use crate::persistence::{
-    BoxMetaStore, BoxMetadata, FileBoxMetaStore, IsoboxStores, SnapshotInfo, SnapshotMetaError,
-    SnapshotMetaStore,
+    BoxMetaStore, BoxMetadata, FileBoxMetaStore, IsoboxStores, SnapshotInfo, SnapshotKind,
+    SnapshotMetaError, SnapshotMetaStore,
 };
 use crate::platform::env::{
     encode_env_block, host_env, merge_env, sandbox_identity_env, sandbox_profile_env,
@@ -42,7 +42,9 @@ use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
 };
-use crate::snapshot::{self, ExportArea, RestorePlan, SnapshotDiff, SnapshotError};
+use crate::snapshot::{
+    self, ExportArea, RestoreOptions, RestoreOutcome, RestorePlan, SnapshotDiff, SnapshotError,
+};
 use crate::store::{BoxRecord, Store, StoreError};
 
 /// What to launch inside a box.
@@ -899,14 +901,26 @@ impl Isobox {
     pub fn create_snapshot(&self, id: &BoxId, name: &str) -> Result<(), IsoboxError> {
         let layout = self.store.layout();
         let _lock = acquire_exclusive(layout, id)?;
+        self.create_snapshot_locked(layout, id, name, SnapshotKind::Manual)?;
+        Ok(())
+    }
+
+    fn create_snapshot_locked(
+        &self,
+        layout: &Layout,
+        id: &BoxId,
+        name: &str,
+        kind: SnapshotKind,
+    ) -> Result<SnapshotInfo, IsoboxError> {
         snapshot::create(layout, id, name)?;
-        let info = match snapshot::inspect(layout, id, name) {
+        let mut info = match snapshot::inspect(layout, id, name) {
             Ok(info) => info,
             Err(e) => {
                 let _ = snapshot::delete(layout, id, name);
                 return Err(e.into());
             }
         };
+        info.kind = kind;
         if let Err(e) = self.snapshot_store.put(id, &info) {
             let _ = snapshot::delete(layout, id, name);
             return Err(IsoboxError::Persistence(e));
@@ -915,7 +929,26 @@ impl Isobox {
             box_id: id.clone(),
             name: name.to_owned(),
         });
-        Ok(())
+        Ok(info)
+    }
+
+    fn unique_pre_restore_name(&self, layout: &Layout, id: &BoxId) -> Result<String, IsoboxError> {
+        let base = format!("pre-restore-{}", runtime::now_ms());
+        for suffix in 0..1000u32 {
+            let name = if suffix == 0 {
+                base.clone()
+            } else {
+                format!("{base}-{suffix}")
+            };
+            let dir = layout.snapshot_dir(id, &name)?;
+            let virtual_dir = layout.snapshot_virtual_dir(id, &name)?;
+            if !dir.exists() && !virtual_dir.exists() {
+                return Ok(name);
+            }
+        }
+        Err(IsoboxError::InvalidStart(
+            "unable to allocate a unique pre-restore snapshot name".to_string(),
+        ))
     }
 
     pub fn list_snapshots(&self, id: &BoxId) -> Result<Vec<String>, IsoboxError> {
@@ -983,6 +1016,80 @@ impl Isobox {
             snapshot: Some(name.to_owned()),
         });
         Ok(())
+    }
+
+    /// Execute a restore with explicit active-session handling and optional
+    /// automatic pre-restore snapshot capture.
+    pub fn restore_snapshot_with_plan(
+        &self,
+        id: &BoxId,
+        name: &str,
+        options: &RestoreOptions,
+    ) -> Result<RestoreOutcome, IsoboxError> {
+        self.store.get(id)?;
+        let layout = self.store.layout();
+        let _control = self
+            .session_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = self.sessions.get(id);
+        let mut terminated_session_id = None;
+        let lock = if let Some(session) = active {
+            if !options.terminate_active_session {
+                return Err(IsoboxError::SessionActive(id.clone()));
+            }
+            let job = self
+                .sessions
+                .job(id)
+                .ok_or_else(|| IsoboxError::SessionActive(id.clone()))?;
+            job.terminate()?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while job.active_processes().unwrap_or(0) > 0 {
+                if Instant::now() >= deadline {
+                    return Err(IsoboxError::ProcessControl(
+                        id.clone(),
+                        "session process tree did not stop".to_string(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            loop {
+                match acquire_exclusive(layout, id) {
+                    Ok(lock) => {
+                        terminated_session_id = Some(session.session_id);
+                        break lock;
+                    }
+                    Err(IsoboxError::SessionActive(_)) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            acquire_exclusive(layout, id)?
+        };
+        let target = layout.snapshot_dir(id, name)?;
+        if !target.is_dir() {
+            return Err(SnapshotError::NotFound(target).into());
+        }
+        let pre_restore_snapshot = if options.preserve_current_snapshot {
+            let pre_name = self.unique_pre_restore_name(layout, id)?;
+            self.create_snapshot_locked(layout, id, &pre_name, SnapshotKind::PreRestore)?;
+            Some(pre_name)
+        } else {
+            None
+        };
+        snapshot::restore(layout, id, name)?;
+        self.hub.publish(EventKind::BoxRestored {
+            box_id: id.clone(),
+            snapshot: Some(name.to_owned()),
+        });
+        drop(lock);
+        Ok(RestoreOutcome {
+            restored_snapshot: name.to_owned(),
+            pre_restore_snapshot,
+            terminated_session_id,
+        })
     }
 
     pub fn reset_data(&self, id: &BoxId) -> Result<(), IsoboxError> {
@@ -1498,6 +1605,12 @@ impl From<SnapshotError> for IsoboxError {
     }
 }
 
+impl From<crate::layout::SnapshotNameError> for IsoboxError {
+    fn from(e: crate::layout::SnapshotNameError) -> Self {
+        IsoboxError::Snapshot(SnapshotError::InvalidName(e))
+    }
+}
+
 impl From<BoxLockError> for IsoboxError {
     fn from(e: BoxLockError) -> Self {
         IsoboxError::Lock(e)
@@ -1803,6 +1916,88 @@ mod freeze_tests {
 
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod restore_plan_tests {
+    use super::*;
+    use crate::helper::HelperError;
+    use crate::platform::job::Job;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+
+    struct NoopHelper;
+
+    impl HelperClient for NoopHelper {
+        fn execute(&self, _command: HelperCommand) -> Result<(), HelperError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn restore_terminates_registered_session_when_requested() {
+        let root = std::env::temp_dir().join(format!("isobox-restore-api-{}", BoxId::generate()));
+        std::fs::create_dir_all(&root).unwrap();
+        let api = Isobox::with_helper(&root, Arc::new(NoopHelper));
+        let rec = api.store().create("A", &Policy::default()).unwrap();
+        let layout = api.store().layout();
+        let profile = layout.profile_dir(&rec.id);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("a.txt"), "v1").unwrap();
+        api.create_snapshot(&rec.id, "base").unwrap();
+        std::fs::write(profile.join("a.txt"), "v2").unwrap();
+
+        let job = Arc::new(Job::new().unwrap());
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        job.assign_process(child.as_raw_handle()).unwrap();
+        let pid = child.id();
+        api.sessions.register(
+            SessionInfo {
+                box_id: rec.id.clone(),
+                session_id: 7,
+                root_pid: pid,
+                started_at_ms: 1,
+                exe_path: root.clone(),
+                state: SessionState::Running,
+            },
+            job,
+        );
+
+        let err = api
+            .restore_snapshot_with_plan(&rec.id, "base", &RestoreOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, IsoboxError::SessionActive(_)), "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(profile.join("a.txt")).unwrap(),
+            "v2"
+        );
+
+        let outcome = api
+            .restore_snapshot_with_plan(
+                &rec.id,
+                "base",
+                &RestoreOptions {
+                    preserve_current_snapshot: true,
+                    terminate_active_session: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.terminated_session_id, Some(7));
+        assert_eq!(outcome.restored_snapshot, "base");
+        assert!(outcome.pre_restore_snapshot.is_some());
+        assert_eq!(
+            std::fs::read_to_string(profile.join("a.txt")).unwrap(),
+            "v1"
+        );
+        let _ = child.wait();
+        api.sessions.unregister(&rec.id, 7);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

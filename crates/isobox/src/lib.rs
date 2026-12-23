@@ -70,6 +70,7 @@ pub use signature::{
     ProcessSignature, SignatureError, SignatureStatus, verify_process_signature, verify_signature,
 };
 pub use snapshot::{
-    DiffChange, DiffEntry, DiffLayer, DiffSummary, ExportArea, RestorePlan, SnapshotDiff,
+    DiffChange, DiffEntry, DiffLayer, DiffSummary, ExportArea, RestoreOptions, RestoreOutcome,
+    RestorePlan, SnapshotDiff,
 };
 pub use store::{BoxRecord, Store, StoreError};

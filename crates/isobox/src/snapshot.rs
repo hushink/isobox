@@ -423,6 +423,23 @@ pub struct RestorePlan {
     pub bytes_to_restore: u64,
 }
 
+/// Options for executing a restore while handling the current box state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RestoreOptions {
+    /// Capture current profile/virtual data as a `pre-restore` snapshot first.
+    pub preserve_current_snapshot: bool,
+    /// Terminate an active session owned by this library before restoring.
+    pub terminate_active_session: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreOutcome {
+    pub restored_snapshot: String,
+    pub pre_restore_snapshot: Option<String>,
+    pub terminated_session_id: Option<u64>,
+}
+
 struct FileEntry {
     path: PathBuf,
     full_path: PathBuf,
