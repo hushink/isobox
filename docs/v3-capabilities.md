@@ -112,7 +112,8 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `IcmpRuleSet` / `IcmpRule`（`enabled`、`action` 复用 `NetworkRuleAction`、可选 `icmp_type` / `icmp_code`、可选远端 `cidr`）与 serde JSON 契约；`icmp_code` 需要 `icmp_type`，最多 256 条；`RuleStore` 增加默认 `get_icmp_rules`/`put_icmp_rules`（兼容现有存储），`FileRuleStore` 持久化 `<box_dir>/icmp_rules.json`，新增 `Isobox::box_icmp_rules` / `set_box_icmp_rules`；
   - 会话启动要求 `virtualization.files = true` + `virtualize`，物化 `icmp_rules.json`；helper 在 `ApplyVirtualizationPolicy` 中通过新 IOCTL `0x0022A030` 下发（wire version 1：box_id、SID、规则数及每条 enabled/action/type or `u32::MAX`/code or `u32::MAX`/family/prefix/16 字节地址），无效 SID、规则超限或编码非法时拒绝；
   - 驱动 WFP callout 维护按 SID 的显式规则表，在外发 Transport V4/V6 分类中按规则顺序匹配类型（字段 4）、码（字段 5）、远端地址与启用状态；命中 allow 放行、命中 block 阻断，未命中或无显式规则时回退既有基础 `ICMP_POLICIES`（含既有 echo 主题判定）；`REMOVE_BOX` 与卸载清理规则表；
-  - 尚未实现：ICMP 入站规则、类型段/码段范围、规则命中审计与持久化、驱动能力位宣告以及真实提权 WFP/VM 运行验证；显式规则下发依赖 helper 应用文件虚拟化策略。
+  - 显式规则命中与基础 ICMP 策略拒绝写入 V3-27 审计 ring（`access=any`、`rule_index` 为显式规则索引或默认策略 `None`、`path` 形如 `icmp:8:0->203.0.113.9` / `icmp6:128:0->2001:db8::1`、`process` 为当前进程短映像名）；显式 allow 命中记 allowed，显式 block 与基础策略拒绝记 blocked，基础策略默认放行不记录；
+  - 尚未实现：ICMP 入站规则、类型段/码段范围、ICMP 规则独立稳定 ID、审计持久化与真实提权 WFP/VM 运行验证；显式规则下发依赖 helper 应用文件虚拟化策略。
 - **V3-32（基础，DNS 管控）**：已实现按盒 DNS 出站管控（明文 DNS 与可选 DoT）：
   - 新增 `DnsPolicy` / `DnsPolicyMode`（`allow-all`/`deny-all`/`allow-list`）、`servers`（最多 32 个，拒绝未指定/多播/广播地址）、`block_dot` 与校验/serde JSON；新增 `DnsPolicyStore` 抽象、默认 `FileDnsPolicyStore`（`<box_dir>/dns_policy.json`），`Isobox::with_dns_policy_store` 可注入存储，`box_dns_policy` / `set_box_dns_policy` 读写策略；
   - `netplan::plan_dns_policy_filters` 生成 WFP 过滤规则：`allow-list`/`deny-all` 阻断 TCP/UDP 53，`block_dot` 时阻断 TCP 853；`allow-list` 按服务器 IP 放行 TCP/UDP 53 及可选 TCP 853。权重位于普通网络规则允许之上、显式网络规则阻断之下，保证 DNS 锁定生效且显式阻断仍优先；
@@ -311,7 +312,7 @@ v3 不引入 UI 框架、HTTP 服务、Tauri 命令、ChakraUI 或本地化资�
 以下能力缺少数据源或安全边界，放在应用层只能是绕过库的脆弱实现，不能作为正式能力：
 
 - **文件/注册表/剪贴板/进程规则执行**：驱动已支持有序文件、注册表与进程创建规则执行（V3-23 基础）；剪贴板规则执行仍缺失，用户态 hook 或独立服务无法可靠约束不可信沙盒进程。
-- **拦截审计日志、规则命中和时间线**：文件/注册表规则命中及默认隔离/拒绝决策审计通道（V3-27 基础）已实现，审计详情 v2 已回传文件隔离重定向目标与文件/注册表规则稳定 ID；网络决策、精确字节数仍未回传，持久查询/时间线/导出也尚未实现，应用层无法自行补齐这些内核事实。
+- **拦截审计日志、规则命中和时间线**：文件/注册表规则命中及默认隔离/拒绝决策审计通道（V3-27 基础）已实现，审计详情 v2 已回传文件隔离重定向目标与文件/注册表规则稳定 ID，显式/基础 ICMP 决策也已写入审计 ring；TCP/UDP 过滤规则网络决策、精确字节数仍未回传，持久查询/时间线/导出也尚未实现，应用层无法自行补齐这些内核事实。
 - **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：显式出站端口/协议/CIDR/精确域名与阻断优先、显式入站协议/本地端口范围/CIDR 规则已实现（V3-31 基础），按 IP/端口的 DNS 锁定已实现（V3-32 基础），本地 SOCKS5 代理与 WFP fail-closed 直连阻断已实现（V3-32 基础），活动连接列表已实现（V3-33 基础）；出站端口范围、通配域名、进程作用域、透明 WFP connect redirect、上游代理/认证、DoH 识别、吞吐/阻断统计、历史桶与连接事件仍缺失，应用自建 WFP/代理会与库的策略和安全边界分离。
 - **Ask 权限询问、进程签名校验、系统调用规则**：进程签名（嵌入式 + catalog）验签基础（V3-35）已在库中实现；Ask 权限询问与系统调用规则仍需内核/驱动与用户态的同步决策通道，签名条件接入驱动/WFP 规则也需后续联动，应用层无法自行拦截并等待用户响应。
 - **运行中会话冻结、整盒进程控制、非提权驱动状态查询**：单进程 `terminate_process`/`suspend_process`/`resume_process`、`freeze_box`/`unfreeze_box` 与只读 `driver_status` 已在库/helper 中实现；整棵 Job 树的原子挂起仍通过 helper 批量调用完成，Job 句柄本身不暴露，应用直接 `OpenProcess`/访问控制设备仍受权限限制并带来 PID 复用风险。

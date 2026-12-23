@@ -197,19 +197,23 @@ impl IcmpPolicyTable {
         })
     }
 
-    fn permit_for_sid(&self, sid: &[u8], remote: &[u8]) -> bool {
-        self.locked(|items| match items
-            .iter()
-            .find(|p| p.sid_size == sid.len() && &p.sid[..p.sid_size] == sid)
-        {
-            None => true,
-            Some(p) => icmp::icmp_permit(
-                &IcmpPolicy {
-                    mode: p.mode,
-                    cidrs: &p.cidrs,
-                },
-                remote,
-            ),
+    fn policy_decision_for_sid(&self, sid: &[u8], remote: &[u8]) -> Option<([u8; 32], bool)> {
+        self.locked(|items| {
+            items
+                .iter()
+                .find(|p| p.sid_size == sid.len() && &p.sid[..p.sid_size] == sid)
+                .map(|p| {
+                    (
+                        p.box_id,
+                        icmp::icmp_permit(
+                            &IcmpPolicy {
+                                mode: p.mode,
+                                cidrs: &p.cidrs,
+                            },
+                            remote,
+                        ),
+                    )
+                })
         })
     }
 
@@ -222,6 +226,7 @@ static ICMP_POLICIES: IcmpPolicyTable = IcmpPolicyTable::new();
 
 struct CompiledIcmpRule {
     enabled: bool,
+    index: u32,
     action: u32,
     icmp_type: Option<u8>,
     icmp_code: Option<u8>,
@@ -312,12 +317,13 @@ pub unsafe fn set_icmp_rules_from_wire(buf: &[u8]) -> NTSTATUS {
     box_id.copy_from_slice(view.box_id);
     let mut rules = Vec::with_capacity(view.rule_count as usize);
     let mut cursor = view.rules;
-    for _ in 0..view.rule_count {
+    for index in 0..view.rule_count {
         let Some(rule) = icmp_rules::next_icmp_rule(&mut cursor) else {
             return STATUS_INVALID_PARAMETER;
         };
         rules.push(CompiledIcmpRule {
             enabled: rule.enabled == 1,
+            index,
             action: rule.action,
             icmp_type: rule.icmp_type,
             icmp_code: rule.icmp_code,
@@ -941,9 +947,33 @@ unsafe fn classify_common(
                     icmp_code,
                     &remote[..remote_len],
                 ) {
-                    if rule.action == icmp_rules::ICMP_RULE_ACTION_BLOCK {
+                    let blocked = rule.action == icmp_rules::ICMP_RULE_ACTION_BLOCK;
+                    if blocked {
                         out.actionType = FWP_ACTION_BLOCK;
                         out.rights &= !FWPS_RIGHT_ACTION_WRITE;
+                    }
+                    if super::audit_configured(&rule_set.box_id) {
+                        if let Some(path) = icmp_rules::audit_path(
+                            is_v6,
+                            icmp_type,
+                            icmp_code,
+                            &remote[..remote_len],
+                        ) {
+                            let process = unsafe { super::current_process_image_name() };
+                            super::record_audit(
+                                &rule_set.box_id,
+                                current_pid as u32,
+                                &process,
+                                &path,
+                                if blocked {
+                                    audit::AUDIT_RESULT_BLOCKED
+                                } else {
+                                    audit::AUDIT_RESULT_ALLOWED
+                                },
+                                rules::RULE_ACCESS_ANY,
+                                rule.index,
+                            );
+                        }
                     }
                     return;
                 }
@@ -958,10 +988,29 @@ unsafe fn classify_common(
     if !subject {
         return;
     }
-    let permit = ICMP_POLICIES.permit_for_sid(&sid_buf[..sid_len], &remote[..remote_len]);
-    if !permit {
-        out.actionType = FWP_ACTION_BLOCK;
-        out.rights &= !FWPS_RIGHT_ACTION_WRITE;
+    if let Some((box_id, permit)) =
+        ICMP_POLICIES.policy_decision_for_sid(&sid_buf[..sid_len], &remote[..remote_len])
+    {
+        if !permit {
+            out.actionType = FWP_ACTION_BLOCK;
+            out.rights &= !FWPS_RIGHT_ACTION_WRITE;
+            if super::audit_configured(&box_id) {
+                if let Some(path) =
+                    icmp_rules::audit_path(is_v6, icmp_type, icmp_code, &remote[..remote_len])
+                {
+                    let process = unsafe { super::current_process_image_name() };
+                    super::record_audit(
+                        &box_id,
+                        current_pid as u32,
+                        &process,
+                        &path,
+                        audit::AUDIT_RESULT_BLOCKED,
+                        rules::RULE_ACCESS_ANY,
+                        u32::MAX,
+                    );
+                }
+            }
+        }
     }
 }
 

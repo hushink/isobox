@@ -1,5 +1,9 @@
 //! ICMP type/code/remote rule wire format and callout matching.
 
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write;
+
 use crate::icmp::{cidr_matches, Cidr};
 use crate::wire::{read_string, read_u32, valid_box_id};
 
@@ -131,6 +135,73 @@ pub fn parse_box_icmp_rules(buf: &[u8]) -> Option<BoxIcmpRulesView<'_>> {
         rules: &buf[rules_start..],
         rule_count,
     })
+}
+
+fn push_ipv6(out: &mut String, bytes: &[u8]) {
+    let mut groups = [0u16; 8];
+    for (index, group) in groups.iter_mut().enumerate() {
+        *group = u16::from_be_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
+    }
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut i = 0usize;
+    while i < 8 {
+        if groups[i] == 0 {
+            let start = i;
+            while i < 8 && groups[i] == 0 {
+                i += 1;
+            }
+            let len = i - start;
+            if len > best_len {
+                best_len = len;
+                best_start = start;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let mut i = 0usize;
+    let mut need_colon = false;
+    while i < 8 {
+        if best_len >= 2 && i == best_start {
+            out.push_str("::");
+            i += best_len;
+            need_colon = false;
+            continue;
+        }
+        if need_colon {
+            out.push(':');
+        }
+        let _ = write!(out, "{:x}", groups[i]);
+        need_colon = true;
+        i += 1;
+    }
+}
+
+/// Formats a network audit target such as `icmp:8:0->203.0.113.9`.
+pub fn audit_path(
+    is_v6: bool,
+    icmp_type: u8,
+    icmp_code: Option<u8>,
+    remote: &[u8],
+) -> Option<Vec<u16>> {
+    let expected = if is_v6 { 16 } else { 4 };
+    if remote.len() != expected {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str(if is_v6 { "icmp6:" } else { "icmp:" });
+    let _ = write!(out, "{icmp_type}");
+    if let Some(code) = icmp_code {
+        let _ = write!(out, ":{code}");
+    }
+    out.push_str("->");
+    if is_v6 {
+        push_ipv6(&mut out, remote);
+    } else {
+        let _ = write!(out, "{}.{}.{}.{}", remote[0], remote[1], remote[2], remote[3]);
+    }
+    Some(out.encode_utf16().collect())
 }
 
 pub fn icmp_rule_matches(
