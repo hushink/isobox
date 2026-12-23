@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件/注册表规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络规则基础、V3-32 DNS 管控基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件/注册表规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -79,12 +79,17 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 权重语义：基础 `NetworkPolicy` block=1、permit=10；`AllowList` 模式默认出站阻断=15、规则允许=20、规则显式阻断=30，因此显式阻断优先于规则允许和基础允许，规则允许可覆盖基础阻断；`Extend` 模式不添加默认阻断，仅叠加显式规则；
   - 新增 `NetworkRuleStore` 抽象、默认 `FileNetworkRuleStore`（`<box_dir>/network_rules.json`）以及 `Isobox::with_network_rule_store` / `with_rule_and_network_stores`、`box_network_rules` / `set_box_network_rules`；规则在 `start_session` 冻结，并在基础网络策略下发后通过 helper 独立 `--network-rules` 模式（`NetworkRulesRequest`）应用到 WFP；基础 `ApplyNetworkPolicy` 与 `DeleteBox` 会同步清理该盒的显式规则过滤器（独立 display name `<box_id>#network-rules`）；
   - `netplan::plan_network_rule_filters` 将端口/协议/CIDR/解析后的域名 IP 编译为 WFP 条件（协议、远端端口、地址掩码、账户 SID）；helper 在提权下解析精确域名并写入过滤器，失败时回滚本次新增并返回错误；
-  - 尚未实现：端口范围、通配域名、进程作用域、Inbound 高级规则、ICMP 高级规则、强制 SOCKS5 代理、DNS 防泄漏（端口/IP 级基础见 V3-32）、连接/吞吐遥测、网络规则审计事件与真实提权 WFP/VM 运行验证；域名在应用规则时静态解析为 IP，DNS 变化需重新启动会话应用。
+  - 尚未实现：端口范围、通配域名、进程作用域、Inbound 高级规则、ICMP 高级规则、透明强制代理（本地 SOCKS5 与 fail-closed 直连阻断基础见 V3-32）、DNS 防泄漏（端口/IP 级基础见 V3-32）、连接/吞吐遥测、网络规则审计事件与真实提权 WFP/VM 运行验证；域名在应用规则时静态解析为 IP，DNS 变化需重新启动会话应用。
 - **V3-32（基础，DNS 管控）**：已实现按盒 DNS 出站管控（明文 DNS 与可选 DoT）：
   - 新增 `DnsPolicy` / `DnsPolicyMode`（`allow-all`/`deny-all`/`allow-list`）、`servers`（最多 32 个，拒绝未指定/多播/广播地址）、`block_dot` 与校验/serde JSON；新增 `DnsPolicyStore` 抽象、默认 `FileDnsPolicyStore`（`<box_dir>/dns_policy.json`），`Isobox::with_dns_policy_store` 可注入存储，`box_dns_policy` / `set_box_dns_policy` 读写策略；
   - `netplan::plan_dns_policy_filters` 生成 WFP 过滤规则：`allow-list`/`deny-all` 阻断 TCP/UDP 53，`block_dot` 时阻断 TCP 853；`allow-list` 按服务器 IP 放行 TCP/UDP 53 及可选 TCP 853。权重位于普通网络规则允许之上、显式网络规则阻断之下，保证 DNS 锁定生效且显式阻断仍优先；
   - helper 新增独立 `--dns-policy` 模式与 `DnsPolicyRequest`（保持既有 helper 协议兼容）；`start_session` 冻结并在基础策略/网络规则之后下发；基础 `ApplyNetworkPolicy` 与 `DeleteBox` 同步清理 `<box_id>#dns-policy` 过滤器；下发失败时回滚本次新增；
   - 尚未实现：强制 SOCKS5 代理与 WFP connect redirect、经 443 的 DoH 识别/阻断、DNS 查询内容审计、策略冻结期间 resolver 动态变化处理（修改策略需下一次会话生效）与真实提权 WFP/VM 运行验证；当前仅按目标 IP/端口阻断，不能识别隧道化的 DNS。
+- **V3-32（基础，本地强制 SOCKS5 代理）**：已实现每盒本地 SOCKS5 代理与 WFP fail-closed 直连阻断：
+  - 新增 `ProxyPolicy` / `ProxyPolicyMode`（`direct`/`local-socks5`）、`DEFAULT_PROXY_PORT=10808`、`ProxyPolicyError`、`ProxyPolicyStore` 与默认 `FileProxyPolicyStore`（`<box_dir>/proxy_policy.json`）；`Isobox::with_proxy_policy_store` 可注入存储，`box_proxy_policy` / `set_box_proxy_policy` 读写策略；端口 0 表示会话绑定临时回环端口；
+  - 新增 `Socks5Proxy` 回环 SOCKS5 CONNECT 服务（无认证，支持 IPv4/IPv6/域名目标，域名由主机侧解析），`proxy_env_vars` 生成 `ALL_PROXY`/`all_proxy`/`ISOBOX_PROXY=socks5h://127.0.0.1:<port>`，`ProxyStats`/`ProxyInfo` 记录活动/累计连接与上下行字节；`Isobox::proxy_status` 查询活动会话代理统计；`start_session` 绑定代理、将实际端口写入会话环境（覆盖策略 env 中的代理变量），会话结束时随会话注册表释放监听；
+  - `netplan::plan_proxy_policy_filters` 生成 WFP 过滤规则：outbound 全阻断权重 28（高于基础/DNS/规则允许），仅放行 TCP 到 `127.0.0.1:<proxy_port>` 权重 29（低于显式网络规则阻断 30）；helper 新增 `--proxy-policy` 模式与 `ProxyPolicyRequest`，基础策略/`DeleteBox` 清理 `<box_id>#proxy-policy` 过滤器；客户端忽略代理变量直连会被 WFP 拒绝，无法静默绕过；
+  - 尚未实现：内核 WFP connect redirect（不依赖应用读取代理环境变量的透明重定向）、上游代理/认证、UDP ASSOCIATE、HTTP CONNECT/DoH 识别、代理延迟/健康检查、活动流在会话结束时的强制中断（依赖对端关闭/沙盒进程终止）与真实提权 WFP/VM 运行验证；当前“强制”语义是代理环境变量 + WFP 阻断直连的 fail-closed 模式，不理解代理配置的应用会连接失败而不是被透明代理。
 - **V3-33（基础，活动连接列表）**：已实现按会话查询活动 TCP/UDP 连接：
   - 新增 `ConnectionProtocol`、`TcpConnectionState`、`ConnectionInfo`（serde JSON 契约）及 `platform::net::list_connections_for_pids`；通过 Windows IP Helper `GetExtendedTcpTable`/`GetExtendedUdpTable` 读取 IPv4/IPv6 owner-PID 表，按活跃会话 Job Object 的 PID 集合过滤并稳定排序；
   - `Isobox::list_connections(box_id)` 要求盒存在活跃会话（否则 `SessionNotActive`）；TCP Listen 无远端地址/端口，UDP 无远端与状态；地址与端口由系统表字节序转换为主机顺序；`platform::net::list_connections_for_pids` 可独立按 PID 集合查询；
@@ -273,7 +278,7 @@ v3 不引入 UI 框架、HTTP 服务、Tauri 命令、ChakraUI 或本地化资�
 
 - **文件/注册表/剪贴板/进程规则执行**：驱动已支持有序文件、注册表与进程创建规则执行（V3-23 基础）；剪贴板规则执行仍缺失，用户态 hook 或独立服务无法可靠约束不可信沙盒进程。
 - **拦截审计日志、规则命中和时间线**：文件/注册表规则命中及默认隔离/拒绝决策审计通道（V3-27 基础）已实现；重定向目标、网络决策、命中规则 ID 与精确字节数仍未回传，持久查询/时间线/导出也尚未实现，应用层无法自行补齐这些内核事实。
-- **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：显式出站端口/协议/CIDR/精确域名与阻断优先已实现（V3-31 基础），按 IP/端口的 DNS 锁定已实现（V3-32 基础），活动连接列表已实现（V3-33 基础）；端口范围、通配域名、进程作用域、强制 SOCKS5 代理/重定向、DoH 识别、吞吐/阻断统计、历史桶与连接事件仍缺失，应用自建 WFP/代理会与库的策略和安全边界分离。
+- **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：显式出站端口/协议/CIDR/精确域名与阻断优先已实现（V3-31 基础），按 IP/端口的 DNS 锁定已实现（V3-32 基础），本地 SOCKS5 代理与 WFP fail-closed 直连阻断已实现（V3-32 基础），活动连接列表已实现（V3-33 基础）；端口范围、通配域名、进程作用域、透明 WFP connect redirect、上游代理/认证、DoH 识别、吞吐/阻断统计、历史桶与连接事件仍缺失，应用自建 WFP/代理会与库的策略和安全边界分离。
 - **Ask 权限询问、进程签名校验、系统调用规则**：进程签名（嵌入式 + catalog）验签基础（V3-35）已在库中实现；Ask 权限询问与系统调用规则仍需内核/驱动与用户态的同步决策通道，签名条件接入驱动/WFP 规则也需后续联动，应用层无法自行拦截并等待用户响应。
 - **运行中会话冻结、整盒进程控制、非提权驱动状态查询**：单进程 `terminate_process`/`suspend_process`/`resume_process`、`freeze_box`/`unfreeze_box` 与只读 `driver_status` 已在库/helper 中实现；整棵 Job 树的原子挂起仍通过 helper 批量调用完成，Job 句柄本身不暴露，应用直接 `OpenProcess`/访问控制设备仍受权限限制并带来 PID 复用风险。
 - **运行中/自动快照、回滚时冻结/终止进程**：现有快照/恢复/重置要求无活动会话，且没有与驱动协同的一致点或 VSS/冻结机制；应用不能安全替换正在使用的 profile 和虚拟层。

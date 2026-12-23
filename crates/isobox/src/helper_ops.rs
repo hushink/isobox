@@ -70,8 +70,9 @@ use crate::id::BoxId;
 use crate::net_rules::NetworkRuleSet;
 use crate::netplan::{
     FilterRule, IcmpPlan, RemoteAddr, plan_dns_policy_filters, plan_icmp_policy,
-    plan_network_filters_resolved, plan_network_rule_filters,
+    plan_network_filters_resolved, plan_network_rule_filters, plan_proxy_policy_filters,
 };
+use crate::proxy::ProxyPolicy;
 use crate::platform::pipe::token_user_sid_string;
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::policy::{MappingAccess, NetworkPolicy};
@@ -2335,6 +2336,42 @@ fn wfp_dns_filter_name(box_id: &BoxId) -> String {
     format!("{}#dns-policy", box_id.as_str())
 }
 
+/// Replaces the per-box forced proxy WFP filters: all outbound connects are
+/// blocked except TCP to the loopback proxy endpoint.
+pub fn apply_proxy_policy(box_id: &BoxId, policy: &ProxyPolicy) -> Result<(), String> {
+    policy.validate_for_apply().map_err(|e| e.to_string())?;
+    let sid_str = lookup_account_sid(box_id.as_str())?;
+    let engine = WfpEngine::open()?;
+    ensure_wfp_provider(&engine)?;
+    let proxy_name = wfp_proxy_filter_name(box_id);
+    let mut name_w = to_wide(&proxy_name);
+    let result = (|| -> Result<(), String> {
+        delete_wfp_filters_named(&engine, &proxy_name)?;
+        let filters = plan_proxy_policy_filters(policy);
+        if filters.is_empty() {
+            return Ok(());
+        }
+        let sid_sd = OwnedSd::for_sid(&sid_str)?;
+        let sd_size = unsafe { GetSecurityDescriptorLength(sid_sd.0) };
+        let mut sd_blob = FWP_BYTE_BLOB {
+            size: sd_size,
+            data: sid_sd.0.0 as *mut u8,
+        };
+        for filter in &filters {
+            add_wfp_filter(&engine, &mut name_w, filter, &mut sd_blob)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = delete_wfp_filters_named(&engine, &proxy_name);
+    }
+    result
+}
+
+fn wfp_proxy_filter_name(box_id: &BoxId) -> String {
+    format!("{}#proxy-policy", box_id.as_str())
+}
+
 fn apply_driver_icmp_policy(
     box_id: &BoxId,
     sid: &str,
@@ -2469,7 +2506,8 @@ fn ensure_wfp_provider(engine: &WfpEngine) -> Result<(), String> {
 fn delete_wfp_filters_in_engine(engine: &WfpEngine, box_id: &BoxId) -> Result<(), String> {
     delete_wfp_filters_named(engine, box_id.as_str())?;
     delete_wfp_filters_named(engine, &wfp_rule_filter_name(box_id))?;
-    delete_wfp_filters_named(engine, &wfp_dns_filter_name(box_id))
+    delete_wfp_filters_named(engine, &wfp_dns_filter_name(box_id))?;
+    delete_wfp_filters_named(engine, &wfp_proxy_filter_name(box_id))
 }
 
 fn delete_wfp_filters_named(engine: &WfpEngine, target_name: &str) -> Result<(), String> {

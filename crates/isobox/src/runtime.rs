@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::BoxId;
 use crate::persistence::BoxMetadata;
 use crate::platform::job::Job;
+use crate::proxy::{ProxyInfo, Socks5Proxy};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -74,6 +75,7 @@ pub(crate) fn now_ms() -> u64 {
 struct ActiveSession {
     info: SessionInfo,
     job: Arc<Job>,
+    proxy: Option<Arc<Socks5Proxy>>,
 }
 
 /// In-memory registry of sessions started by this library instance. Sessions
@@ -89,9 +91,22 @@ impl SessionRegistry {
         Self::default()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn register(&self, info: SessionInfo, job: Arc<Job>) {
+        self.register_with_proxy(info, job, None);
+    }
+
+    pub(crate) fn register_with_proxy(
+        &self,
+        info: SessionInfo,
+        job: Arc<Job>,
+        proxy: Option<Arc<Socks5Proxy>>,
+    ) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(info.box_id.clone(), ActiveSession { info, job });
+        map.insert(
+            info.box_id.clone(),
+            ActiveSession { info, job, proxy },
+        );
     }
 
     pub(crate) fn unregister(&self, id: &BoxId, session_id: u64) {
@@ -131,6 +146,13 @@ impl SessionRegistry {
     pub(crate) fn job(&self, id: &BoxId) -> Option<Arc<Job>> {
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.get(id).map(|active| Arc::clone(&active.job))
+    }
+
+    pub(crate) fn proxy_info(&self, id: &BoxId) -> Option<ProxyInfo> {
+        let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(id)
+            .and_then(|active| active.proxy.as_ref())
+            .map(|proxy| proxy.info())
     }
 }
 

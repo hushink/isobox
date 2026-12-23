@@ -31,6 +31,10 @@ use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
 use crate::policy::{Policy, WriteStrategy};
 use crate::process_rules::{ProcessRuleError, ProcessRuleSet};
+use crate::proxy::{
+    FileProxyPolicyStore, ProxyError, ProxyInfo, ProxyPolicy, ProxyPolicyError, ProxyPolicyMode,
+    ProxyPolicyStore, Socks5Proxy,
+};
 use crate::registry::same_registry_key;
 use crate::registry_rules::{RegistryRuleError, RegistryRuleSet};
 use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
@@ -121,6 +125,7 @@ pub struct Isobox {
     rule_store: Arc<dyn RuleStore>,
     network_rule_store: Arc<dyn NetworkRuleStore>,
     dns_policy_store: Arc<dyn DnsPolicyStore>,
+    proxy_policy_store: Arc<dyn ProxyPolicyStore>,
     session_control: Mutex<()>,
     next_session_id: AtomicU64,
 }
@@ -177,6 +182,7 @@ impl Isobox {
         let rule_store = Arc::new(FileRuleStore::new(root.clone()));
         let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
         let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -184,6 +190,7 @@ impl Isobox {
             rule_store,
             network_rule_store,
             dns_policy_store,
+            proxy_policy_store,
         )
     }
 
@@ -198,6 +205,7 @@ impl Isobox {
         let stores = IsoboxStores::file_backed(root.clone());
         let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
         let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -205,6 +213,7 @@ impl Isobox {
             rule_store,
             network_rule_store,
             dns_policy_store,
+            proxy_policy_store,
         )
     }
 
@@ -219,6 +228,7 @@ impl Isobox {
         let stores = IsoboxStores::file_backed(root.clone());
         let rule_store = Arc::new(FileRuleStore::new(root.clone()));
         let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -226,6 +236,7 @@ impl Isobox {
             rule_store,
             network_rule_store,
             dns_policy_store,
+            proxy_policy_store,
         )
     }
 
@@ -239,6 +250,7 @@ impl Isobox {
         let root = root.into();
         let stores = IsoboxStores::file_backed(root.clone());
         let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -246,6 +258,7 @@ impl Isobox {
             rule_store,
             network_rule_store,
             dns_policy_store,
+            proxy_policy_store,
         )
     }
 
@@ -260,6 +273,7 @@ impl Isobox {
         let stores = IsoboxStores::file_backed(root.clone());
         let rule_store = Arc::new(FileRuleStore::new(root.clone()));
         let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
+        let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -267,6 +281,30 @@ impl Isobox {
             rule_store,
             network_rule_store,
             dns_policy_store,
+            proxy_policy_store,
+        )
+    }
+
+    /// Construct with an application-provided proxy policy store; other
+    /// persistence uses the default file-backed implementations.
+    pub fn with_proxy_policy_store(
+        root: impl Into<PathBuf>,
+        helper: Arc<dyn HelperClient>,
+        proxy_policy_store: Arc<dyn ProxyPolicyStore>,
+    ) -> Self {
+        let root = root.into();
+        let stores = IsoboxStores::file_backed(root.clone());
+        let rule_store = Arc::new(FileRuleStore::new(root.clone()));
+        let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
+        let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        Self::with_all_stores(
+            root,
+            helper,
+            stores,
+            rule_store,
+            network_rule_store,
+            dns_policy_store,
+            proxy_policy_store,
         )
     }
 
@@ -277,6 +315,7 @@ impl Isobox {
         rule_store: Arc<dyn RuleStore>,
         network_rule_store: Arc<dyn NetworkRuleStore>,
         dns_policy_store: Arc<dyn DnsPolicyStore>,
+        proxy_policy_store: Arc<dyn ProxyPolicyStore>,
     ) -> Self {
         Isobox {
             store: Store::new(root),
@@ -288,6 +327,7 @@ impl Isobox {
             rule_store,
             network_rule_store,
             dns_policy_store,
+            proxy_policy_store,
             session_control: Mutex::new(()),
             next_session_id: AtomicU64::new(0),
         }
@@ -461,6 +501,30 @@ impl Isobox {
         policy.validate().map_err(IsoboxError::DnsPolicy)?;
         self.dns_policy_store.put(id, policy)?;
         Ok(())
+    }
+
+    pub fn box_proxy_policy(&self, id: &BoxId) -> Result<ProxyPolicy, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.proxy_policy_store.get(id)?.unwrap_or_default())
+    }
+
+    /// Persist the box's forced-proxy policy; it is applied on the next
+    /// session start (a loopback SOCKS5 listener plus fail-closed WFP rules).
+    pub fn set_box_proxy_policy(
+        &self,
+        id: &BoxId,
+        policy: &ProxyPolicy,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        policy.validate().map_err(IsoboxError::ProxyPolicy)?;
+        self.proxy_policy_store.put(id, policy)?;
+        Ok(())
+    }
+
+    /// Live statistics for the active session's local SOCKS5 proxy, if any.
+    pub fn proxy_status(&self, id: &BoxId) -> Result<Option<ProxyInfo>, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.sessions.proxy_info(id))
     }
 
     pub fn subscribe(&self) -> Receiver<Event> {
@@ -774,6 +838,7 @@ impl Isobox {
         self.rule_store.remove_box(id)?;
         self.network_rule_store.remove_box(id)?;
         self.dns_policy_store.remove_box(id)?;
+        self.proxy_policy_store.remove_box(id)?;
         self.hub
             .publish(EventKind::BoxDeleted { box_id: id.clone() });
         Ok(())
@@ -997,6 +1062,8 @@ impl Isobox {
         network_rules.validate().map_err(IsoboxError::NetworkRules)?;
         let dns_policy = self.dns_policy_store.get(id)?.unwrap_or_default();
         dns_policy.validate().map_err(IsoboxError::DnsPolicy)?;
+        let proxy_policy = self.proxy_policy_store.get(id)?.unwrap_or_default();
+        proxy_policy.validate().map_err(IsoboxError::ProxyPolicy)?;
         let layout = self.store.layout();
         let lock = acquire_exclusive(layout, id)?;
         crate::rules::materialize_for_helper(&layout.box_dir(id), &rules)
@@ -1013,6 +1080,20 @@ impl Isobox {
             .ok_or_else(|| IsoboxError::MissingCredential(id.clone()))?;
         let password = String::from_utf8(crypto::unprotect_secret(&blob)?)
             .map_err(|_| IsoboxError::MissingCredential(id.clone()))?;
+
+        // Bind the loopback proxy before applying any helper policy so a bind
+        // failure aborts cleanly; the effective ephemeral port is what WFP and
+        // the session environment use.
+        let mut effective_proxy = if proxy_policy.mode == ProxyPolicyMode::LocalSocks5 {
+            let bound = Socks5Proxy::bind(proxy_policy.port).map_err(IsoboxError::Proxy)?;
+            let effective = ProxyPolicy {
+                mode: proxy_policy.mode,
+                port: bound.local_addr().port(),
+            };
+            Some((Arc::new(bound), effective))
+        } else {
+            None
+        };
 
         let mappings = effective_mappings(&policy, &spec.exe_path)?;
         let previous = self.store.mapping_grants(id)?;
@@ -1119,6 +1200,9 @@ impl Isobox {
         if !dns_policy.is_empty() {
             self.helper.apply_dns_policy(id, &dns_policy)?;
         }
+        if let Some((_, applied)) = &effective_proxy {
+            self.helper.apply_proxy_policy(id, applied)?;
+        }
         if let Some(message) = warning {
             self.hub.publish(EventKind::PolicyWarning {
                 box_id: id.clone(),
@@ -1127,13 +1211,19 @@ impl Isobox {
         }
 
         let profile_dir = layout.profile_dir(id);
+        let proxy_env = effective_proxy
+            .as_ref()
+            .map(|(proxy, _)| proxy.env_vars())
+            .unwrap_or_default();
         let env = merge_env(&[
             host_env(),
             sandbox_profile_env(&profile_dir),
             sandbox_identity_env(&profile_dir, id.as_str()),
             policy.env.clone(),
+            proxy_env,
         ]);
         let env_block = encode_env_block(&env);
+        let session_proxy = effective_proxy.take().map(|(proxy, _)| proxy);
 
         let job = Arc::new(Job::new()?);
         job.apply_limits(&JobLimits::from_policy(&policy))?;
@@ -1157,7 +1247,7 @@ impl Isobox {
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
         let pid = process.pid();
-        self.sessions.register(
+        self.sessions.register_with_proxy(
             SessionInfo {
                 box_id: id.clone(),
                 session_id,
@@ -1167,6 +1257,7 @@ impl Isobox {
                 state: SessionState::Running,
             },
             Arc::clone(&job),
+            session_proxy,
         );
         self.hub.publish(EventKind::SessionStarted {
             box_id: id.clone(),
@@ -1302,6 +1393,8 @@ pub enum IsoboxError {
     ProcessRules(ProcessRuleError),
     NetworkRules(NetworkRuleError),
     DnsPolicy(DnsPolicyError),
+    ProxyPolicy(ProxyPolicyError),
+    Proxy(ProxyError),
     Audit(AuditError),
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
@@ -1329,6 +1422,8 @@ impl fmt::Display for IsoboxError {
             IsoboxError::ProcessRules(e) => write!(f, "{e}"),
             IsoboxError::NetworkRules(e) => write!(f, "{e}"),
             IsoboxError::DnsPolicy(e) => write!(f, "{e}"),
+            IsoboxError::ProxyPolicy(e) => write!(f, "{e}"),
+            IsoboxError::Proxy(e) => write!(f, "{e}"),
             IsoboxError::Audit(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
@@ -1416,6 +1511,18 @@ impl From<NetworkRuleError> for IsoboxError {
 impl From<DnsPolicyError> for IsoboxError {
     fn from(e: DnsPolicyError) -> Self {
         IsoboxError::DnsPolicy(e)
+    }
+}
+
+impl From<ProxyPolicyError> for IsoboxError {
+    fn from(e: ProxyPolicyError) -> Self {
+        IsoboxError::ProxyPolicy(e)
+    }
+}
+
+impl From<ProxyError> for IsoboxError {
+    fn from(e: ProxyError) -> Self {
+        IsoboxError::Proxy(e)
     }
 }
 

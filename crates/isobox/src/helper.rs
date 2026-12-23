@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::dns_policy::DnsPolicy;
 use crate::id::BoxId;
 use crate::net_rules::NetworkRuleSet;
+use crate::proxy::ProxyPolicy;
 use crate::platform::PlatformError;
 use crate::policy::{Mapping, MappingAccess, NetworkPolicy, RegistryMapping, VirtualizationPolicy};
 
@@ -282,6 +283,44 @@ impl ProcessControlRequest {
 
     pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
         let req: ProcessControlRequest = serde_json::from_str(trim_line(line))?;
+        if req.v != HELPER_PROTOCOL_VERSION {
+            return Err(HelperProtocolError::UnsupportedVersion(req.v));
+        }
+        if !is_valid_nonce(&req.nonce) {
+            return Err(HelperProtocolError::InvalidNonce);
+        }
+        Ok(req)
+    }
+}
+
+/// Dedicated helper request for the per-box forced local proxy policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyPolicyRequest {
+    pub v: u32,
+    pub nonce: String,
+    pub box_id: BoxId,
+    pub policy: ProxyPolicy,
+}
+
+impl ProxyPolicyRequest {
+    pub fn new(nonce: String, box_id: BoxId, policy: ProxyPolicy) -> Self {
+        ProxyPolicyRequest {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce,
+            box_id,
+            policy,
+        }
+    }
+
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
+        let req: ProxyPolicyRequest = serde_json::from_str(trim_line(line))?;
         if req.v != HELPER_PROTOCOL_VERSION {
             return Err(HelperProtocolError::UnsupportedVersion(req.v));
         }
@@ -579,6 +618,17 @@ pub trait HelperClient: Send + Sync {
     ) -> Result<(), HelperError> {
         Err(HelperError::Rejected(
             "DNS policy is not supported by this helper client".to_string(),
+        ))
+    }
+
+    /// Replace the per-box forced local proxy filters (WFP) via the elevated helper.
+    fn apply_proxy_policy(
+        &self,
+        _box_id: &BoxId,
+        _policy: &ProxyPolicy,
+    ) -> Result<(), HelperError> {
+        Err(HelperError::Rejected(
+            "proxy policy is not supported by this helper client".to_string(),
         ))
     }
 

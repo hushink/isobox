@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use crate::dns_policy::{DnsPolicy, DnsPolicyMode};
 use crate::net_rules::{NetworkProtocol, NetworkRuleAction, NetworkRuleMode, NetworkRuleSet};
 use crate::policy::{Cidr, InboundPolicy, NetworkMode, NetworkPolicy};
+use crate::proxy::{ProxyPolicy, ProxyPolicyMode};
 
 const BLOCK_WEIGHT: u8 = 1;
 const PERMIT_WEIGHT: u8 = 10;
@@ -12,6 +13,8 @@ const RULE_DEFAULT_BLOCK_WEIGHT: u8 = 15;
 const RULE_PERMIT_WEIGHT: u8 = 20;
 const DNS_BLOCK_WEIGHT: u8 = 25;
 const DNS_ALLOW_WEIGHT: u8 = 27;
+const PROXY_BLOCK_WEIGHT: u8 = 28;
+const PROXY_ALLOW_WEIGHT: u8 = 29;
 const RULE_BLOCK_WEIGHT: u8 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +202,41 @@ pub fn plan_dns_policy_filters(policy: &DnsPolicy) -> Vec<FilterRule> {
             }
         }
     }
+    out
+}
+
+/// Plans fail-closed outbound WFP filters for a forced local SOCKS5 proxy:
+/// all outbound connects are blocked except TCP to the loopback proxy endpoint.
+/// The block weight sits above base/DNS/rule allows and the proxy permit sits
+/// below explicit rule blocks, so an explicit block still wins.
+pub fn plan_proxy_policy_filters(policy: &ProxyPolicy) -> Vec<FilterRule> {
+    if policy.mode != ProxyPolicyMode::LocalSocks5 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for ipv6 in [false, true] {
+        out.push(FilterRule {
+            ipv6,
+            inbound: false,
+            permit: false,
+            weight: PROXY_BLOCK_WEIGHT,
+            remote: None,
+            protocol: None,
+            remote_port: None,
+        });
+    }
+    out.push(FilterRule {
+        ipv6: false,
+        inbound: false,
+        permit: true,
+        weight: PROXY_ALLOW_WEIGHT,
+        remote: Some(RemoteAddr::V4 {
+            addr: u32::from(std::net::Ipv4Addr::LOCALHOST),
+            mask: u32::MAX,
+        }),
+        protocol: Some(6),
+        remote_port: Some(policy.port),
+    });
     out
 }
 
