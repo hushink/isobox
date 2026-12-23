@@ -85,6 +85,67 @@ void isobox_subscription_free(IsoboxSubscription* subscription);
 
 void isobox_string_free(char* value);
 
+/* v3 JSON/control extensions (UTF-8 JSON payloads). */
+char* isobox_capabilities_json(const IsoboxHandle* handle, char** error_message);
+char* isobox_box_summaries_json(const IsoboxHandle* handle, char** error_message);
+char* isobox_box_metadata_json(const IsoboxHandle* handle, const char* box_id,
+                               char** error_message);
+int32_t isobox_set_box_metadata_json(IsoboxHandle* handle, const char* box_id,
+                                     const char* metadata_json, char** error_message);
+char* isobox_box_storage_report_json(const IsoboxHandle* handle, const char* box_id,
+                                     char** error_message);
+char* isobox_storage_report_json(const IsoboxHandle* handle, char** error_message);
+char* isobox_virtual_layer_json(const IsoboxHandle* handle, const char* box_id,
+                                const char* query_json_or_null, char** error_message);
+char* isobox_list_snapshot_info_json(const IsoboxHandle* handle, const char* box_id,
+                                     char** error_message);
+char* isobox_list_sessions_json(const IsoboxHandle* handle, char** error_message);
+char* isobox_list_processes_json(const IsoboxHandle* handle, const char* box_id,
+                                 char** error_message);
+char* isobox_list_connections_json(const IsoboxHandle* handle, const char* box_id,
+                                   char** error_message);
+char* isobox_query_audit_log_json(const IsoboxHandle* handle, const char* box_id,
+                                  const char* query_json_or_null, char** error_message);
+char* isobox_sync_audit_json(const IsoboxHandle* handle, const char* box_id,
+                             char** error_message);
+int32_t isobox_export_audit_log(const IsoboxHandle* handle, const char* box_id,
+                                const char* query_json_or_null, const char* dest_utf8,
+                                char** error_message);
+char* isobox_simulate_rules_json(const IsoboxHandle* handle, const char* box_id,
+                                 const char* request_json, char** error_message);
+int32_t isobox_export_rule_pack(const IsoboxHandle* handle, const char* box_id,
+                                const char* dest_utf8, char** error_message);
+int32_t isobox_import_rule_pack(IsoboxHandle* handle, const char* box_id,
+                                const char* source_utf8, const char* mode_utf8,
+                                char** error_message);
+int32_t isobox_export_box_archive(const IsoboxHandle* handle, const char* box_id,
+                                  const char* dest_utf8, char** error_message);
+int32_t isobox_import_box_archive(IsoboxHandle* handle, const char* archive_utf8,
+                                  const char* display_name_or_null, char** out_box_id,
+                                  char** error_message);
+int32_t isobox_create_snapshot_online(IsoboxHandle* handle, const char* box_id,
+                                      const char* name, char** error_message);
+int32_t isobox_export_snapshot_archive(const IsoboxHandle* handle, const char* box_id,
+                                       const char* name, const char* dest_utf8,
+                                       char** error_message);
+int32_t isobox_import_snapshot_archive(const IsoboxHandle* handle, const char* box_id,
+                                       const char* archive_utf8, const char* name,
+                                       char** error_message);
+char* isobox_list_templates_json(const IsoboxHandle* handle, char** error_message);
+char* isobox_get_template_json(const IsoboxHandle* handle, const char* template_id,
+                               char** error_message);
+int32_t isobox_save_template_json(IsoboxHandle* handle, const char* template_json,
+                                  char** error_message);
+int32_t isobox_delete_template(IsoboxHandle* handle, const char* template_id,
+                               char** error_message);
+int32_t isobox_apply_template_to_box(IsoboxHandle* handle, const char* box_id,
+                                     const char* template_id, char** error_message);
+int32_t isobox_reset_box_to_template(IsoboxHandle* handle, const char* box_id,
+                                     char** error_message);
+int32_t isobox_create_box_from_template(IsoboxHandle* handle, const char* display_name,
+                                        const char* template_id, char** out_box_id,
+                                        char** error_message);
+
 #ifdef __cplusplus
 }
 #endif

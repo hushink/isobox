@@ -16,6 +16,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::api::{Isobox, SessionHandle, StartSpec};
 use crate::event::Event;
@@ -161,6 +162,24 @@ fn json_ptr<T: Serialize>(value: &T) -> Result<*mut c_char, String> {
         .map_err(|e| e.to_string())
 }
 
+unsafe fn parse_json_required<T: DeserializeOwned>(
+    value: *const c_char,
+    name: &str,
+) -> Result<T, String> {
+    let raw = unsafe { c_str(value, name) }?;
+    serde_json::from_str(raw).map_err(|e| format!("invalid {name} json: {e}"))
+}
+
+unsafe fn parse_json_optional<T: DeserializeOwned + Default>(
+    value: *const c_char,
+    name: &str,
+) -> Result<T, String> {
+    match unsafe { c_str_optional(value, name) }? {
+        None => Ok(T::default()),
+        Some(raw) => serde_json::from_str(raw).map_err(|e| format!("invalid {name} json: {e}")),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn isobox_open(
     root_utf8: *const c_char,
@@ -186,6 +205,462 @@ pub unsafe extern "C" fn isobox_close(handle: *mut IsoboxHandle) {
     if !handle.is_null() {
         unsafe { drop(Box::from_raw(handle)) };
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_capabilities_json(
+    handle: *const IsoboxHandle,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        json_ptr(&api.capabilities())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_box_summaries_json(
+    handle: *const IsoboxHandle,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let items = api.list_box_summaries().map_err(|e| e.to_string())?;
+        json_ptr(&items)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_box_metadata_json(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let meta = api.box_metadata(&id).map_err(|e| e.to_string())?;
+        json_ptr(&meta)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_set_box_metadata_json(
+    handle: *mut IsoboxHandle,
+    box_id: *const c_char,
+    metadata_json: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let meta: crate::persistence::BoxMetadata =
+            unsafe { parse_json_required(metadata_json, "metadata") }?;
+        api.set_box_metadata(&id, &meta).map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_box_storage_report_json(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let report = api.box_storage_report(&id).map_err(|e| e.to_string())?;
+        json_ptr(&report)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_storage_report_json(
+    handle: *const IsoboxHandle,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let report = api.storage_report().map_err(|e| e.to_string())?;
+        json_ptr(&report)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_virtual_layer_json(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    query_json_or_null: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let query: crate::virtual_layer::VirtualLayerQuery =
+            unsafe { parse_json_optional(query_json_or_null, "query") }?;
+        let page = api.virtual_layer(&id, &query).map_err(|e| e.to_string())?;
+        json_ptr(&page)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_list_snapshot_info_json(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let info = api.list_snapshot_info(&id).map_err(|e| e.to_string())?;
+        json_ptr(&info)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_list_sessions_json(
+    handle: *const IsoboxHandle,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        json_ptr(&api.list_sessions())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_list_processes_json(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let items = api.list_processes(&id).map_err(|e| e.to_string())?;
+        json_ptr(&items)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_list_connections_json(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let items = api.list_connections(&id).map_err(|e| e.to_string())?;
+        json_ptr(&items)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_query_audit_log_json(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    query_json_or_null: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let query: crate::audit_log::AuditLogQuery =
+            unsafe { parse_json_optional(query_json_or_null, "query") }?;
+        let page = api.query_audit_log(&id, &query).map_err(|e| e.to_string())?;
+        json_ptr(&page)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_sync_audit_json(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let outcome = api.sync_audit(&id).map_err(|e| e.to_string())?;
+        json_ptr(&outcome)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_export_audit_log(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    query_json_or_null: *const c_char,
+    dest_utf8: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let query: crate::audit_log::AuditLogQuery =
+            unsafe { parse_json_optional(query_json_or_null, "query") }?;
+        let dest = unsafe { c_str(dest_utf8, "dest_utf8") }?;
+        api.export_audit_log(&id, &query, Path::new(dest))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_simulate_rules_json(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    request_json: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let request: crate::rule_sim::SimulationRequest =
+            unsafe { parse_json_required(request_json, "request") }?;
+        let decision = api
+            .simulate_rules(&id, &request)
+            .map_err(|e| e.to_string())?;
+        json_ptr(&decision)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_export_rule_pack(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    dest_utf8: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let dest = unsafe { c_str(dest_utf8, "dest_utf8") }?;
+        api.export_rule_pack(&id, Path::new(dest))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_import_rule_pack(
+    handle: *mut IsoboxHandle,
+    box_id: *const c_char,
+    source_utf8: *const c_char,
+    mode_utf8: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let source = unsafe { c_str(source_utf8, "source_utf8") }?;
+        let mode = match unsafe { c_str(mode_utf8, "mode_utf8") }? {
+            "replace" => crate::rule_pack::RulePackImportMode::Replace,
+            "merge" => crate::rule_pack::RulePackImportMode::Merge,
+            other => return Err(format!("unknown rule pack mode {other:?}")),
+        };
+        api.import_rule_pack(&id, Path::new(source), mode)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_export_box_archive(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    dest_utf8: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let dest = unsafe { c_str(dest_utf8, "dest_utf8") }?;
+        api.export_box_archive(&id, Path::new(dest))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_import_box_archive(
+    handle: *mut IsoboxHandle,
+    archive_utf8: *const c_char,
+    display_name_or_null: *const c_char,
+    out_box_id: *mut *mut c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    unsafe { write_out_string(out_box_id, None) };
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let archive = unsafe { c_str(archive_utf8, "archive_utf8") }?;
+        let display_name =
+            unsafe { c_str_optional(display_name_or_null, "display_name_or_null") }?;
+        let rec = api
+            .import_box_archive(Path::new(archive), display_name)
+            .map_err(|e| e.to_string())?;
+        unsafe { write_out_string(out_box_id, Some(rec.id.as_str())) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_create_snapshot_online(
+    handle: *mut IsoboxHandle,
+    box_id: *const c_char,
+    name: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let name = unsafe { c_str(name, "name") }?;
+        api.create_snapshot_online(&id, name)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_export_snapshot_archive(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    name: *const c_char,
+    dest_utf8: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let name = unsafe { c_str(name, "name") }?;
+        let dest = unsafe { c_str(dest_utf8, "dest_utf8") }?;
+        api.export_snapshot_archive(&id, name, Path::new(dest))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_import_snapshot_archive(
+    handle: *const IsoboxHandle,
+    box_id: *const c_char,
+    archive_utf8: *const c_char,
+    name: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let archive = unsafe { c_str(archive_utf8, "archive_utf8") }?;
+        let name = unsafe { c_str(name, "name") }?;
+        api.import_snapshot_archive(&id, Path::new(archive), name)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_list_templates_json(
+    handle: *const IsoboxHandle,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let items = api.list_templates().map_err(|e| e.to_string())?;
+        json_ptr(&items)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_get_template_json(
+    handle: *const IsoboxHandle,
+    template_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> *mut c_char {
+    ffi_ptr(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { c_str(template_id, "template_id") }?;
+        let template = api.get_template(id).map_err(|e| e.to_string())?;
+        json_ptr(&template)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_save_template_json(
+    handle: *mut IsoboxHandle,
+    template_json: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let template: crate::template::BoxTemplate =
+            unsafe { parse_json_required(template_json, "template") }?;
+        api.save_template(&template).map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_delete_template(
+    handle: *mut IsoboxHandle,
+    template_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { c_str(template_id, "template_id") }?;
+        api.delete_template(id).map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_apply_template_to_box(
+    handle: *mut IsoboxHandle,
+    box_id: *const c_char,
+    template_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        let template_id = unsafe { c_str(template_id, "template_id") }?;
+        api.apply_template_to_box(&id, template_id)
+            .map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_reset_box_to_template(
+    handle: *mut IsoboxHandle,
+    box_id: *const c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let id = unsafe { parse_box_id(box_id) }?;
+        api.reset_box_to_template(&id).map_err(|e| e.to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn isobox_create_box_from_template(
+    handle: *mut IsoboxHandle,
+    display_name: *const c_char,
+    template_id: *const c_char,
+    out_box_id: *mut *mut c_char,
+    error_message: *mut *mut c_char,
+) -> i32 {
+    unsafe { write_out_string(out_box_id, None) };
+    ffi_status(error_message, || {
+        let api = unsafe { handle_ref(handle) }?;
+        let display_name = unsafe { c_str(display_name, "display_name") }?;
+        let template_id = unsafe { c_str(template_id, "template_id") }?;
+        let rec = api
+            .create_box_from_template(display_name, template_id)
+            .map_err(|e| e.to_string())?;
+        unsafe { write_out_string(out_box_id, Some(rec.id.as_str())) };
+        Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]
