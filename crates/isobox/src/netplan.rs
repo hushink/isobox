@@ -3,6 +3,7 @@
 use std::net::IpAddr;
 
 use crate::dns_policy::{DnsPolicy, DnsPolicyMode};
+use crate::inbound_rules::InboundRuleSet;
 use crate::net_rules::{NetworkProtocol, NetworkRuleAction, NetworkRuleMode, NetworkRuleSet};
 use crate::policy::{Cidr, InboundPolicy, NetworkMode, NetworkPolicy};
 use crate::proxy::{ProxyPolicy, ProxyPolicyMode};
@@ -11,11 +12,13 @@ const BLOCK_WEIGHT: u8 = 1;
 const PERMIT_WEIGHT: u8 = 10;
 const RULE_DEFAULT_BLOCK_WEIGHT: u8 = 15;
 const RULE_PERMIT_WEIGHT: u8 = 20;
+const INBOUND_RULE_PERMIT_WEIGHT: u8 = 20;
 const DNS_BLOCK_WEIGHT: u8 = 25;
 const DNS_ALLOW_WEIGHT: u8 = 27;
 const PROXY_BLOCK_WEIGHT: u8 = 28;
 const PROXY_ALLOW_WEIGHT: u8 = 29;
 const RULE_BLOCK_WEIGHT: u8 = 30;
+const INBOUND_RULE_BLOCK_WEIGHT: u8 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteAddr {
@@ -42,6 +45,8 @@ pub struct FilterRule {
     pub protocol: Option<u8>,
     /// Exact destination port; None matches any port.
     pub remote_port: Option<u16>,
+    /// Inclusive local (listening) port range for inbound filters.
+    pub local_port_range: Option<(u16, u16)>,
 }
 
 pub fn plan_network_filters(policy: &NetworkPolicy) -> Vec<FilterRule> {
@@ -104,6 +109,7 @@ pub fn plan_network_rule_filters(
                 remote: None,
                 protocol: None,
                 remote_port: None,
+                local_port_range: None,
             });
         }
     }
@@ -126,6 +132,7 @@ pub fn plan_network_rule_filters(
                 remote,
                 protocol,
                 remote_port: rule.port,
+                local_port_range: None,
             });
         };
         if let Some(cidr) = &rule.cidr {
@@ -143,6 +150,46 @@ pub fn plan_network_rule_filters(
                     push(ipv6, Some(remote));
                 }
             }
+        } else {
+            push(false, None);
+            push(true, None);
+        }
+    }
+    out
+}
+
+/// Plans inbound filters for explicit inbound rule extensions. Explicit blocks
+/// carry a higher weight than allows so blocks override allows and base
+/// inbound permits; explicit inbound allows override base inbound blocks.
+pub fn plan_inbound_rule_filters(rules: &InboundRuleSet) -> Vec<FilterRule> {
+    let mut out = Vec::new();
+    for rule in rules.rules.iter().filter(|rule| rule.enabled) {
+        let (permit, weight) = match rule.action {
+            NetworkRuleAction::Allow => (true, INBOUND_RULE_PERMIT_WEIGHT),
+            NetworkRuleAction::Block => (false, INBOUND_RULE_BLOCK_WEIGHT),
+        };
+        let protocol = match rule.protocol {
+            NetworkProtocol::Any => None,
+            NetworkProtocol::Tcp => Some(6),
+            NetworkProtocol::Udp => Some(17),
+        };
+        let local_port_range = rule.port.map(|port| (port, rule.port_end.unwrap_or(port)));
+        let mut push = |ipv6: bool, remote: Option<RemoteAddr>| {
+            out.push(FilterRule {
+                ipv6,
+                inbound: true,
+                permit,
+                weight,
+                remote,
+                protocol,
+                remote_port: None,
+                local_port_range,
+            });
+        };
+        if let Some(cidr) = &rule.cidr {
+            let remote = addr_from_cidr(cidr);
+            let ipv6 = matches!(remote, RemoteAddr::V6 { .. });
+            push(ipv6, Some(remote));
         } else {
             push(false, None);
             push(true, None);
@@ -171,6 +218,7 @@ pub fn plan_dns_policy_filters(policy: &DnsPolicy) -> Vec<FilterRule> {
                 remote: None,
                 protocol: Some(protocol),
                 remote_port: Some(port),
+                local_port_range: None,
             });
         }
     };
@@ -198,6 +246,7 @@ pub fn plan_dns_policy_filters(policy: &DnsPolicy) -> Vec<FilterRule> {
                     remote: Some(remote.clone()),
                     protocol: Some(protocol),
                     remote_port: Some(port),
+                    local_port_range: None,
                 });
             }
         }
@@ -223,6 +272,7 @@ pub fn plan_proxy_policy_filters(policy: &ProxyPolicy) -> Vec<FilterRule> {
             remote: None,
             protocol: None,
             remote_port: None,
+            local_port_range: None,
         });
     }
     out.push(FilterRule {
@@ -236,6 +286,7 @@ pub fn plan_proxy_policy_filters(policy: &ProxyPolicy) -> Vec<FilterRule> {
         }),
         protocol: Some(6),
         remote_port: Some(policy.port),
+        local_port_range: None,
     });
     out
 }
@@ -250,6 +301,7 @@ fn permit_rule(remote: RemoteAddr, inbound: bool) -> FilterRule {
         remote: Some(remote),
         protocol: None,
         remote_port: None,
+        local_port_range: None,
     }
 }
 
@@ -276,6 +328,7 @@ fn base_block_rules(inbound: bool) -> Vec<FilterRule> {
             remote: None,
             protocol: None,
             remote_port: None,
+            local_port_range: None,
         },
         FilterRule {
             ipv6: true,
@@ -285,6 +338,7 @@ fn base_block_rules(inbound: bool) -> Vec<FilterRule> {
             remote: None,
             protocol: None,
             remote_port: None,
+            local_port_range: None,
         },
     ]
 }

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dns_policy::DnsPolicy;
 use crate::id::BoxId;
+use crate::inbound_rules::InboundRuleSet;
 use crate::net_rules::NetworkRuleSet;
 use crate::proxy::ProxyPolicy;
 use crate::platform::PlatformError;
@@ -283,6 +284,44 @@ impl ProcessControlRequest {
 
     pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
         let req: ProcessControlRequest = serde_json::from_str(trim_line(line))?;
+        if req.v != HELPER_PROTOCOL_VERSION {
+            return Err(HelperProtocolError::UnsupportedVersion(req.v));
+        }
+        if !is_valid_nonce(&req.nonce) {
+            return Err(HelperProtocolError::InvalidNonce);
+        }
+        Ok(req)
+    }
+}
+
+/// Dedicated helper request for explicit inbound network rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboundRulesRequest {
+    pub v: u32,
+    pub nonce: String,
+    pub box_id: BoxId,
+    pub rules: InboundRuleSet,
+}
+
+impl InboundRulesRequest {
+    pub fn new(nonce: String, box_id: BoxId, rules: InboundRuleSet) -> Self {
+        InboundRulesRequest {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce,
+            box_id,
+            rules,
+        }
+    }
+
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
+        let req: InboundRulesRequest = serde_json::from_str(trim_line(line))?;
         if req.v != HELPER_PROTOCOL_VERSION {
             return Err(HelperProtocolError::UnsupportedVersion(req.v));
         }
@@ -607,6 +646,17 @@ pub trait HelperClient: Send + Sync {
     ) -> Result<(), HelperError> {
         Err(HelperError::Rejected(
             "network rules are not supported by this helper client".to_string(),
+        ))
+    }
+
+    /// Replace explicit inbound network rule filters (WFP) via the elevated helper.
+    fn apply_inbound_rules(
+        &self,
+        _box_id: &BoxId,
+        _rules: &InboundRuleSet,
+    ) -> Result<(), HelperError> {
+        Err(HelperError::Rejected(
+            "inbound rules are not supported by this helper client".to_string(),
         ))
     }
 

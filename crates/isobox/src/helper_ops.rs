@@ -19,9 +19,10 @@ use windows::Win32::NetworkManagement::NetManagement::{
 };
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTRL_MATCH_FILTER, FWP_BYTE_BLOB,
-    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE,
-    FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
-    FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_USER_ID,
+    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0,
+    FWP_RANGE_TYPE, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
+    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWPM_ACTION0, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_LOCAL_PORT,
     FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
     FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
@@ -67,10 +68,12 @@ use windows::core::{GUID, PCWSTR, PWSTR};
 use crate::dns_policy::DnsPolicy;
 use crate::helper::{HelperCommand, ProcessAction};
 use crate::id::BoxId;
+use crate::inbound_rules::InboundRuleSet;
 use crate::net_rules::NetworkRuleSet;
 use crate::netplan::{
     FilterRule, IcmpPlan, RemoteAddr, plan_dns_policy_filters, plan_icmp_policy,
-    plan_network_filters_resolved, plan_network_rule_filters, plan_proxy_policy_filters,
+    plan_inbound_rule_filters, plan_network_filters_resolved, plan_network_rule_filters,
+    plan_proxy_policy_filters,
 };
 use crate::proxy::ProxyPolicy;
 use crate::platform::pipe::token_user_sid_string;
@@ -2298,6 +2301,42 @@ fn wfp_rule_filter_name(box_id: &BoxId) -> String {
     format!("{}#network-rules", box_id.as_str())
 }
 
+/// Replaces explicit inbound network rule filters (separate WFP display name)
+/// for `box_id` while leaving base network policy filters intact.
+pub fn apply_inbound_rules(box_id: &BoxId, rules: &InboundRuleSet) -> Result<(), String> {
+    rules.validate().map_err(|e| e.to_string())?;
+    let sid_str = lookup_account_sid(box_id.as_str())?;
+    let engine = WfpEngine::open()?;
+    ensure_wfp_provider(&engine)?;
+    let rules_name = wfp_inbound_filter_name(box_id);
+    let mut name_w = to_wide(&rules_name);
+    let result = (|| -> Result<(), String> {
+        delete_wfp_filters_named(&engine, &rules_name)?;
+        let filters = plan_inbound_rule_filters(rules);
+        if filters.is_empty() {
+            return Ok(());
+        }
+        let sid_sd = OwnedSd::for_sid(&sid_str)?;
+        let sd_size = unsafe { GetSecurityDescriptorLength(sid_sd.0) };
+        let mut sd_blob = FWP_BYTE_BLOB {
+            size: sd_size,
+            data: sid_sd.0.0 as *mut u8,
+        };
+        for filter in &filters {
+            add_wfp_filter(&engine, &mut name_w, filter, &mut sd_blob)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = delete_wfp_filters_named(&engine, &rules_name);
+    }
+    result
+}
+
+fn wfp_inbound_filter_name(box_id: &BoxId) -> String {
+    format!("{}#inbound-rules", box_id.as_str())
+}
+
 /// Replaces the per-box DNS egress filters (plain DNS 53 and optional DoT
 /// 853) while leaving base network policy and explicit rule filters intact.
 pub fn apply_dns_policy(box_id: &BoxId, policy: &DnsPolicy) -> Result<(), String> {
@@ -2506,6 +2545,7 @@ fn ensure_wfp_provider(engine: &WfpEngine) -> Result<(), String> {
 fn delete_wfp_filters_in_engine(engine: &WfpEngine, box_id: &BoxId) -> Result<(), String> {
     delete_wfp_filters_named(engine, box_id.as_str())?;
     delete_wfp_filters_named(engine, &wfp_rule_filter_name(box_id))?;
+    delete_wfp_filters_named(engine, &wfp_inbound_filter_name(box_id))?;
     delete_wfp_filters_named(engine, &wfp_dns_filter_name(box_id))?;
     delete_wfp_filters_named(engine, &wfp_proxy_filter_name(box_id))
 }
@@ -2581,7 +2621,7 @@ fn add_wfp_filter(
     rule: &FilterRule,
     sd_blob: &mut FWP_BYTE_BLOB,
 ) -> Result<(), String> {
-    let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(4);
+    let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(5);
     conditions.push(FWPM_FILTER_CONDITION0 {
         fieldKey: FWPM_CONDITION_ALE_USER_ID,
         matchType: FWP_MATCH_EQUAL,
@@ -2653,6 +2693,40 @@ fn add_wfp_filter(
                 Anonymous: FWP_CONDITION_VALUE0_0 { uint16: port },
             },
         });
+    }
+    let mut local_port_range: Option<FWP_RANGE0> = None;
+    if let Some((start, end)) = rule.local_port_range {
+        if start == end {
+            conditions.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_LOCAL_PORT,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT16,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint16: start },
+                },
+            });
+        } else {
+            local_port_range = Some(FWP_RANGE0 {
+                valueLow: FWP_VALUE0 {
+                    r#type: FWP_UINT16,
+                    Anonymous: FWP_VALUE0_0 { uint16: start },
+                },
+                valueHigh: FWP_VALUE0 {
+                    r#type: FWP_UINT16,
+                    Anonymous: FWP_VALUE0_0 { uint16: end },
+                },
+            });
+            conditions.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_LOCAL_PORT,
+                matchType: FWP_MATCH_RANGE,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_RANGE_TYPE,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        rangeValue: local_port_range.as_mut().unwrap() as *mut FWP_RANGE0,
+                    },
+                },
+            });
+        }
     }
     let provider_key = WFP_PROVIDER_KEY;
     let filter = FWPM_FILTER0 {

@@ -27,10 +27,12 @@ use windows::core::PCWSTR;
 use crate::dns_policy::DnsPolicy;
 use crate::helper::{
     DnsPolicyRequest, HELPER_PATH_ENV, HelperClient, HelperCommand, HelperError,
-    HelperProtocolError, HelperRequest, HelperResponse, NetworkRulesRequest, ProcessAction,
-    ProcessControlRequest, ProcessListControlRequest, ProxyPolicyRequest, resolve_helper_path,
+    HelperProtocolError, HelperRequest, HelperResponse, InboundRulesRequest, NetworkRulesRequest,
+    ProcessAction, ProcessControlRequest, ProcessListControlRequest, ProxyPolicyRequest,
+    resolve_helper_path,
 };
 use crate::id::BoxId;
+use crate::inbound_rules::InboundRuleSet;
 use crate::net_rules::NetworkRuleSet;
 use crate::proxy::ProxyPolicy;
 use crate::platform::{PlatformError, crypto, pipe};
@@ -241,6 +243,47 @@ impl HelperClient for ElevatedHelper {
         };
         let result = (|| -> Result<HelperResponse, HelperError> {
             let request = NetworkRulesRequest::new(nonce.clone(), box_id.clone(), rules.clone());
+            let text = request.to_line().map_err(HelperProtocolError::from)?;
+            conn.write_line(&text)?;
+            let line = conn.read_line(MAX_LINE)?;
+            Ok(HelperResponse::from_line(&line, &nonce)?)
+        })();
+        spawned.reap();
+        match result? {
+            HelperResponse::Ok { .. } => Ok(()),
+            HelperResponse::Err { message, .. } => Err(HelperError::Rejected(message)),
+        }
+    }
+
+    fn apply_inbound_rules(
+        &self,
+        box_id: &BoxId,
+        rules: &InboundRuleSet,
+    ) -> Result<(), HelperError> {
+        self.check_elevation_path()?;
+        let nonce = crypto::generate_nonce()?;
+        let pipe_name = format!(r"\\.\pipe\isobox-{nonce}");
+        let spawned = match self.mode {
+            LaunchMode::Direct => Spawned::Std(spawn_direct(
+                &self.helper_path,
+                &pipe_name,
+                Some("--inbound-rules"),
+            )?),
+            LaunchMode::Elevate => Spawned::Elevated(spawn_elevated(
+                &self.helper_path,
+                &pipe_name,
+                Some("--inbound-rules"),
+            )?),
+        };
+        let mut conn = match pipe::listen_once(&pipe_name, CONNECT_TIMEOUT) {
+            Ok(conn) => conn,
+            Err(e) => {
+                spawned.reap();
+                return Err(e.into());
+            }
+        };
+        let result = (|| -> Result<HelperResponse, HelperError> {
+            let request = InboundRulesRequest::new(nonce.clone(), box_id.clone(), rules.clone());
             let text = request.to_line().map_err(HelperProtocolError::from)?;
             conn.write_line(&text)?;
             let line = conn.read_line(MAX_LINE)?;

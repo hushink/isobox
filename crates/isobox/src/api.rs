@@ -14,6 +14,7 @@ use crate::dns_policy::{DnsPolicy, DnsPolicyError, DnsPolicyStore, FileDnsPolicy
 use crate::event::{Event, EventHub, EventKind};
 use crate::helper::{HelperClient, HelperCommand, HelperError, ProcessAction};
 use crate::id::BoxId;
+use crate::inbound_rules::{InboundRuleError, InboundRuleSet};
 use crate::layout::Layout;
 use crate::mapping::{effective_mappings, same_host_path};
 use crate::net_rules::{
@@ -482,6 +483,24 @@ impl Isobox {
         self.store.get(id)?;
         rules.validate().map_err(IsoboxError::NetworkRules)?;
         self.network_rule_store.put(id, rules)?;
+        Ok(())
+    }
+
+    pub fn box_inbound_rules(&self, id: &BoxId) -> Result<InboundRuleSet, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.rule_store.get_inbound(id)?.unwrap_or_default())
+    }
+
+    /// Persist explicit inbound rules; they are applied to WFP on the next
+    /// session start (and cleared before re-applying base policy).
+    pub fn set_box_inbound_rules(
+        &self,
+        id: &BoxId,
+        rules: &InboundRuleSet,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        rules.validate().map_err(IsoboxError::InboundRules)?;
+        self.rule_store.put_inbound(id, rules)?;
         Ok(())
     }
 
@@ -1060,6 +1079,8 @@ impl Isobox {
         }
         let network_rules = self.network_rule_store.get(id)?.unwrap_or_default();
         network_rules.validate().map_err(IsoboxError::NetworkRules)?;
+        let inbound_rules = self.rule_store.get_inbound(id)?.unwrap_or_default();
+        inbound_rules.validate().map_err(IsoboxError::InboundRules)?;
         let dns_policy = self.dns_policy_store.get(id)?.unwrap_or_default();
         dns_policy.validate().map_err(IsoboxError::DnsPolicy)?;
         let proxy_policy = self.proxy_policy_store.get(id)?.unwrap_or_default();
@@ -1196,6 +1217,9 @@ impl Isobox {
         }
         if !network_rules.is_empty() {
             self.helper.apply_network_rules(id, &network_rules)?;
+        }
+        if !inbound_rules.is_empty() {
+            self.helper.apply_inbound_rules(id, &inbound_rules)?;
         }
         if !dns_policy.is_empty() {
             self.helper.apply_dns_policy(id, &dns_policy)?;
@@ -1392,6 +1416,7 @@ pub enum IsoboxError {
     RegistryRules(RegistryRuleError),
     ProcessRules(ProcessRuleError),
     NetworkRules(NetworkRuleError),
+    InboundRules(InboundRuleError),
     DnsPolicy(DnsPolicyError),
     ProxyPolicy(ProxyPolicyError),
     Proxy(ProxyError),
@@ -1421,6 +1446,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::RegistryRules(e) => write!(f, "{e}"),
             IsoboxError::ProcessRules(e) => write!(f, "{e}"),
             IsoboxError::NetworkRules(e) => write!(f, "{e}"),
+            IsoboxError::InboundRules(e) => write!(f, "{e}"),
             IsoboxError::DnsPolicy(e) => write!(f, "{e}"),
             IsoboxError::ProxyPolicy(e) => write!(f, "{e}"),
             IsoboxError::Proxy(e) => write!(f, "{e}"),
@@ -1505,6 +1531,12 @@ impl From<ProcessRuleError> for IsoboxError {
 impl From<NetworkRuleError> for IsoboxError {
     fn from(e: NetworkRuleError) -> Self {
         IsoboxError::NetworkRules(e)
+    }
+}
+
+impl From<InboundRuleError> for IsoboxError {
+    fn from(e: InboundRuleError) -> Self {
+        IsoboxError::InboundRules(e)
     }
 }
 

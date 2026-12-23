@@ -12,6 +12,7 @@ pub mod event;
 pub mod helper;
 pub mod helper_ops;
 pub mod id;
+pub mod inbound_rules;
 pub mod layout;
 pub mod mapping;
 pub mod net_rules;
@@ -37,6 +38,7 @@ pub use dns_policy::{
 };
 pub use event::{Event, EventHub, EventKind};
 pub use id::{BoxId, IdError};
+pub use inbound_rules::{InboundRule, InboundRuleError, InboundRuleSet};
 pub use layout::{Layout, SnapshotNameError};
 pub use mapping::{MappingError, effective_mappings, validate_host_path, validate_mappings};
 pub use net_rules::{
