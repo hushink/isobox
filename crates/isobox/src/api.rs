@@ -7,6 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::audit::AuditError;
 use crate::box_lock::{BoxLock, BoxLockError};
 use crate::event::{Event, EventHub, EventKind};
 use crate::helper::{HelperClient, HelperCommand, HelperError, ProcessAction};
@@ -378,6 +379,27 @@ impl Isobox {
         crate::driver::query_driver_status(&crate::driver::KernelDriverClient)
     }
 
+    /// Query file-rule audit records collected by the kernel driver after
+    /// `after_seq` (exclusive). The authenticated token is read from the box
+    /// directory; the driver returns at most `AUDIT_QUERY_LIMIT` records per
+    /// call and sets `has_more` when more remain.
+    pub fn query_audit(
+        &self,
+        id: &BoxId,
+        after_seq: u64,
+    ) -> Result<crate::audit::AuditBatch, IsoboxError> {
+        self.store.get(id)?;
+        let box_dir = self.store.layout().box_dir(id);
+        let token = crate::audit::read_token(&box_dir)?
+            .ok_or_else(|| AuditError::NotConfigured(id.clone()))?;
+        Ok(crate::driver::query_box_audit(
+            &crate::driver::KernelDriverClient,
+            id,
+            &token,
+            after_seq,
+        )?)
+    }
+
     pub fn create_box(
         &self,
         display_name: &str,
@@ -669,6 +691,7 @@ impl Isobox {
         let lock = acquire_exclusive(layout, id)?;
         crate::rules::materialize_for_helper(&layout.box_dir(id), &rules)
             .map_err(IsoboxError::Rules)?;
+        crate::audit::materialize_for_helper(&layout.box_dir(id))?;
 
         let blob = self
             .store
@@ -955,6 +978,7 @@ pub enum IsoboxError {
     Platform(PlatformError),
     Mapping(crate::mapping::MappingError),
     Rules(RuleError),
+    Audit(AuditError),
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
     SessionNotActive(BoxId),
@@ -975,6 +999,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Platform(e) => write!(f, "{e}"),
             IsoboxError::Mapping(e) => write!(f, "{e}"),
             IsoboxError::Rules(e) => write!(f, "{e}"),
+            IsoboxError::Audit(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
                 write!(f, "box has an active session: {id}")
@@ -1031,6 +1056,18 @@ impl From<SnapshotMetaError> for IsoboxError {
 impl From<RuleError> for IsoboxError {
     fn from(e: RuleError) -> Self {
         IsoboxError::Rules(e)
+    }
+}
+
+impl From<AuditError> for IsoboxError {
+    fn from(e: AuditError) -> Self {
+        IsoboxError::Audit(e)
+    }
+}
+
+impl From<crate::driver::DriverError> for IsoboxError {
+    fn from(e: crate::driver::DriverError) -> Self {
+        IsoboxError::Audit(AuditError::Driver(e))
     }
 }
 

@@ -619,6 +619,13 @@ pub fn execute_with_warning(command: &HelperCommand) -> Result<Option<String>, S
                 )
                 .map_err(|e| format!("apply file rules: {e}"))?;
             }
+            let audit_token = crate::audit::read_materialized_token(box_dir)?;
+            crate::driver::apply_box_audit(
+                &crate::driver::KernelDriverClient,
+                box_id,
+                audit_token.as_ref(),
+            )
+            .map_err(|e| format!("apply box audit: {e}"))?;
             Ok(None)
         }
         HelperCommand::DeleteBox {

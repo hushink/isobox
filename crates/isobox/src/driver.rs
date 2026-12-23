@@ -17,6 +17,7 @@ use windows::core::PCWSTR;
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::{AuditBatch, AuditRecord, AuditResult};
 use crate::id::BoxId;
 use crate::policy::{Mapping, MappingAccess, RegistryMapping, VirtualizationPolicy, WriteStrategy};
 use crate::rules::{RuleAccess, RuleAction, RuleSet};
@@ -25,6 +26,7 @@ pub const DRIVER_PROTOCOL_VERSION: u32 = 2;
 pub const DRIVER_DEVICE_PATH: &str = r"\\.\IsoboxControl";
 pub const DRIVER_STATUS_DEVICE_PATH: &str = r"\\.\IsoboxStatus";
 pub const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
+pub const DRIVER_CAPABILITY_AUDIT_QUERY: u32 = 2;
 
 const FILE_DEVICE_UNKNOWN: u32 = 0x22;
 const FILE_WRITE_DATA_ACCESS: u32 = 0x2;
@@ -71,8 +73,22 @@ pub const IOCTL_ISOBOX_SET_BOX_RULES: u32 = ctl_code(
     METHOD_BUFFERED,
     FILE_WRITE_DATA_ACCESS,
 );
+pub const IOCTL_ISOBOX_QUERY_AUDIT: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x807,
+    METHOD_BUFFERED,
+    FILE_READ_DATA_ACCESS,
+);
+pub const IOCTL_ISOBOX_SET_BOX_AUDIT: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x808,
+    METHOD_BUFFERED,
+    FILE_WRITE_DATA_ACCESS,
+);
 pub const DRIVER_ICMP_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_RULE_PROTOCOL_VERSION: u32 = 1;
+pub const DRIVER_AUDIT_PROTOCOL_VERSION: u32 = 1;
+const AUDIT_MAX_RECORDS_PER_QUERY: u32 = 256;
 const MAX_ICMP_CIDRS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +145,24 @@ pub trait DriverClient {
     fn set_box_rules(&self, _box_id: &BoxId, _rules: &RuleSet) -> Result<(), DriverError> {
         Err(DriverError::Unavailable(
             "file rules not supported by driver client".to_string(),
+        ))
+    }
+
+    fn set_box_audit(&self, _box_id: &BoxId, _token: Option<&[u8; 32]>) -> Result<(), DriverError> {
+        Err(DriverError::Unavailable(
+            "driver audit not supported by driver client".to_string(),
+        ))
+    }
+
+    fn query_audit(
+        &self,
+        _box_id: &BoxId,
+        _token: &[u8; 32],
+        _after_seq: u64,
+        _max_records: u32,
+    ) -> Result<AuditBatch, DriverError> {
+        Err(DriverError::Unavailable(
+            "driver audit query not supported by driver client".to_string(),
         ))
     }
 }
@@ -210,6 +244,149 @@ pub fn apply_box_rules(
     rules: &RuleSet,
 ) -> Result<(), DriverError> {
     client.set_box_rules(box_id, rules)
+}
+
+pub fn apply_box_audit(
+    client: &dyn DriverClient,
+    box_id: &BoxId,
+    token: Option<&[u8; 32]>,
+) -> Result<(), DriverError> {
+    client.set_box_audit(box_id, token)
+}
+
+pub fn encode_box_audit(box_id: &BoxId, token: Option<&[u8; 32]>) -> Result<Vec<u8>, DriverError> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, DRIVER_AUDIT_PROTOCOL_VERSION);
+    write_utf16_string(&mut buf, box_id.as_str());
+    match token {
+        Some(token) => {
+            write_u32(&mut buf, token.len() as u32);
+            buf.extend_from_slice(token);
+        }
+        None => write_u32(&mut buf, 0),
+    }
+    Ok(buf)
+}
+
+pub fn encode_audit_query(
+    box_id: &BoxId,
+    token: &[u8; 32],
+    after_seq: u64,
+    max_records: u32,
+) -> Result<Vec<u8>, DriverError> {
+    if max_records == 0 || max_records > AUDIT_MAX_RECORDS_PER_QUERY {
+        return Err(DriverError::Protocol(format!(
+            "audit max_records must be 1..={AUDIT_MAX_RECORDS_PER_QUERY}"
+        )));
+    }
+    let mut buf = Vec::new();
+    write_u32(&mut buf, DRIVER_AUDIT_PROTOCOL_VERSION);
+    write_utf16_string(&mut buf, box_id.as_str());
+    buf.extend_from_slice(token);
+    write_u64(&mut buf, after_seq);
+    write_u32(&mut buf, max_records);
+    Ok(buf)
+}
+
+pub fn query_box_audit(
+    client: &dyn DriverClient,
+    box_id: &BoxId,
+    token: &[u8; 32],
+    after_seq: u64,
+) -> Result<AuditBatch, DriverError> {
+    client.query_audit(box_id, token, after_seq, crate::audit::AUDIT_QUERY_LIMIT)
+}
+
+pub fn decode_audit_batch(bytes: &[u8]) -> Result<AuditBatch, DriverError> {
+    let mut pos = 0;
+    let version = read_u32(bytes, &mut pos)?;
+    if version != DRIVER_AUDIT_PROTOCOL_VERSION {
+        return Err(DriverError::Protocol(format!(
+            "unsupported audit version {version}"
+        )));
+    }
+    let reserved = read_u32(bytes, &mut pos)?;
+    if reserved != 0 {
+        return Err(DriverError::Protocol(format!(
+            "unexpected audit reserved field {reserved}"
+        )));
+    }
+    let dropped = read_u64(bytes, &mut pos)?;
+    let next_seq = read_u64(bytes, &mut pos)?;
+    let has_more = read_u32(bytes, &mut pos)?;
+    if has_more > 1 {
+        return Err(DriverError::Protocol(format!(
+            "invalid audit has_more flag {has_more}"
+        )));
+    }
+    let count = read_u32(bytes, &mut pos)?;
+    if count > AUDIT_MAX_RECORDS_PER_QUERY {
+        return Err(DriverError::Protocol(format!(
+            "audit record count {count} exceeds limit"
+        )));
+    }
+    let mut records = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let seq = read_u64(bytes, &mut pos)?;
+        let timestamp_ticks = read_u64(bytes, &mut pos)?;
+        let result = match read_u32(bytes, &mut pos)? {
+            0 => AuditResult::Allowed,
+            1 => AuditResult::Blocked,
+            2 => AuditResult::Isolated,
+            other => {
+                return Err(DriverError::Protocol(format!(
+                    "invalid audit result {other}"
+                )));
+            }
+        };
+        let access = match read_u32(bytes, &mut pos)? {
+            1 => RuleAccess::Read,
+            2 => RuleAccess::Write,
+            4 => RuleAccess::Delete,
+            other => {
+                return Err(DriverError::Protocol(format!(
+                    "invalid audit access mask {other}"
+                )));
+            }
+        };
+        let rule_index_raw = read_u32(bytes, &mut pos)?;
+        let rule_index = (rule_index_raw != u32::MAX).then_some(rule_index_raw);
+        let pid = read_u32(bytes, &mut pos)?;
+        let process = read_utf16_string(bytes, &mut pos)?;
+        let path = read_utf16_string(bytes, &mut pos)?;
+        records.push(AuditRecord {
+            seq,
+            timestamp_ms: filetime_to_unix_ms(timestamp_ticks),
+            pid,
+            process,
+            path,
+            access,
+            result,
+            rule_index,
+        });
+    }
+    if pos != bytes.len() {
+        return Err(DriverError::Protocol(
+            "trailing bytes in audit response".to_string(),
+        ));
+    }
+    let has_more = has_more == 1;
+    if has_more && records.is_empty() {
+        return Err(DriverError::Protocol(
+            "audit response sets has_more without records".to_string(),
+        ));
+    }
+    Ok(AuditBatch {
+        records,
+        next_seq,
+        dropped,
+        has_more,
+    })
+}
+
+fn filetime_to_unix_ms(ticks: u64) -> u64 {
+    const FILETIME_EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    ticks.saturating_sub(FILETIME_EPOCH_DIFF) / 10_000
 }
 
 pub fn encode_box_rules(box_id: &BoxId, rules: &RuleSet) -> Result<Vec<u8>, DriverError> {
@@ -410,6 +587,10 @@ fn write_u32(buf: &mut Vec<u8>, value: u32) {
     buf.extend_from_slice(&value.to_le_bytes());
 }
 
+fn write_u64(buf: &mut Vec<u8>, value: u64) {
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
 fn write_utf16_string(buf: &mut Vec<u8>, value: &str) {
     let units: Vec<u16> = value.encode_utf16().collect();
     let byte_len = (units.len() * 2) as u32;
@@ -427,6 +608,18 @@ fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32, DriverError> {
         return Err(DriverError::Protocol("truncated u32".to_string()));
     }
     let value = u32::from_le_bytes(buf[*pos..end].try_into().expect("four bytes"));
+    *pos = end;
+    Ok(value)
+}
+
+fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64, DriverError> {
+    let end = pos
+        .checked_add(8)
+        .ok_or_else(|| DriverError::Protocol("offset overflow".to_string()))?;
+    if end > buf.len() {
+        return Err(DriverError::Protocol("truncated u64".to_string()));
+    }
+    let value = u64::from_le_bytes(buf[*pos..end].try_into().expect("eight bytes"));
     *pos = end;
     Ok(value)
 }
@@ -784,6 +977,47 @@ impl DriverClient for KernelDriverClient {
     fn set_box_rules(&self, box_id: &BoxId, rules: &RuleSet) -> Result<(), DriverError> {
         let payload = encode_box_rules(box_id, rules)?;
         send_ioctl(IOCTL_ISOBOX_SET_BOX_RULES, &payload)
+    }
+
+    fn set_box_audit(&self, box_id: &BoxId, token: Option<&[u8; 32]>) -> Result<(), DriverError> {
+        let payload = encode_box_audit(box_id, token)?;
+        send_ioctl(IOCTL_ISOBOX_SET_BOX_AUDIT, &payload)
+    }
+
+    fn query_audit(
+        &self,
+        box_id: &BoxId,
+        token: &[u8; 32],
+        after_seq: u64,
+        max_records: u32,
+    ) -> Result<AuditBatch, DriverError> {
+        let handle = open_status_device()?;
+        let input = encode_audit_query(box_id, token, after_seq, max_records)?;
+        let mut output = vec![0u8; 64 * 1024];
+        let mut returned = 0u32;
+        unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_ISOBOX_QUERY_AUDIT,
+                Some(input.as_ptr() as *const c_void),
+                input.len() as u32,
+                Some(output.as_mut_ptr() as *mut c_void),
+                output.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .map_err(|e| {
+            DriverError::Rejected(format!(
+                "DeviceIoControl(0x{IOCTL_ISOBOX_QUERY_AUDIT:08x}): {e}"
+            ))
+        })?;
+        if returned as usize > output.len() {
+            return Err(DriverError::Protocol(format!(
+                "audit reply length {returned} exceeds buffer"
+            )));
+        }
+        decode_audit_batch(&output[..returned as usize])
     }
 }
 

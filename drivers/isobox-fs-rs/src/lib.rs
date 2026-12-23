@@ -14,19 +14,20 @@ use core::mem::size_of;
 use core::ptr::{addr_of, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use isobox_driver_core::{dir_enum, icmp, precreate, rules, sid, virt, wire};
+use isobox_driver_core::{audit, dir_enum, icmp, precreate, rules, sid, virt, wire};
 use wdk_alloc::WdkAllocator;
 use wdk_sys::ntddk::{
     ExFreePool, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink, IoGetCurrentProcess,
-    KeAcquireSpinLockRaiseToDpc, KeGetCurrentIrql, KeInitializeSpinLock, KeReleaseSpinLock,
-    PsDereferencePrimaryToken, PsReferencePrimaryToken, SeQueryInformationToken,
+    KeAcquireSpinLockRaiseToDpc, KeGetCurrentIrql, KeInitializeSpinLock, KeQuerySystemTimePrecise,
+    KeReleaseSpinLock, PsDereferencePrimaryToken, PsGetCurrentProcessId, PsReferencePrimaryToken,
+    SeQueryInformationToken,
 };
 use wdk_sys::{
     DRIVER_OBJECT, IO_NO_INCREMENT, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE,
-    IRP_MJ_DEVICE_CONTROL, KSPIN_LOCK, NTSTATUS, PCUNICODE_STRING, PEPROCESS, PIRP, PVOID,
-    STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
-    STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_NAME_TOO_LONG,
-    STATUS_NOT_A_DIRECTORY, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
+    IRP_MJ_DEVICE_CONTROL, KSPIN_LOCK, LARGE_INTEGER, NTSTATUS, PCUNICODE_STRING, PEPROCESS, PIRP,
+    PVOID, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_END_OF_FILE,
+    STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER,
+    STATUS_NAME_TOO_LONG, STATUS_NOT_A_DIRECTORY, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
     STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_NAME_COLLISION,
     STATUS_NOT_SUPPORTED, STATUS_REPARSE, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, TOKEN_USER,
 };
@@ -54,7 +55,10 @@ const IOCTL_SET_ICMP_POLICY: u32 = 0x0022_A00C;
 const IOCTL_QUERY_DRIVER_VERSION: u32 = 0x0022_A010;
 const IOCTL_QUERY_STATUS: u32 = 0x0022_6014;
 const IOCTL_SET_BOX_RULES: u32 = 0x0022_A018;
+const IOCTL_QUERY_AUDIT: u32 = 0x0022_601C;
+const IOCTL_SET_BOX_AUDIT: u32 = 0x0022_A020;
 const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
+const DRIVER_CAPABILITY_AUDIT_QUERY: u32 = 2;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
 const FLT_FILE_NAME_OPENED: u32 = 0x0000_0002;
 const FLT_FILE_NAME_QUERY_DEFAULT: u32 = 0x0000_0100;
@@ -110,6 +114,8 @@ const _: () = assert!(IOCTL_SET_ICMP_POLICY == ctl_code(0x22, 0x803, 0, 2));
 const _: () = assert!(IOCTL_QUERY_DRIVER_VERSION == ctl_code(0x22, 0x804, 0, 2));
 const _: () = assert!(IOCTL_QUERY_STATUS == ctl_code(0x22, 0x805, 0, 1));
 const _: () = assert!(IOCTL_SET_BOX_RULES == ctl_code(0x22, 0x806, 0, 2));
+const _: () = assert!(IOCTL_QUERY_AUDIT == ctl_code(0x22, 0x807, 0, 1));
+const _: () = assert!(IOCTL_SET_BOX_AUDIT == ctl_code(0x22, 0x808, 0, 2));
 
 const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -258,6 +264,8 @@ static POLICIES: PolicyTable = PolicyTable::new();
 static POLICY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 struct CompiledRule {
+    enabled: bool,
+    index: u32,
     action: u32,
     access: u32,
     process: Vec<u16>,
@@ -328,6 +336,142 @@ impl RuleTable {
 }
 
 static RULES: RuleTable = RuleTable::new();
+
+const AUDIT_MAX_PROCESS_CHARS: usize = 64;
+const AUDIT_MAX_PATH_CHARS: usize = 512;
+
+#[derive(Clone)]
+struct StoredAuditRecord {
+    seq: u64,
+    timestamp_ticks: u64,
+    result: u32,
+    access: u32,
+    rule_index: u32,
+    pid: u32,
+    process: Vec<u16>,
+    path: Vec<u16>,
+}
+
+struct AuditEntry {
+    box_id: [u8; 32],
+    token: [u8; audit::AUDIT_TOKEN_BYTES],
+    records: Vec<StoredAuditRecord>,
+    next_seq: u64,
+    dropped: u64,
+}
+
+struct AuditTable {
+    lock: UnsafeCell<KSPIN_LOCK>,
+    items: UnsafeCell<Vec<AuditEntry>>,
+}
+
+// SAFETY: accesses to `lock` and `items` are serialized by the spinlock.
+unsafe impl Sync for AuditTable {}
+
+impl AuditTable {
+    const fn new() -> Self {
+        Self {
+            lock: UnsafeCell::new(0),
+            items: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    unsafe fn init(&self) {
+        unsafe { KeInitializeSpinLock(self.lock.get()) };
+    }
+
+    fn locked<R>(&self, f: impl FnOnce(&mut Vec<AuditEntry>) -> R) -> R {
+        unsafe {
+            let irql = KeAcquireSpinLockRaiseToDpc(self.lock.get());
+            let result = f(&mut *self.items.get());
+            KeReleaseSpinLock(self.lock.get(), irql);
+            result
+        }
+    }
+
+    fn configure(
+        &self,
+        box_id: [u8; 32],
+        token: Option<[u8; audit::AUDIT_TOKEN_BYTES]>,
+    ) -> Option<AuditEntry> {
+        self.locked(|items| {
+            let old = items
+                .iter()
+                .position(|entry| entry.box_id == box_id)
+                .map(|pos| items.remove(pos));
+            if let Some(token) = token {
+                items.push(AuditEntry {
+                    box_id,
+                    token,
+                    records: Vec::new(),
+                    next_seq: 1,
+                    dropped: 0,
+                });
+            }
+            old
+        })
+    }
+
+    fn remove_by_box_id(&self, box_id: &[u8]) -> Option<AuditEntry> {
+        self.locked(|items| {
+            items
+                .iter()
+                .position(|entry| entry.box_id.as_slice() == box_id)
+                .map(|pos| items.remove(pos))
+        })
+    }
+
+    fn clear(&self) -> Vec<AuditEntry> {
+        self.locked(|items| core::mem::take(items))
+    }
+}
+
+static AUDITS: AuditTable = AuditTable::new();
+
+fn truncate_units(input: &[u16], max: usize) -> Vec<u16> {
+    input.iter().take(max).copied().collect()
+}
+
+fn current_time_ticks() -> u64 {
+    let mut now = LARGE_INTEGER::default();
+    unsafe {
+        KeQuerySystemTimePrecise(&mut now);
+        now.QuadPart.max(0) as u64
+    }
+}
+
+fn record_audit(
+    box_id: &[u8; 32],
+    pid: u32,
+    process: &[u16],
+    path: &[u16],
+    result: u32,
+    access: u32,
+    rule_index: u32,
+) {
+    let timestamp_ticks = current_time_ticks();
+    AUDITS.locked(|items| {
+        let Some(entry) = items.iter_mut().find(|entry| &entry.box_id == box_id) else {
+            return;
+        };
+        if entry.records.len() >= audit::AUDIT_RING_CAPACITY {
+            entry.records.remove(0);
+            entry.dropped = entry.dropped.saturating_add(1);
+        }
+        let seq = entry.next_seq;
+        entry.next_seq = entry.next_seq.wrapping_add(1);
+        entry.records.push(StoredAuditRecord {
+            seq,
+            timestamp_ticks,
+            result,
+            access,
+            rule_index,
+            pid,
+            process: truncate_units(process, AUDIT_MAX_PROCESS_CHARS),
+            path: truncate_units(path, AUDIT_MAX_PATH_CHARS),
+        });
+    });
+}
 
 struct DirQueryState {
     class: u32,
@@ -875,13 +1019,10 @@ unsafe fn handle_set_box_rules(buf: &[u8]) -> NTSTATUS {
     box_id.copy_from_slice(view.box_id);
     let mut compiled = Vec::with_capacity(view.rule_count as usize);
     let mut cursor = view.rules;
-    for _ in 0..view.rule_count {
+    for index in 0..view.rule_count {
         let Some(rule) = rules::next_rule(&mut cursor) else {
             return STATUS_INVALID_PARAMETER;
         };
-        if rule.enabled == 0 {
-            continue;
-        }
         let Some(process) = wire_units(rule.process) else {
             return STATUS_INVALID_PARAMETER;
         };
@@ -889,6 +1030,8 @@ unsafe fn handle_set_box_rules(buf: &[u8]) -> NTSTATUS {
             return STATUS_INVALID_PARAMETER;
         };
         compiled.push(CompiledRule {
+            enabled: rule.enabled == 1,
+            index,
             action: rule.action,
             access: rule.access,
             process,
@@ -900,6 +1043,102 @@ unsafe fn handle_set_box_rules(buf: &[u8]) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
+unsafe fn handle_set_box_audit(buf: &[u8]) -> NTSTATUS {
+    let Some(view) = audit::parse_audit_config(buf) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if view.box_id.len() != 32 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut box_id = [0u8; 32];
+    box_id.copy_from_slice(view.box_id);
+    let token = match view.token {
+        None => None,
+        Some(bytes) => {
+            if bytes.len() != audit::AUDIT_TOKEN_BYTES {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let mut token = [0u8; audit::AUDIT_TOKEN_BYTES];
+            token.copy_from_slice(bytes);
+            Some(token)
+        }
+    };
+    let old = AUDITS.configure(box_id, token);
+    drop(old);
+    STATUS_SUCCESS
+}
+
+unsafe fn handle_query_audit(
+    buffer: *mut u8,
+    input_len: u32,
+    output_len: u32,
+) -> Result<u32, NTSTATUS> {
+    if buffer.is_null()
+        || input_len == 0
+        || output_len < audit::AUDIT_RESPONSE_HEADER_BYTES as u32
+    {
+        return Err(STATUS_BUFFER_TOO_SMALL);
+    }
+    let (box_id, token, after_seq, max_records) = {
+        let input = unsafe { core::slice::from_raw_parts(buffer as *const u8, input_len as usize) };
+        let Some(view) = audit::parse_audit_query(input) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        if view.box_id.len() != 32 || view.token.len() != audit::AUDIT_TOKEN_BYTES {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mut box_id = [0u8; 32];
+        box_id.copy_from_slice(view.box_id);
+        let mut token = [0u8; audit::AUDIT_TOKEN_BYTES];
+        token.copy_from_slice(view.token);
+        (box_id, token, view.after_seq, view.max_records)
+    };
+    let snapshot = AUDITS.locked(|items| {
+        let entry = items.iter().find(|entry| entry.box_id == box_id)?;
+        if !audit::tokens_equal(&entry.token, &token) {
+            return None;
+        }
+        let dropped = entry.dropped;
+        let records: Vec<StoredAuditRecord> = entry
+            .records
+            .iter()
+            .filter(|record| record.seq > after_seq)
+            .cloned()
+            .collect();
+        Some((dropped, records))
+    });
+    let Some((dropped, records)) = snapshot else {
+        return Err(STATUS_ACCESS_DENIED);
+    };
+    let refs: Vec<audit::AuditRecordRef<'_>> = records
+        .iter()
+        .map(|record| audit::AuditRecordRef {
+            seq: record.seq,
+            timestamp_ticks: record.timestamp_ticks,
+            result: record.result,
+            access: record.access,
+            rule_index: record.rule_index,
+            pid: record.pid,
+            process: &record.process,
+            path: &record.path,
+        })
+        .collect();
+    let response = audit::encode_audit_response(
+        &refs,
+        after_seq,
+        dropped,
+        max_records,
+        output_len as usize,
+    );
+    if response.is_empty() || response.len() > output_len as usize {
+        return Err(STATUS_BUFFER_TOO_SMALL);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(response.as_ptr(), buffer, response.len());
+    }
+    Ok(response.len() as u32)
+}
+
 unsafe fn handle_remove_box(buf: &[u8]) -> NTSTATUS {
     let Some(box_id) = wire::parse_remove_box(buf) else {
         return STATUS_INVALID_PARAMETER;
@@ -908,6 +1147,8 @@ unsafe fn handle_remove_box(buf: &[u8]) -> NTSTATUS {
     drop(old);
     let old_rules = RULES.remove_by_box_id(box_id);
     drop(old_rules);
+    let old_audit = AUDITS.remove_by_box_id(box_id);
+    drop(old_audit);
     wfp::remove_box_policy(box_id);
     STATUS_SUCCESS
 }
@@ -3068,6 +3309,13 @@ unsafe fn virtualize_with_name(
     let volume = resolved.volume;
     let host_path: &[u16] = &resolved.nt_path;
     let base_route = virt::route_path(&cfg, &resolved.dos_path, access);
+    let protected = matches!(
+        base_route,
+        virt::Route::Invalid
+            | virt::Route::Box
+            | virt::Route::DenyBoxInternal
+            | virt::Route::DenySystemCritical
+    );
     let mut rule_route: Option<virt::Route> = None;
     if let Some(rule_set) = RULES.lookup(&policy.box_id) {
         if !rule_set.is_empty() {
@@ -3077,9 +3325,12 @@ unsafe fn virtualize_with_name(
                 virt::Access::Write => rules::RULE_ACCESS_WRITE,
                 virt::Access::Delete => rules::RULE_ACCESS_DELETE,
             };
+            let pid = unsafe { PsGetCurrentProcessId() } as usize as u32;
+            let outside = !precreate::path_within(&policy.box_dir, host_path)
+                && !precreate::path_within(&policy.profile_dir, host_path);
             for rule in rule_set.iter() {
                 if !rules::rule_matches(
-                    1,
+                    u32::from(rule.enabled),
                     rule.action,
                     rule.access,
                     &rule.process,
@@ -3091,23 +3342,48 @@ unsafe fn virtualize_with_name(
                     continue;
                 }
                 match rule.action {
-                    rules::RULE_ACTION_BLOCK => return unsafe { deny_pre_create(data) },
+                    rules::RULE_ACTION_BLOCK => {
+                        record_audit(
+                            &policy.box_id,
+                            pid,
+                            &process_name,
+                            &resolved.dos_path,
+                            audit::AUDIT_RESULT_BLOCKED,
+                            access_mask,
+                            rule.index,
+                        );
+                        return unsafe { deny_pre_create(data) };
+                    }
                     rules::RULE_ACTION_ALLOW => {
-                        if !precreate::path_within(&policy.box_dir, host_path)
-                            && !precreate::path_within(&policy.profile_dir, host_path)
-                        {
+                        if outside && !protected {
                             rule_route = Some(virt::Route::Host);
+                            record_audit(
+                                &policy.box_id,
+                                pid,
+                                &process_name,
+                                &resolved.dos_path,
+                                audit::AUDIT_RESULT_ALLOWED,
+                                access_mask,
+                                rule.index,
+                            );
                         }
                     }
                     rules::RULE_ACTION_ISOLATE => {
-                        if !precreate::path_within(&policy.box_dir, host_path)
-                            && !precreate::path_within(&policy.profile_dir, host_path)
-                        {
+                        if outside && !protected {
                             match access {
                                 virt::Access::Write => rule_route = Some(virt::Route::VirtualWrite),
                                 virt::Access::Delete => rule_route = Some(virt::Route::VirtualDelete),
                                 _ => {}
                             }
+                            record_audit(
+                                &policy.box_id,
+                                pid,
+                                &process_name,
+                                &resolved.dos_path,
+                                audit::AUDIT_RESULT_ISOLATED,
+                                access_mask,
+                                rule.index,
+                            );
                         }
                     }
                     _ => {}
@@ -3116,13 +3392,6 @@ unsafe fn virtualize_with_name(
             }
         }
     }
-    let protected = matches!(
-        base_route,
-        virt::Route::Invalid
-            | virt::Route::Box
-            | virt::Route::DenyBoxInternal
-            | virt::Route::DenySystemCritical
-    );
     let route = match rule_route {
         Some(route) if !protected => route,
         _ => base_route,
@@ -4192,6 +4461,8 @@ unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt:
         drop(policies);
         let rule_sets = RULES.clear();
         drop(rule_sets);
+        let audits = AUDITS.clear();
+        drop(audits);
         delete_status_device();
     }
     STATUS_SUCCESS
@@ -4351,7 +4622,7 @@ unsafe fn handle_query_driver_status(
         core::ptr::write_unaligned(buffer.add(4) as *mut u32, icmp::ICMP_WIRE_VERSION);
         core::ptr::write_unaligned(
             buffer.add(8) as *mut u32,
-            DRIVER_CAPABILITY_STATUS_QUERY,
+            DRIVER_CAPABILITY_STATUS_QUERY | DRIVER_CAPABILITY_AUDIT_QUERY,
         );
     }
     STATUS_SUCCESS
@@ -4385,6 +4656,14 @@ unsafe extern "C" fn dispatch_device_control(
                         information = 12;
                     }
                     status
+                } else if ioctl == IOCTL_QUERY_AUDIT {
+                    match handle_query_audit(buffer as *mut u8, input_len, output_len) {
+                        Ok(len) => {
+                            information = len as u64;
+                            STATUS_SUCCESS
+                        }
+                        Err(status) => status,
+                    }
                 } else {
                     STATUS_ACCESS_DENIED
                 }
@@ -4401,6 +4680,7 @@ unsafe extern "C" fn dispatch_device_control(
                 match ioctl {
                     IOCTL_SET_BOX_POLICY => handle_set_box_policy(input),
                     IOCTL_SET_BOX_RULES => handle_set_box_rules(input),
+                    IOCTL_SET_BOX_AUDIT => handle_set_box_audit(input),
                     IOCTL_SET_ICMP_POLICY => handle_set_icmp_policy(input),
                     IOCTL_REMOVE_BOX => handle_remove_box(input),
                     _ => STATUS_INVALID_DEVICE_REQUEST,
@@ -4427,6 +4707,7 @@ pub unsafe extern "system" fn driver_entry(
     unsafe {
         POLICIES.init();
         RULES.init();
+        AUDITS.init();
         DIR_STATES.init();
         DELETE_OPENS.init();
         PENDING_DISPOSITIONS.init();

@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础与 V3-22/V3-23 文件规则基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件规则基础与 V3-27 文件规则审计基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -34,10 +34,10 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - `platform::process` 提供 `terminate_process` / `suspend_process` / `resume_process`；测试覆盖协议 JSON、活跃会话/Job 成员校验、无效 PID 与缺失账户拒绝、helper 派发、helper 二进制独立模式以及宿主机子进程挂起/恢复/终止；
   - 尚未实现整盒冻结/恢复（V3-02）、逐进程挂起状态/事件与真实沙盒账户下的 OS/VM 运行验证；helper 的 SID 匹配成功路径尚未在真实盒账户上运行验证。
 - **V3-09（基础）**：已实现驱动只读状态查询通道：
-  - 驱动新增 `\Device\IsoboxStatus` / `\\.\IsoboxStatus` 只读设备（独立于仅管理员可访问的 `\\.\IsoboxControl`），SDDL 仅授予 SYSTEM/Administrators 完全访问和交互用户 `GR`（通用读）；该设备只允许一个只读状态 IOCTL，其他 IOCTL 一律 `STATUS_ACCESS_DENIED`，不会暴露写控制面；
-  - 新 IOCTL `0x00226014` 返回 12 字节：协议版本、ICMP 协议版本、能力位（当前值 1 表示状态查询能力）；
+  - 驱动新增 `\Device\IsoboxStatus` / `\\.\IsoboxStatus` 只读设备（独立于仅管理员可访问的 `\\.\IsoboxControl`），SDDL 仅授予 SYSTEM/Administrators 完全访问和交互用户 `GR`（通用读）；该设备只允许只读状态查询与带令牌认证的审计查询（见 V3-27），其他 IOCTL 一律 `STATUS_ACCESS_DENIED`，不会暴露写控制面；
+  - 新 IOCTL `0x00226014` 返回 12 字节：协议版本、ICMP 协议版本、能力位（当前值 3：bit0 状态查询、bit1 审计查询）；
   - 新增 `DriverStatus`（serde 可序列化）、`decode_driver_status`、`DriverStatus::compatible`、`query_driver_status`、`Isobox::driver_status()`，非提权宿主无需 UAC 即可查询驱动是否连接及协议/能力；
-  - 尚未实现驱动断开/重载事件推送、更多能力位（规则/审计/询问）以及测试签名 VM 运行时验证；状态查询不包含敏感盒路径或策略内容。
+  - 尚未实现驱动断开/重载事件推送、规则/询问能力位以及测试签名 VM 运行时验证；状态查询不包含敏感盒路径或策略内容。
 - **V3-01 / V3-02（基础）**：已实现盒元数据、归档状态与对应持久化抽象：
   - 新增 `BoxMetadata`（`archived`、`archived_at_ms`、`template_id`、`template_version`）、`BoxMetaStore`、`MetadataStoreError`（现有 `SnapshotMetaError` 的别名）与默认 `FileBoxMetaStore`；
   - 新增 `IsoboxStores` 与 `Isobox::with_stores(...)`，应用可同时注入自己的快照元数据存储和盒元数据存储；`FileBoxMetaStore` 默认写入盒目录 `box-meta.json`；
@@ -59,7 +59,13 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `RuleStore` 抽象、默认 `FileRuleStore`（`<box_dir>/rules.json`）以及 `Isobox::with_rule_store(...)`、`box_rules` / `set_box_rules`；应用可注入自己的持久存储；规则保存前展开 `%ENV%`、规范化路径并校验绝对 `<drive>:\` 路径与进程名；
   - 规则当前仅支持文件类别，并要求盒策略启用 `virtualization.files = true` 且 `strategy = virtualize`，否则 `start_session` 返回 `IsoboxError::Rules(RuleError::UnsupportedPolicy)`。会话启动前将规则物化到盒目录缓存供提权 helper 读取，helper 在应用虚拟化策略后通过新 IOCTL `0x0022A018` 下发；驱动维护按盒的编译规则表并在 `REMOVE_BOX`/卸载时清理；
   - 内核在 pre-create 阶段对目标路径与进程映像名评估规则：`block` 拒绝访问，`isolate` 在盒目录/profile 外强制文件写入/删除进入虚拟层，`allow` 在盒目录/profile 外放行直接写宿主；盒目录内部与系统关键路径保护优先；
-  - 尚未实现：规则 ID/作用域/模板来源/规则包导入导出/模拟器、`ask` 动作、注册表/网络/剪贴板/进程规则类别、命中规则审计事件与完整 VM 运行时验证。
+  - 尚未实现：规则 ID/作用域/模板来源/规则包导入导出/模拟器、`ask` 动作、注册表/网络/剪贴板/进程规则类别与完整 VM 运行时验证（文件规则命中审计见 V3-27 基础）。
+- **V3-27（基础，文件规则审计）**：已实现内核文件规则命中审计与令牌认证只读查询通道：
+  - 驱动在 pre-create 阶段对实际生效的 `block`/`allow`/`isolate` 文件规则命中生成 `AuditRecord`（`seq`、时间戳、PID、进程映像名、目标 DOS 路径、访问类型、结果、规则索引），按盒维护有界 256 条 ring 与 `dropped` 计数；规则索引对应保存的完整 `RuleSet` 顺序（含 disabled 规则）；
+  - 新增管理 IOCTL `0x0022A020`（`SET_BOX_AUDIT`）：helper 应用虚拟化策略时读取 `<box_dir>/audit.token`（`start_session` 每次生成的 32 字节随机令牌），配置令牌并清空旧 ring；无令牌时清除该盒审计配置；`REMOVE_BOX` 与驱动卸载同步清理；
+  - 只读状态设备新增 IOCTL `0x0022601C`（`QUERY_AUDIT`）：调用方提交 `box_id`、32 字节令牌、`after_seq` 与 `max_records`（1..=256）；驱动常量时间比较令牌后返回最多 `max_records` 条记录，响应包含 `dropped`、`next_seq`、`has_more`；无效令牌/未知盒返回 `STATUS_ACCESS_DENIED`；
+  - 新增 `AuditResult`、`AuditRecord`、`AuditBatch`、`AuditError`、`Isobox::query_audit(box_id, after_seq)`（默认每次请求 128 条，调用方按 `next_seq` 续查），以及 `encode_box_audit`、`encode_audit_query`、`decode_audit_batch`、`query_box_audit`、`DRIVER_AUDIT_PROTOCOL_VERSION=1` 与 `DRIVER_CAPABILITY_AUDIT_QUERY=2` 能力位；解码将 FILETIME ticks 转为 Unix ms，驱动单条记录截断为进程名最多 64 字符、路径最多 512 字符；
+  - 尚未实现：默认虚拟化/拒绝写入/重定向及注册表/网络决策审计、字节数统计、稳定规则 ID、事件推送/后台实时通道、审计持久化/过滤查询/时间线/导出与测试签名 VM 运行时验证；当前仅规则命中审计且 ring 容量 256，溢出丢弃计数，令牌文件位于盒目录（依赖盒目录 ACL 不被沙盒账户/其他用户读取）。
 
 ---
 
@@ -232,14 +238,14 @@ v3 不引入 UI 框架、HTTP 服务、Tauri 命令、ChakraUI 或本地化资�
 | 多存储根/盘符展示 | 应用可为每个根目录建立独立 `Isobox` 实例并聚合列表 | 需要应用自己维护 BoxId → 根目录映射、删除路由与跨实例列表；不是 v3 的单库多池模型 |
 | 应用侧元数据、标签、归档展示 | 应用数据库按 BoxId 保存，并订阅删除事件清理 | 不改变库中盒的实际运行状态；归档/冻结不能只改展示标签 |
 | 文件层浏览/粗略大小统计 | 应用扫描盒目录并在 UI 中打开路径 | 需要先补齐稳定路径访问器；虚拟层/墓碑语义、配额和清理不能靠 UI 猜测（见下文修正项） |
-| 规则编辑器与模拟 UI | 应用保存草稿并展示校验/模拟结果 | 没有驱动规则引擎时不能真正执行；模拟只能是应用侧预览，不能宣称隔离已生效 |
+| 规则编辑器与模拟 UI | 应用保存草稿并展示校验/模拟结果 | 文件规则已有驱动 pre-create 执行；模拟仍只能是应用侧预览，不能宣称未实现的规则类别已生效 |
 
 ### 不能在应用层可靠实现的内容
 
 以下能力缺少数据源或安全边界，放在应用层只能是绕过库的脆弱实现，不能作为正式能力：
 
-- **文件/注册表/剪贴板/进程规则执行**：驱动当前只接受固定的盒策略（文件虚拟化开关、写入策略、映射、注册表映射）和按 SID 的粗粒度网络策略，没有规则引擎；用户态 hook 或独立服务无法可靠约束不可信沙盒进程。
-- **拦截审计日志、规则命中和时间线**：驱动不向用户态回传逐次 I/O/网络决策结果，现有事件只有生命周期、进程和策略告警；应用层无法事后还原“已阻止/已隔离 + 命中规则 + 精确字节数”。
+- **文件/注册表/剪贴板/进程规则执行**：驱动已支持有序文件规则执行（V3-23 文件规则基础）；注册表/剪贴板/进程规则执行仍缺失，用户态 hook 或独立服务无法可靠约束不可信沙盒进程。
+- **拦截审计日志、规则命中和时间线**：文件规则命中审计通道（V3-27 基础）已实现；默认虚拟化/拒绝写入/重定向、网络决策、命中规则 ID 与精确字节数仍未回传，持久查询/时间线/导出也尚未实现，应用层无法自行补齐这些内核事实。
 - **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：当前 WFP 规则没有端口、重定向或连接跟踪；应用自建 WFP/代理会与库的策略和安全边界分离。
 - **Ask 权限询问、进程签名校验、系统调用规则**：需要内核/驱动与用户态的同步决策通道；应用层无法拦截并等待用户响应。
 - **运行中会话冻结、整盒进程控制、非提权驱动状态查询**：单进程 `terminate_process`/`suspend_process`/`resume_process` 与只读 `driver_status` 已在库/helper 中实现；整盒冻结/恢复与 Job 句柄控制仍需库特权通道。应用直接 `OpenProcess`/访问控制设备会受权限限制，并带来 PID 复用与非法操作风险。

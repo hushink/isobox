@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub mod audit;
 pub mod dir_enum;
 pub mod icmp;
 pub mod precreate;
