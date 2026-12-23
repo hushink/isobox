@@ -737,19 +737,43 @@ pub fn is_process_elevated() -> Result<bool, PlatformError> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut returned = 0u32;
-        let result = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned,
-        );
+        let result = (|| -> Result<bool, PlatformError> {
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut returned = 0u32;
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )?;
+            if elevation.TokenIsElevated == 0 {
+                return Ok(false);
+            }
+            token_has_enabled_administrators(token)
+        })();
         let _ = CloseHandle(token);
-        result?;
-        Ok(elevation.TokenIsElevated != 0)
+        result
     }
+}
+
+fn token_has_enabled_administrators(token: HANDLE) -> Result<bool, PlatformError> {
+    let groups_buf = token_info_buffer(token, TokenGroups)?;
+    let groups = unsafe { &*(groups_buf.as_ptr() as *const TOKEN_GROUPS) };
+    let count = groups.GroupCount as usize;
+    let entries = ptr::addr_of!(groups.Groups) as *const SID_AND_ATTRIBUTES;
+    for index in 0..count {
+        let entry = unsafe { &*entries.add(index) };
+        // SAFER restricted tokens can keep TokenElevation set while the
+        // Administrators group is deny-only, so require an enabled group.
+        if entry.Attributes & 0x10 != 0 || entry.Attributes & 0x4 == 0 {
+            continue;
+        }
+        if is_administrators_sid(entry.Sid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn dir_writable_by_current_user(dir: &Path) -> Result<bool, PlatformError> {
