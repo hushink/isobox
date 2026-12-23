@@ -61,6 +61,9 @@ pub enum EventKind {
     PolicyChanged {
         box_id: BoxId,
     },
+    BoxMetadataChanged {
+        box_id: BoxId,
+    },
     /// A policy was applied with reduced enforcement (for example ICMP
     /// filtering requested while the kernel driver is unavailable).
     PolicyWarning {

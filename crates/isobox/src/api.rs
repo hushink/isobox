@@ -14,7 +14,8 @@ use crate::id::BoxId;
 use crate::layout::Layout;
 use crate::mapping::{effective_mappings, same_host_path};
 use crate::persistence::{
-    FileSnapshotMetaStore, SnapshotInfo, SnapshotMetaError, SnapshotMetaStore,
+    BoxMetaStore, BoxMetadata, FileBoxMetaStore, IsoboxStores, SnapshotInfo, SnapshotMetaError,
+    SnapshotMetaStore,
 };
 use crate::platform::env::{
     encode_env_block, host_env, merge_env, sandbox_identity_env, sandbox_profile_env,
@@ -24,7 +25,9 @@ use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
 use crate::policy::Policy;
 use crate::registry::same_registry_key;
-use crate::runtime::{self, ProcessInfo, SessionInfo, SessionRegistry, SessionState};
+use crate::runtime::{
+    self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
+};
 use crate::snapshot::{self, ExportArea, SnapshotError};
 use crate::store::{BoxRecord, Store, StoreError};
 
@@ -105,6 +108,7 @@ pub struct Isobox {
     helper: Arc<dyn HelperClient>,
     sessions: Arc<SessionRegistry>,
     snapshot_store: Arc<dyn SnapshotMetaStore>,
+    box_meta_store: Arc<dyn BoxMetaStore>,
     next_session_id: AtomicU64,
 }
 
@@ -130,8 +134,8 @@ impl Isobox {
 
     pub fn with_helper(root: impl Into<PathBuf>, helper: Arc<dyn HelperClient>) -> Self {
         let root = root.into();
-        let snapshot_store = Arc::new(FileSnapshotMetaStore::new(root.clone()));
-        Self::with_snapshot_store(root, helper, snapshot_store)
+        let stores = IsoboxStores::file_backed(root.clone());
+        Self::with_stores(root, helper, stores)
     }
 
     /// Construct with an application-provided snapshot metadata store. The
@@ -142,12 +146,27 @@ impl Isobox {
         helper: Arc<dyn HelperClient>,
         snapshot_store: Arc<dyn SnapshotMetaStore>,
     ) -> Self {
+        let root = root.into();
+        let stores = IsoboxStores {
+            snapshot_meta: snapshot_store,
+            box_meta: Arc::new(FileBoxMetaStore::new(root.clone())),
+        };
+        Self::with_stores(root, helper, stores)
+    }
+
+    /// Construct with fully application-provided metadata persistence backends.
+    pub fn with_stores(
+        root: impl Into<PathBuf>,
+        helper: Arc<dyn HelperClient>,
+        stores: IsoboxStores,
+    ) -> Self {
         Isobox {
             store: Store::new(root),
             hub: Arc::new(EventHub::new()),
             helper,
             sessions: Arc::new(SessionRegistry::new()),
-            snapshot_store,
+            snapshot_store: stores.snapshot_meta,
+            box_meta_store: stores.box_meta,
             next_session_id: AtomicU64::new(0),
         }
     }
@@ -162,6 +181,82 @@ impl Isobox {
 
     pub fn get_box(&self, id: &BoxId) -> Result<BoxRecord, IsoboxError> {
         Ok(self.store.get(id)?)
+    }
+
+    /// Box rows combined with runtime state and persisted UI metadata.
+    pub fn list_box_summaries(&self) -> Result<Vec<BoxSummary>, IsoboxError> {
+        let boxes = self.store.list()?;
+        let mut out = Vec::with_capacity(boxes.len());
+        for rec in boxes {
+            let metadata = self.box_meta_store.get(&rec.id)?.unwrap_or_default();
+            let active_session = self.sessions.get(&rec.id);
+            let state = if metadata.archived {
+                BoxState::Archived
+            } else if active_session.is_some() {
+                BoxState::Running
+            } else {
+                BoxState::Stopped
+            };
+            out.push(BoxSummary {
+                box_id: rec.id,
+                display_name: rec.display_name,
+                created_at_ms: rec.created_at_ms,
+                state,
+                metadata,
+                active_session,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn box_metadata(&self, id: &BoxId) -> Result<BoxMetadata, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.box_meta_store.get(id)?.unwrap_or_default())
+    }
+
+    pub fn set_box_metadata(&self, id: &BoxId, metadata: &BoxMetadata) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        let mut normalized = metadata.clone();
+        if normalized.archived {
+            if normalized.archived_at_ms.is_none() {
+                normalized.archived_at_ms = Some(runtime::now_ms());
+            }
+        } else {
+            normalized.archived_at_ms = None;
+        }
+        self.box_meta_store.put(id, &normalized)?;
+        self.hub
+            .publish(EventKind::BoxMetadataChanged { box_id: id.clone() });
+        Ok(())
+    }
+
+    /// Archive a box. Archived boxes cannot start sessions until unarchived.
+    pub fn archive_box(&self, id: &BoxId) -> Result<(), IsoboxError> {
+        let layout = self.store.layout();
+        let _lock = acquire_exclusive(layout, id)?;
+        let mut metadata = self.box_metadata(id)?;
+        if !metadata.archived {
+            metadata.archived = true;
+            metadata.archived_at_ms = Some(runtime::now_ms());
+            self.box_meta_store.put(id, &metadata)?;
+            self.hub
+                .publish(EventKind::BoxMetadataChanged { box_id: id.clone() });
+        }
+        Ok(())
+    }
+
+    pub fn unarchive_box(&self, id: &BoxId) -> Result<(), IsoboxError> {
+        let layout = self.store.layout();
+        let _lock = acquire_exclusive(layout, id)?;
+        let mut metadata = self.box_metadata(id)?;
+        if metadata.archived {
+            metadata.archived = false;
+            metadata.archived_at_ms = None;
+            self.box_meta_store.put(id, &metadata)?;
+            self.hub
+                .publish(EventKind::BoxMetadataChanged { box_id: id.clone() });
+        }
+        Ok(())
     }
 
     pub fn subscribe(&self) -> Receiver<Event> {
@@ -300,6 +395,7 @@ impl Isobox {
             self.store.remove(id)?;
         }
         self.snapshot_store.remove_box(id)?;
+        self.box_meta_store.remove_box(id)?;
         self.hub
             .publish(EventKind::BoxDeleted { box_id: id.clone() });
         Ok(())
@@ -443,6 +539,13 @@ impl Isobox {
             ));
         }
         let rec = self.store.get(id)?;
+        if self
+            .box_meta_store
+            .get(id)?
+            .is_some_and(|metadata| metadata.archived)
+        {
+            return Err(IsoboxError::BoxArchived(id.clone()));
+        }
         let layout = self.store.layout();
         let lock = acquire_exclusive(layout, id)?;
 
@@ -735,6 +838,7 @@ pub enum IsoboxError {
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
     SessionNotActive(BoxId),
+    BoxArchived(BoxId),
     MissingCredential(BoxId),
     InvalidStart(String),
     DefaultRootUnavailable,
@@ -755,6 +859,9 @@ impl fmt::Display for IsoboxError {
             }
             IsoboxError::SessionNotActive(id) => {
                 write!(f, "box has no active session: {id}")
+            }
+            IsoboxError::BoxArchived(id) => {
+                write!(f, "box is archived: {id}")
             }
             IsoboxError::MissingCredential(id) => {
                 write!(f, "box has no stored credential: {id}")

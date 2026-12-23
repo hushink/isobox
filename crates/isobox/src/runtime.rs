@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::id::BoxId;
+use crate::persistence::BoxMetadata;
 use crate::platform::job::Job;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +26,25 @@ pub struct SessionInfo {
 #[non_exhaustive]
 pub enum SessionState {
     Running,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum BoxState {
+    Stopped,
+    Running,
+    Archived,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoxSummary {
+    pub box_id: BoxId,
+    pub display_name: String,
+    pub created_at_ms: u64,
+    pub state: BoxState,
+    pub metadata: BoxMetadata,
+    pub active_session: Option<SessionInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

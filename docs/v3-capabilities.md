@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-06/V3-07 运行时查询与 V3-11/V3-15/V3-16 快照/存储基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07 运行时查询与 V3-11/V3-15/V3-16 快照/存储基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -28,6 +28,12 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 会话注册表仅保存在当前 `Isobox` 实例内存中，进程结束/宿主退出后自动清理，**不新增持久化存储**；
   - 进程详情通过 Win32 API 尽力获取：PID/PPID、进程名、映像路径、命令行、启动时间、线程数、句柄数、累计 CPU 毫秒、工作集与私有字节；跨账户/受保护进程部分字段可能为空；
   - 尚未实现冷冻/恢复、单进程终止、进程瞬时 CPU 百分比及驱动状态查询（需后续能力与特权通道决策）。
+- **V3-01 / V3-02（基础）**：已实现盒元数据、归档状态与对应持久化抽象：
+  - 新增 `BoxMetadata`（`archived`、`archived_at_ms`、`template_id`、`template_version`）、`BoxMetaStore`、`MetadataStoreError`（现有 `SnapshotMetaError` 的别名）与默认 `FileBoxMetaStore`；
+  - 新增 `IsoboxStores` 与 `Isobox::with_stores(...)`，应用可同时注入自己的快照元数据存储和盒元数据存储；`FileBoxMetaStore` 默认写入盒目录 `box-meta.json`；
+  - 新增 `Isobox::box_metadata`、`set_box_metadata`、`archive_box`、`unarchive_box`、`list_box_summaries`、`BoxState`、`BoxSummary` 与 `EventKind::BoxMetadataChanged`；
+  - 归档需要无活动会话；归档盒 `start_session` 返回 `BoxArchived`；删除盒同步清理元数据存储；
+  - 尚未实现运行中冻结/恢复（需要进程控制/特权通道）、模板库规则继承与自动应用；`BoxState::Frozen` 暂未加入。
 - **V3-11（基础）/ V3-15（基础）/ V3-16（基础）**：已实现虚拟层路径访问器、快照覆盖虚拟层与快照元数据抽象存储：
   - `Layout::virtual_dir()`、`Layout::snapshot_virtual_dir()`；`snapshot::export` 保持 profile 兼容，新增 `ExportArea::{Profile, Virtual}` 与 `export_area`；
   - 快照内容 = profile 目录 + 伴生 `<name>.virtual` 目录（虚拟文件层）；恢复原子交换两者，重置同时清空 profile 与虚拟层；旧快照（无 `.virtual`）恢复时移除当前虚拟层；

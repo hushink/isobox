@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -155,6 +156,92 @@ impl SnapshotMetaStore for FileSnapshotMetaStore {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
+        }
+    }
+}
+
+pub type MetadataStoreError = SnapshotMetaError;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoxMetadata {
+    pub archived: bool,
+    pub archived_at_ms: Option<u64>,
+    pub template_id: Option<String>,
+    pub template_version: Option<String>,
+}
+
+/// Application-provided persistence for box lifecycle/template metadata.
+pub trait BoxMetaStore: Send + Sync {
+    fn get(&self, box_id: &BoxId) -> Result<Option<BoxMetadata>, MetadataStoreError>;
+    fn put(&self, box_id: &BoxId, metadata: &BoxMetadata) -> Result<(), MetadataStoreError>;
+    fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError>;
+}
+
+/// Default standalone implementation persisting box metadata beside box files.
+pub struct FileBoxMetaStore {
+    root: PathBuf,
+}
+
+impl FileBoxMetaStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        FileBoxMetaStore { root: root.into() }
+    }
+
+    fn path(&self, id: &BoxId) -> PathBuf {
+        Layout::new(self.root.clone())
+            .box_dir(id)
+            .join("box-meta.json")
+    }
+}
+
+impl BoxMetaStore for FileBoxMetaStore {
+    fn get(&self, box_id: &BoxId) -> Result<Option<BoxMetadata>, MetadataStoreError> {
+        match fs::read_to_string(self.path(box_id)) {
+            Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn put(&self, box_id: &BoxId, metadata: &BoxMetadata) -> Result<(), MetadataStoreError> {
+        let path = self.path(box_id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(metadata)?;
+        let tmp = path.with_file_name(format!(".box-meta.tmp-{}", BoxId::generate().as_str()));
+        fs::write(&tmp, &bytes)?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError> {
+        match fs::remove_file(self.path(box_id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Pluggable persistence set for an [`Isobox`] instance. Applications may
+/// provide their own backends for either field; `file_backed` supplies the
+/// standalone defaults.
+pub struct IsoboxStores {
+    pub snapshot_meta: Arc<dyn SnapshotMetaStore>,
+    pub box_meta: Arc<dyn BoxMetaStore>,
+}
+
+impl IsoboxStores {
+    pub fn file_backed(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        IsoboxStores {
+            snapshot_meta: Arc::new(FileSnapshotMetaStore::new(root.clone())),
+            box_meta: Arc::new(FileBoxMetaStore::new(root)),
         }
     }
 }
