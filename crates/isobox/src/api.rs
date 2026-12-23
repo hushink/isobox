@@ -49,6 +49,10 @@ use crate::registry::same_registry_key;
 use crate::registry_rules::{RegistryRuleError, RegistryRuleSet};
 use crate::registry_value_rules::{RegistryValueRuleError, RegistryValueRuleSet};
 use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
+use crate::rule_pack::{
+    RulePack, RulePackError, RulePackImportMode, RulePackImportOutcome, RulePackInfo,
+    RULE_PACK_VERSION,
+};
 use crate::snapshot_policy::{
     FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
     SnapshotPolicyStore,
@@ -903,6 +907,147 @@ impl Isobox {
         let layout = self.store.layout();
         let _lock = acquire_exclusive(layout, id)?;
         apply_snapshot_retention_locked(&self.hub, layout, id, &self.snapshot_store, &policy)
+    }
+
+    /// Export all rule categories for a box as a versioned JSON rule pack.
+    pub fn export_rule_pack(&self, id: &BoxId, dest: &Path) -> Result<RulePackInfo, IsoboxError> {
+        let rec = self.store.get(id)?;
+        if dest.exists() {
+            return Err(RulePackError::AlreadyExists(dest.to_path_buf()).into());
+        }
+        let pack = RulePack {
+            version: RULE_PACK_VERSION,
+            name: Some(rec.display_name),
+            exported_at_ms: runtime::now_ms(),
+            rules: self.rule_store.get(id)?.unwrap_or_default(),
+            registry_rules: self.rule_store.get_registry(id)?.unwrap_or_default(),
+            process_rules: self.rule_store.get_process(id)?.unwrap_or_default(),
+            inbound_rules: self.rule_store.get_inbound(id)?.unwrap_or_default(),
+            registry_value_rules: self.rule_store.get_registry_values(id)?.unwrap_or_default(),
+            icmp_rules: self.rule_store.get_icmp_rules(id)?.unwrap_or_default(),
+            network_rules: self.network_rule_store.get(id)?.unwrap_or_default(),
+        }
+        .validate_and_expand()?;
+        let bytes = serde_json::to_vec_pretty(&pack).map_err(RulePackError::Json)?;
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(RulePackError::Io)?;
+        }
+        let tmp = dest.with_file_name(format!(".rule-pack.tmp-{}", BoxId::generate().as_str()));
+        let result = (|| -> Result<(), IsoboxError> {
+            std::fs::write(&tmp, &bytes).map_err(RulePackError::Io)?;
+            if dest.exists() {
+                return Err(RulePackError::AlreadyExists(dest.to_path_buf()).into());
+            }
+            std::fs::rename(&tmp, dest).map_err(RulePackError::Io)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result?;
+        Ok(RulePackInfo {
+            path: dest.to_path_buf(),
+            version: pack.version,
+            name: pack.name.clone(),
+            total_rules: pack.total_rules(),
+        })
+    }
+
+    /// Import a rule pack into a box, either replacing all rules or appending
+    /// them after existing rules (existing rules take priority).
+    pub fn import_rule_pack(
+        &self,
+        id: &BoxId,
+        source: &Path,
+        mode: RulePackImportMode,
+    ) -> Result<RulePackImportOutcome, IsoboxError> {
+        self.store.get(id)?;
+        let meta = std::fs::metadata(source).map_err(RulePackError::Io)?;
+        if meta.len() > 8 * 1024 * 1024 {
+            return Err(RulePackError::InvalidPack("rule pack is too large".to_string()).into());
+        }
+        let text = std::fs::read_to_string(source).map_err(RulePackError::Io)?;
+        let pack: RulePack =
+            serde_json::from_str(&text).map_err(RulePackError::Json)?;
+        let pack = pack.validate_and_expand()?;
+        let imported_rules = pack.total_rules();
+        let final_pack = match mode {
+            RulePackImportMode::Replace => pack,
+            RulePackImportMode::Merge => {
+                let mut rules = self.rule_store.get(id)?.unwrap_or_default().rules;
+                rules.extend(pack.rules.rules);
+                let mut registry_rules = self
+                    .rule_store
+                    .get_registry(id)?
+                    .unwrap_or_default()
+                    .rules;
+                registry_rules.extend(pack.registry_rules.rules);
+                let mut process_rules = self
+                    .rule_store
+                    .get_process(id)?
+                    .unwrap_or_default()
+                    .rules;
+                process_rules.extend(pack.process_rules.rules);
+                let mut inbound_rules = self
+                    .rule_store
+                    .get_inbound(id)?
+                    .unwrap_or_default()
+                    .rules;
+                inbound_rules.extend(pack.inbound_rules.rules);
+                let mut registry_value_rules = self
+                    .rule_store
+                    .get_registry_values(id)?
+                    .unwrap_or_default()
+                    .rules;
+                registry_value_rules.extend(pack.registry_value_rules.rules);
+                let mut icmp_rules = self.rule_store.get_icmp_rules(id)?.unwrap_or_default().rules;
+                icmp_rules.extend(pack.icmp_rules.rules);
+                let network_rules = crate::rule_pack::merge_network_rules(
+                    self.network_rule_store.get(id)?.unwrap_or_default(),
+                    pack.network_rules,
+                );
+                RulePack {
+                    version: pack.version,
+                    name: pack.name.clone(),
+                    exported_at_ms: pack.exported_at_ms,
+                    rules: RuleSet { rules },
+                    registry_rules: RegistryRuleSet {
+                        rules: registry_rules,
+                    },
+                    process_rules: ProcessRuleSet {
+                        rules: process_rules,
+                    },
+                    inbound_rules: InboundRuleSet {
+                        rules: inbound_rules,
+                    },
+                    registry_value_rules: RegistryValueRuleSet {
+                        rules: registry_value_rules,
+                    },
+                    icmp_rules: IcmpRuleSet { rules: icmp_rules },
+                    network_rules,
+                }
+                .validate_and_expand()?
+            }
+        };
+        self.rule_store.put(id, &final_pack.rules)?;
+        self.rule_store
+            .put_registry(id, &final_pack.registry_rules)?;
+        self.rule_store.put_process(id, &final_pack.process_rules)?;
+        self.rule_store.put_inbound(id, &final_pack.inbound_rules)?;
+        self.rule_store
+            .put_registry_values(id, &final_pack.registry_value_rules)?;
+        self.rule_store
+            .put_icmp_rules(id, &final_pack.icmp_rules)?;
+        self.network_rule_store
+            .put(id, &final_pack.network_rules)?;
+        Ok(RulePackImportOutcome {
+            version: final_pack.version,
+            mode,
+            imported_rules,
+            total_rules: final_pack.total_rules(),
+        })
     }
 
     pub fn subscribe(&self) -> Receiver<Event> {
@@ -2708,6 +2853,7 @@ pub enum IsoboxError {
     Platform(PlatformError),
     Mapping(crate::mapping::MappingError),
     Rules(RuleError),
+    RulePack(RulePackError),
     RegistryRules(RegistryRuleError),
     RegistryValueRules(RegistryValueRuleError),
     ProcessRules(ProcessRuleError),
@@ -2746,6 +2892,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Platform(e) => write!(f, "{e}"),
             IsoboxError::Mapping(e) => write!(f, "{e}"),
             IsoboxError::Rules(e) => write!(f, "{e}"),
+            IsoboxError::RulePack(e) => write!(f, "{e}"),
             IsoboxError::RegistryRules(e) => write!(f, "{e}"),
             IsoboxError::RegistryValueRules(e) => write!(f, "{e}"),
             IsoboxError::ProcessRules(e) => write!(f, "{e}"),
@@ -2853,6 +3000,12 @@ impl From<VirtualLayerError> for IsoboxError {
 impl From<RuleError> for IsoboxError {
     fn from(e: RuleError) -> Self {
         IsoboxError::Rules(e)
+    }
+}
+
+impl From<RulePackError> for IsoboxError {
+    fn from(e: RulePackError) -> Self {
+        IsoboxError::RulePack(e)
     }
 }
 

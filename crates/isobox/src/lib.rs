@@ -31,6 +31,7 @@ pub mod registry_rules;
 pub mod registry_value_rules;
 pub mod rules;
 pub mod runtime;
+pub mod rule_pack;
 pub mod signature;
 pub mod snapshot;
 pub mod snapshot_archive;
@@ -86,6 +87,10 @@ pub use registry_value_rules::{
     RegistryValueRule, RegistryValueRuleError, RegistryValueRuleSet,
 };
 pub use rules::{FileRule, FileRuleStore, RuleAccess, RuleAction, RuleError, RuleSet, RuleStore};
+pub use rule_pack::{
+    RULE_PACK_VERSION, RulePack, RulePackError, RulePackImportMode, RulePackImportOutcome,
+    RulePackInfo,
+};
 pub use runtime::{BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionState};
 pub use signature::{
     ProcessSignature, SignatureError, SignatureStatus, verify_process_signature, verify_signature,
