@@ -173,7 +173,13 @@ pub(crate) fn stable_rule_id(
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     hash = fnv_u32(hash, rule_action_code(action));
     hash = fnv_u32(hash, rule_access_code(access));
-    hash = fnv_units(hash, process.unwrap_or(""));
+    // The driver wire encodes an omitted process as "*"; treat both spellings
+    // as the same content so host and kernel IDs agree.
+    let process = match process {
+        Some("*") | None => "",
+        Some(value) => value,
+    };
+    hash = fnv_units(hash, process);
     hash = fnv_units(hash, path);
     if hash == 0 {
         1

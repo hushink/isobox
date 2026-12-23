@@ -140,6 +140,16 @@ unsafe extern "system" {
         data: *mut u8,
         bytes: *mut u32,
     ) -> i32;
+    fn RegEnumValueW(
+        hkey: *mut c_void,
+        index: u32,
+        name: *mut u16,
+        name_len: *mut u32,
+        reserved: *mut u32,
+        typ: *mut u32,
+        data: *mut u8,
+        data_len: *mut u32,
+    ) -> i32;
     fn RegDeleteValueW(hkey: *mut c_void, name: *const u16) -> i32;
     fn RegDeleteKeyW(hkey: *mut c_void, subkey: *const u16) -> i32;
     fn RegCloseKey(hkey: *mut c_void) -> i32;
@@ -1180,6 +1190,118 @@ fn run(args: &[String]) -> std::io::Result<()> {
                     }
                 }
                 Err(rc) => format!("err={rc}"),
+            };
+            fs::write(out, text)
+        }
+        [mode, name, value, out] if mode == "reg-set" => {
+            let result = (|| -> Result<(), i32> {
+                let path_w = to_wide(REG_KEY_PATH);
+                let mut h = std::ptr::null_mut();
+                let mut disp = 0u32;
+                let rc = unsafe {
+                    RegCreateKeyExW(
+                        HKEY_LOCAL_MACHINE,
+                        path_w.as_ptr(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        KEY_ALL_ACCESS,
+                        std::ptr::null(),
+                        &mut h,
+                        &mut disp,
+                    )
+                };
+                if rc != 0 {
+                    return Err(rc);
+                }
+                let rc = unsafe { reg_set_sz(h, name, value) };
+                unsafe { RegCloseKey(h) };
+                if rc != 0 {
+                    Err(rc)
+                } else {
+                    Ok(())
+                }
+            })();
+            let text = match result {
+                Ok(()) => "ok".to_string(),
+                Err(rc) => format!("err={rc}"),
+            };
+            fs::write(out, text)
+        }
+        [mode, out] if mode == "reg-enum" => {
+            let mut lines = Vec::new();
+            let text = match reg_open_root(KEY_READ) {
+                Ok(h) => {
+                    let mut rc = 0i32;
+                    for index in 0..256u32 {
+                        let mut name = [0u16; 256];
+                        let mut name_len = 256u32;
+                        let mut typ = 0u32;
+                        let mut data = [0u8; 2048];
+                        let mut data_len = 2048u32;
+                        let result = unsafe {
+                            RegEnumValueW(
+                                h,
+                                index,
+                                name.as_mut_ptr(),
+                                &mut name_len,
+                                std::ptr::null_mut(),
+                                &mut typ,
+                                data.as_mut_ptr(),
+                                &mut data_len,
+                            )
+                        };
+                        if result == 259 {
+                            break;
+                        }
+                        if result != 0 {
+                            rc = result;
+                            break;
+                        }
+                        let value_name =
+                            String::from_utf16_lossy(&name[..name_len as usize]);
+                        let label = if value_name.is_empty() {
+                            "(Default)".to_string()
+                        } else {
+                            value_name
+                        };
+                        let value = if typ == REG_SZ {
+                            let units = (data_len as usize / 2).min(1024);
+                            let wide: Vec<u16> = data[..units * 2]
+                                .chunks_exact(2)
+                                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                                .collect();
+                            let mut text = String::from_utf16_lossy(&wide);
+                            while text.ends_with('\0') {
+                                text.pop();
+                            }
+                            text
+                        } else {
+                            format!("type={typ}")
+                        };
+                        lines.push(format!("{label}={value}"));
+                    }
+                    unsafe { RegCloseKey(h) };
+                    if rc != 0 {
+                        format!("err={rc}")
+                    } else {
+                        lines.join("\n")
+                    }
+                }
+                Err(rc) => format!("err={rc}"),
+            };
+            fs::write(out, text)
+        }
+        [mode, exe, target, out] if mode == "spawn-child-write" => {
+            let text = match std::process::Command::new(exe)
+                .arg("write")
+                .arg(target)
+                .arg("child-ok")
+                .output()
+            {
+                Ok(output) if output.status.success() => "ok".to_string(),
+                Ok(output) => format!("exit={}", output.status.code().unwrap_or(-1)),
+                Err(e) => format!("err={}", e.raw_os_error().unwrap_or(-1)),
             };
             fs::write(out, text)
         }

@@ -58,6 +58,20 @@
 - **审计详情写入未覆盖全部路径**：注册表值规则、ICMP 显式规则/基础策略、进程规则仍走旧 `record_audit`，`rule_id=0`、无 redirect/详情；而文件/注册表 key 规则已带 `rule_id`。能力位宣告 `AUDIT_DETAILS` 时应在文档中说明哪些类别有稳定 `rule_id`，或补齐值规则/ICMP 规则的稳定 ID。
 - **旧安全基线不变**：callout/registry 回调中的用户指针访问、SID 归因缓存、路径规范化/重解析点边界已有 VM 覆盖的部分不得回归；新增 `ICMP_RULES`/`PROCESS_RULES`/`REG_VALUE_RULES` 的卸载清理路径需随 Verifier 复核。
 
+### 1.2 真实 VM 验证结果（2026-12-23，已执行）
+
+使用 Hyper-V Windows 10 19044 测试签名 VM、管理员 PowerShell Direct、当前签名驱动与 Driver Verifier Standard Flags（`0x001209bb`）完成：
+
+- **现有矩阵**：`phase-t-registry`（注册表矩阵）、`phase-w-icmp`（ICMP 矩阵）与 29 项既有真实盒 os-test 在 Verifier 下全部通过；
+- **新增 5 项真实盒 os-test**（`crates/isobox/tests/os_tests.rs`，`os-tests` feature）：`driver_capabilities_report_v3_features`、`real_box_file_rules_and_audit_details_with_driver`、`real_box_icmp_rules_and_audit_details_with_driver`、`real_box_process_rules_block_and_allow_with_driver`、`real_box_registry_rules_and_value_hiding_with_driver`；新增测试均在该 VM 中通过（其中 process 测试因下述 Job 事件瞬态问题调整了新测试自身的断言后，在 Verifier 下单独复跑通过）；
+- **Verifier 统计**：`isobox-fs.sys` load 37 / unload 37，修复后全矩阵无 bugcheck、无卸载泄漏；测试结束已执行 `phase-r-clean-all`：测试账户/用户目录/服务/证书/驱动文件清除，Verifier reset，VM 干净；
+- **本轮真实 VM 暴露并修复的缺陷**：
+  1. **规则 ID 不一致**：无进程过滤规则在 wire 上编码为 `"*"`，驱动哈希 `"*"`，而宿主 `rule_id()` 哈希空串，导致文件/注册表规则审计 `rule_id` 与宿主不符。宿主与驱动核心均将 `"*"` 与省略进程统一为空内容哈希；新增 `rule_id_wildcard_spec` 与 `drivers/isobox-driver-core/tests/rule_id_wildcard.rs`。
+  2. **审计 redirect 返回宿主路径**：文件隔离规则/默认隔离的审计详情将虚拟层路径反向转换成了原宿主 DOS 路径。驱动改为直接生成 `<box_dir_dos>\virtual\...` 虚拟存储 DOS 路径，VM 测试校验 redirect 指向 `virtual\...`。
+  3. **宿主直通句柄上的值级规则未生效**：未映射 HKLM/HKCR 读/枚举走宿主直通打开时没有 `RegObjectCtx`，值规则（block/isolate/default 枚举隐藏）不生效。新增 `RegNtPostCreateKeyEx`/`RegNtPostOpenKeyEx` 回调为 VirtualRead 宿主回退键对象附加上下文，VM 测试校验 block、isolate、默认值 `(Default)` 隐藏与枚举过滤。
+  4. **Verifier C4/E3 崩溃（3 次 VM 崩溃根因）**：查询默认注册表值（空值名）时，`k_unicode(&[])` 把空 slice 的悬垂对齐指针 `0x2` 写入 `UNICODE_STRING.Buffer`，`ZwQueryValueKey` 在 Driver Verifier 下触发 `0x000000C4`（参数 1 `0xE3`，Arg3 `0x2`）。修复为使用静态空宽字符缓冲区；修复后 Verifier 全矩阵不再崩溃。崩溃 minidump（`target/vm-test/crash-dumps/`）确认均命中同一位置。
+- **遗留观察项（未改既有行为）**：Driver Verifier 放慢时序后，被 `PsSetCreateProcessNotifyRoutineEx` 阻断的进程 PID 可能在继承的 Job 中瞬时可见，被会话 monitor 误发 `ProcessSpawned` 事件（进程实际未运行、目标文件未创建、审计与拒绝结果正确）。新增 process 测试不再依赖该事件时序；后续可考虑延迟一个采样周期再发布子进程 Spawned 事件以消除 UI 事件误报。
+
 ## 2. V3-34 Ask 权限询问 broker
 
 ### 2.1 目标与威胁模型

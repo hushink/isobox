@@ -1783,6 +1783,20 @@ unsafe fn build_virt_path(
     Some(out)
 }
 
+/// Convert a native path inside `<box_dir>\virtual` into its DOS storage path
+/// (`<box_dir_dos>\virtual\...`) for audit redirect reporting.
+fn virtual_storage_dos_path(policy: &Policy, virtual_nt: &[u16]) -> Option<Vec<u16>> {
+    if virtual_nt.len() <= policy.virtual_root.len()
+        || !precreate::path_within(&policy.virtual_root, virtual_nt)
+    {
+        return None;
+    }
+    let mut out = policy.box_dir_dos.clone();
+    out.extend(b"\\virtual".iter().map(|&b| b as u16));
+    out.extend_from_slice(&virtual_nt[policy.virtual_root.len()..]);
+    Some(out)
+}
+
 fn tombstone_marker_path(path: &[u16]) -> Option<Vec<u16>> {
     if path.is_empty() {
         return None;
@@ -3269,7 +3283,7 @@ unsafe fn handle_virtual_rename_request(
         0
     };
     let redirect_dos: Vec<u16> = if audit_on {
-        virt::virtual_path_to_dos(&policy.virtual_root, &target_virtual_nt).unwrap_or_default()
+        virtual_storage_dos_path(policy, &target_virtual_nt).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -3816,7 +3830,7 @@ unsafe fn virtualize_with_name(
     let redirect_dos: Vec<u16> =
         if audit_on && matches!(access, virt::Access::Write | virt::Access::Delete) {
             build_virt_path(policy, volume.drive, &volume.nt_name, host_path, false)
-                .and_then(|vpath| virt::virtual_path_to_dos(&policy.virtual_root, &vpath))
+                .and_then(|vpath| virtual_storage_dos_path(policy, &vpath))
                 .unwrap_or_default()
         } else {
             Vec::new()

@@ -150,11 +150,21 @@ fn current_cookie() -> LARGE_INTEGER {
     li
 }
 
+// `slice::as_ptr` on an empty slice returns a dangling aligned pointer (0x2
+// for u16). Verifier rejects that when it reaches a Zw API as Buffer, so use
+// a real static buffer for empty registry value names such as "(Default)".
+static EMPTY_UNICODE_NAME: [u16; 1] = [0];
+
 fn k_unicode(units: &[u16]) -> UNICODE_STRING {
+    let buffer = if units.is_empty() {
+        EMPTY_UNICODE_NAME.as_ptr() as *mut u16
+    } else {
+        units.as_ptr() as *mut u16
+    };
     UNICODE_STRING {
         Length: (units.len() * 2) as u16,
         MaximumLength: (units.len() * 2) as u16,
-        Buffer: units.as_ptr() as *mut u16,
+        Buffer: buffer,
     }
 }
 
@@ -2232,6 +2242,70 @@ unsafe fn deny_hive_operation() -> NTSTATUS {
     STATUS_ACCESS_DENIED
 }
 
+/// Host fall-through opens for unmapped HKLM/HKCR read/enum routes complete
+/// with `STATUS_SUCCESS` and no callback context. Attach the same context in
+/// the post callback so value-level rules can still filter host values and
+/// enumeration on those handles.
+unsafe fn reg_post_open(argument2: PVOID) -> NTSTATUS {
+    let info = argument2 as *const wdk_sys::_REG_POST_OPERATION_INFORMATION;
+    if info.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let info = unsafe { &*info };
+    if info.Status < 0 || info.Object.is_null() || !info.ObjectContext.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let mut sid_buf = [0u8; isobox_driver_core::sid::SID_MAX_BYTES];
+    let Some(sid_len) = (unsafe { current_process_sid(&mut sid_buf) }) else {
+        return STATUS_SUCCESS;
+    };
+    let Some(policy) = POLICIES.lookup_by_sid(&sid_buf[..sid_len]) else {
+        return STATUS_SUCCESS;
+    };
+    if policy.flags & wire::WIRE_FLAG_FILES == 0 {
+        return STATUS_SUCCESS;
+    }
+    let object = info.Object;
+    let mut cookie = current_cookie();
+    let mut object_id: u64 = 0;
+    let mut object_name: wdk_sys::PCUNICODE_STRING = null_mut();
+    let status = unsafe {
+        CmCallbackGetKeyObjectIDEx(
+            &mut cookie,
+            object,
+            &mut object_id,
+            &mut object_name,
+            0,
+        )
+    };
+    if status < 0 || object_name.is_null() {
+        return STATUS_SUCCESS;
+    }
+    let name = unsafe { &*object_name };
+    let native = if !name.Buffer.is_null() && name.Length > 0 {
+        let units = unsafe {
+            core::slice::from_raw_parts(name.Buffer as *const u16, name.Length as usize / 2)
+        };
+        units.to_vec()
+    } else {
+        Vec::new()
+    };
+    unsafe { CmCallbackReleaseKeyObjectIDEx(object_name) };
+    if native.is_empty() {
+        return STATUS_SUCCESS;
+    }
+    let Some(host_dos) = reg_virt::native_to_host_path(&policy.sid_string, &native) else {
+        return STATUS_SUCCESS;
+    };
+    if route_for(&policy, &host_dos, reg_virt::RegAccess::Read)
+        != reg_virt::RegRoute::VirtualRead
+    {
+        return STATUS_SUCCESS;
+    }
+    let _ = unsafe { attach_context(&policy, object, &host_dos) };
+    STATUS_SUCCESS
+}
+
 unsafe extern "C" fn registry_callback(
     _callback_context: PVOID,
     argument1: PVOID,
@@ -2259,6 +2333,9 @@ unsafe extern "C" fn registry_callback(
     match notify_class {
         RegNt::RegNtPreCreateKeyEx => unsafe { reg_pre_create_open(argument2, true) },
         RegNt::RegNtPreOpenKeyEx => unsafe { reg_pre_create_open(argument2, false) },
+        RegNt::RegNtPostCreateKeyEx | RegNt::RegNtPostOpenKeyEx => unsafe {
+            reg_post_open(argument2)
+        },
         RegNt::RegNtPreQueryValueKey => unsafe { reg_pre_query_value(argument2) },
         RegNt::RegNtPreQueryKey => unsafe { reg_pre_query_key(argument2) },
         RegNt::RegNtPreQueryMultipleValueKey => unsafe {

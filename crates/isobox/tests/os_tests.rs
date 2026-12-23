@@ -14,9 +14,11 @@ use isobox::helper_ops::{
     lookup_account_sid, registry_acl_grant_sid, registry_sid_has_ace, sid_has_ace,
 };
 use isobox::{
-    BoxId, EventKind, InboundPolicy, Isobox, IsoboxError, Mapping, MappingAccess, NetworkMode,
-    NetworkPolicy, Policy, RegistryMapping, ResourceLimits, StartSpec, UiRestrictions,
-    VirtualizationPolicy, WriteStrategy,
+    AuditResult, BoxId, EventKind, FileRule, IcmpRule, IcmpRuleSet, InboundPolicy, Isobox,
+    IsoboxError, Mapping, MappingAccess, NetworkMode, NetworkPolicy, NetworkRuleAction, Policy,
+    ProcessRule, ProcessRuleAction, ProcessRuleSet, RegistryMapping, RegistryRule, RegistryRuleSet,
+    RegistryValueRule, RegistryValueRuleSet, ResourceLimits, RuleAccess, RuleAction, RuleSet,
+    StartSpec, UiRestrictions, VirtualizationPolicy, WriteStrategy,
 };
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
@@ -6727,4 +6729,688 @@ fn raw_non_echo_icmp_queries_are_denied_for_standard_sandbox_with_driver() {
     println!("SUMMARY|real-box-icmp-raw|ok");
     api.delete_box(&rec.id).unwrap();
     guard.disarm();
+}
+
+fn stage_virt_probe_for(sid: &str, tag: &str) -> (DirGuard, PathBuf) {
+    let source_probe = std::env::var_os("ISOBOX_VIRT_PROBE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-virt-probe")));
+    let stage = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).unwrap();
+    let probe_exe = stage.join("probe.exe");
+    std::fs::copy(&source_probe, &probe_exe).unwrap();
+    if let Some(parent) = source_probe.parent() {
+        let runtime = parent.join("vcruntime140.dll");
+        if runtime.is_file() {
+            let _ = std::fs::copy(&runtime, stage.join("vcruntime140.dll"));
+        }
+    }
+    isobox::helper_ops::acl_grant_sid(&stage, sid, MappingAccess::ReadOnly).unwrap();
+    isobox::helper_ops::acl_grant_sid(&probe_exe, sid, MappingAccess::ReadOnly).unwrap();
+    let staged_runtime = stage.join("vcruntime140.dll");
+    if staged_runtime.is_file() {
+        isobox::helper_ops::acl_grant_sid(&staged_runtime, sid, MappingAccess::ReadOnly).unwrap();
+    }
+    (DirGuard(stage), probe_exe)
+}
+
+#[test]
+fn real_box_file_rules_and_audit_details_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("v3-file-rule-os", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    let (_stage_guard, probe_exe) = stage_virt_probe_for(&sid, "v3-filerule");
+
+    let host = PathBuf::from(format!(
+        r"C:\ProgramData\isobox-v3-filerule-host-{}",
+        std::process::id()
+    ));
+    let _host_guard = DirGuard(host.clone());
+    let _ = std::fs::remove_dir_all(&host);
+    std::fs::create_dir_all(&host).unwrap();
+    let blocked = host.join("blocked.txt");
+    let isolated = host.join("isolated.txt");
+    let allowed = host.join("allowed.txt");
+    let default_new = host.join("default-new.txt");
+    std::fs::write(&blocked, "host-blocked").unwrap();
+    std::fs::write(&isolated, "host-isolated").unwrap();
+    std::fs::write(&allowed, "host-allowed").unwrap();
+    isobox::helper_ops::acl_grant_sid(&host, &sid, MappingAccess::ReadWrite).unwrap();
+
+    let rules = RuleSet {
+        rules: vec![
+            FileRule {
+                enabled: true,
+                action: RuleAction::Block,
+                access: RuleAccess::Write,
+                path: blocked.to_string_lossy().into_owned(),
+                process: None,
+            },
+            FileRule {
+                enabled: true,
+                action: RuleAction::Isolate,
+                access: RuleAccess::Write,
+                path: isolated.to_string_lossy().into_owned(),
+                process: None,
+            },
+            FileRule {
+                enabled: true,
+                action: RuleAction::Allow,
+                access: RuleAccess::Write,
+                path: allowed.to_string_lossy().into_owned(),
+                process: None,
+            },
+        ],
+    };
+    let block_id = rules.rules[0].rule_id().unwrap();
+    let isolate_id = rules.rules[1].rule_id().unwrap();
+    let allow_id = rules.rules[2].rule_id().unwrap();
+    api.set_box_rules(&rec.id, &rules).unwrap();
+
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let virtual_root = api.store().layout().box_dir(&rec.id).join("virtual");
+    let run_probe = |args: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        let spec = StartSpec::new(&probe_exe).args(args);
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let details_after = |id: &BoxId| -> Vec<isobox::AuditDetailRecord> {
+        api.query_audit_details(id, 0).unwrap().records
+    };
+
+    let block_result = run_probe(
+        format!(
+            "open-write \"{}\" \"sandbox-blocked\" \"{}\"",
+            blocked.display(),
+            profile.join("block-out.txt").display()
+        ),
+        "block-out.txt",
+    );
+    assert!(
+        block_result.starts_with("err:"),
+        "block rule must deny writes: {block_result}"
+    );
+    assert_eq!(std::fs::read_to_string(&blocked).unwrap(), "host-blocked");
+    let records = details_after(&rec.id);
+    let block_rec = records
+        .iter()
+        .find(|r| {
+            r.result == AuditResult::Blocked
+                && r.path.to_ascii_lowercase().ends_with("blocked.txt")
+        })
+        .unwrap_or_else(|| panic!("missing blocked audit record: {records:?}"));
+    assert_eq!(block_rec.rule_index, Some(0));
+    assert_eq!(block_rec.rule_id, Some(block_id));
+
+    let isolate_result = run_probe(
+        format!(
+            "open-write \"{}\" \"sandbox-isolated\" \"{}\"",
+            isolated.display(),
+            profile.join("isolate-out.txt").display()
+        ),
+        "isolate-out.txt",
+    );
+    assert_eq!(isolate_result, "ok", "isolate rule must permit virtual write");
+    assert_eq!(
+        std::fs::read_to_string(&isolated).unwrap(),
+        "host-isolated",
+        "host content must stay untouched"
+    );
+    let host_rel = isolated.strip_prefix(r"C:\").unwrap();
+    let v_isolated = virtual_root.join("C").join(host_rel);
+    assert!(
+        v_isolated.is_file(),
+        "isolated write must land in virtual layer: {}",
+        v_isolated.display()
+    );
+    assert!(std::fs::read_to_string(&v_isolated)
+        .unwrap()
+        .starts_with("sandbox-isolated"));
+    let records = details_after(&rec.id);
+    let isolate_rec = records
+        .iter()
+        .find(|r| {
+            r.result == AuditResult::Isolated
+                && r.path.to_ascii_lowercase().ends_with("isolated.txt")
+        })
+        .unwrap_or_else(|| panic!("missing isolated audit record: {records:?}"));
+    assert_eq!(isolate_rec.rule_index, Some(1));
+    assert_eq!(isolate_rec.rule_id, Some(isolate_id));
+    let redirect = isolate_rec.redirect.clone().unwrap_or_default();
+    assert!(
+        redirect.to_ascii_lowercase().contains("virtual")
+            && redirect.to_ascii_lowercase().ends_with("isolated.txt"),
+        "unexpected redirect target: {redirect:?}"
+    );
+
+    let allow_result = run_probe(
+        format!(
+            "open-write \"{}\" \"sandbox-allowed\" \"{}\"",
+            allowed.display(),
+            profile.join("allow-out.txt").display()
+        ),
+        "allow-out.txt",
+    );
+    assert_eq!(allow_result, "ok", "allow rule must permit host write");
+    assert!(
+        std::fs::read_to_string(&allowed)
+            .unwrap()
+            .starts_with("sandbox-allowed"),
+        "allow rule must write through to host"
+    );
+    let records = details_after(&rec.id);
+    let allow_rec = records
+        .iter()
+        .find(|r| {
+            r.result == AuditResult::Allowed
+                && r.path.to_ascii_lowercase().ends_with("allowed.txt")
+        })
+        .unwrap_or_else(|| panic!("missing allowed audit record: {records:?}"));
+    assert_eq!(allow_rec.rule_index, Some(2));
+    assert_eq!(allow_rec.rule_id, Some(allow_id));
+
+    let default_result = run_probe(
+        format!(
+            "create-write \"{}\" \"default-virtual\" \"{}\"",
+            default_new.display(),
+            profile.join("default-out.txt").display()
+        ),
+        "default-out.txt",
+    );
+    assert_eq!(default_result, "ok", "default virtualize must allow create");
+    assert!(!default_new.exists(), "default route must not write host");
+    let records = details_after(&rec.id);
+    let default_rec = records
+        .iter()
+        .find(|r| {
+            r.result == AuditResult::Isolated
+                && r.path.to_ascii_lowercase().ends_with("default-new.txt")
+        })
+        .unwrap_or_else(|| panic!("missing default isolation audit: {records:?}"));
+    assert_eq!(default_rec.rule_index, None);
+    assert_eq!(default_rec.rule_id, None);
+    assert!(
+        default_rec
+            .redirect
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .ends_with("default-new.txt")
+    );
+
+    println!("SUMMARY|real-box-v3-file-rules-audit|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn real_box_icmp_rules_and_audit_details_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        network: NetworkPolicy {
+            mode: NetworkMode::DenyAll,
+            cidrs: Vec::new(),
+            domains: Vec::new(),
+            inbound: Default::default(),
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("v3-icmp-rule-os", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    let (_stage_guard, probe_exe) = stage_virt_probe_for(&sid, "v3-icmprule");
+
+    let rules = IcmpRuleSet {
+        rules: vec![
+            IcmpRule {
+                enabled: true,
+                action: NetworkRuleAction::Allow,
+                icmp_type: Some(8),
+                icmp_code: None,
+                cidr: Some("127.0.0.2/32".parse().unwrap()),
+            },
+            IcmpRule {
+                enabled: true,
+                action: NetworkRuleAction::Block,
+                icmp_type: Some(8),
+                icmp_code: None,
+                cidr: Some("127.0.0.1/32".parse().unwrap()),
+            },
+            IcmpRule {
+                enabled: true,
+                action: NetworkRuleAction::Block,
+                icmp_type: Some(128),
+                icmp_code: None,
+                cidr: Some("::1/128".parse().unwrap()),
+            },
+        ],
+    };
+    api.set_box_icmp_rules(&rec.id, &rules).unwrap();
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let ping = |mode: &str, target: &str, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        let spec = StartSpec::new(&probe_exe).args(format!(
+            "{mode} \"{target}\" \"{}\"",
+            out.display()
+        ));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        std::fs::read_to_string(&out).unwrap_or_default().trim().to_string()
+    };
+    let details_after = |id: &BoxId| -> Vec<isobox::AuditDetailRecord> {
+        api.query_audit_details(id, 0).unwrap().records
+    };
+
+    let allow = ping("ping-v4", "127.0.0.2", "icmp-allow.txt");
+    assert_eq!(
+        allow, "ok",
+        "explicit allow rule must override base deny-all"
+    );
+    let records = details_after(&rec.id);
+    let allow_rec = records
+        .iter()
+        .find(|r| r.path.starts_with("icmp:8") && r.path.contains("127.0.0.2"))
+        .unwrap_or_else(|| panic!("missing explicit ICMP allow audit: {records:?}"));
+    assert_eq!(allow_rec.result, AuditResult::Allowed);
+    assert_eq!(allow_rec.rule_index, Some(0));
+
+    let block = ping("ping-v4", "127.0.0.1", "icmp-block.txt");
+    assert_eq!(block, "blocked", "explicit block rule must deny ping");
+    let records = details_after(&rec.id);
+    let block_rec = records
+        .iter()
+        .find(|r| r.path.starts_with("icmp:8") && r.path.contains("127.0.0.1"))
+        .unwrap_or_else(|| panic!("missing explicit ICMP block audit: {records:?}"));
+    assert_eq!(block_rec.result, AuditResult::Blocked);
+    assert_eq!(block_rec.rule_index, Some(1));
+
+    let block_v6 = ping("ping-v6", "::1", "icmp-block-v6.txt");
+    assert_eq!(block_v6, "blocked", "IPv6 explicit block rule must deny ping");
+    let records = details_after(&rec.id);
+    let block_v6_rec = records
+        .iter()
+        .find(|r| r.path.starts_with("icmp6:128") && r.path.contains("::1"))
+        .unwrap_or_else(|| panic!("missing IPv6 ICMP block audit: {records:?}"));
+    assert_eq!(block_v6_rec.result, AuditResult::Blocked);
+    assert_eq!(block_v6_rec.rule_index, Some(2));
+
+    api.set_box_icmp_rules(&rec.id, &IcmpRuleSet::default())
+        .unwrap();
+    let base_block = ping("ping-v4", "127.0.0.2", "icmp-base.txt");
+    assert_eq!(
+        base_block, "blocked",
+        "base deny-all must block when no explicit rule matches"
+    );
+    let records = details_after(&rec.id);
+    let base_rec = records
+        .iter()
+        .find(|r| r.path.starts_with("icmp:8") && r.path.contains("127.0.0.2"))
+        .unwrap_or_else(|| panic!("missing base ICMP deny audit: {records:?}"));
+    assert_eq!(base_rec.result, AuditResult::Blocked);
+    assert_eq!(base_rec.rule_index, None);
+
+    println!("SUMMARY|real-box-v3-icmp-rules-audit|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn real_box_process_rules_block_and_allow_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("v3-proc-rule-os", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    let (_stage_guard, probe_exe) = stage_virt_probe_for(&sid, "v3-procrule");
+    let child_exe = probe_exe.with_file_name("child.exe");
+    std::fs::copy(&probe_exe, &child_exe).unwrap();
+    isobox::helper_ops::acl_grant_sid(&child_exe, &sid, MappingAccess::ReadOnly).unwrap();
+    let profile = api.store().layout().profile_dir(&rec.id);
+
+    api.set_box_process_rules(
+        &rec.id,
+        &ProcessRuleSet {
+            rules: vec![ProcessRule {
+                enabled: true,
+                action: ProcessRuleAction::Block,
+                image: "child.exe".to_string(),
+            }],
+        },
+    )
+    .unwrap();
+    let block_out = profile.join("proc-spawn-block.txt");
+    let block_spec = StartSpec::new(&probe_exe).args(format!(
+        "spawn-child-write \"{}\" \"{}\" \"{}\"",
+        child_exe.display(),
+        profile.join("child-blocked.txt").display(),
+        block_out.display()
+    ));
+    api.start_session(&rec.id, &block_spec).unwrap().wait();
+    let proc_block_out = std::fs::read_to_string(&block_out).unwrap_or_default();
+    assert!(
+        proc_block_out.starts_with("err="),
+        "child.exe must be blocked by process rule: {proc_block_out:?}"
+    );
+    assert!(!profile.join("child-blocked.txt").exists());
+    let records = api.query_audit_details(&rec.id, 0).unwrap().records;
+    let block_rec = records
+        .iter()
+        .find(|r| {
+            r.result == AuditResult::Blocked
+                && (r.process.to_ascii_lowercase().contains("child.exe")
+                    || r.path.to_ascii_lowercase().ends_with("child.exe"))
+        })
+        .unwrap_or_else(|| panic!("missing blocked process audit: {records:?}"));
+    assert_eq!(block_rec.rule_index, Some(0));
+
+    api.set_box_process_rules(
+        &rec.id,
+        &ProcessRuleSet {
+            rules: vec![ProcessRule {
+                enabled: true,
+                action: ProcessRuleAction::Allow,
+                image: "child.exe".to_string(),
+            }],
+        },
+    )
+    .unwrap();
+    let allow_out = profile.join("proc-spawn-allow.txt");
+    let allow_spec = StartSpec::new(&probe_exe).args(format!(
+        "spawn-child-write \"{}\" \"{}\" \"{}\"",
+        child_exe.display(),
+        profile.join("child-allowed.txt").display(),
+        allow_out.display()
+    ));
+    api.start_session(&rec.id, &allow_spec).unwrap().wait();
+    let spawn_out = std::fs::read_to_string(&allow_out).unwrap_or_default();
+    assert_eq!(
+        spawn_out, "ok",
+        "allow rule must permit child.exe: {spawn_out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile.join("child-allowed.txt")).unwrap_or_default(),
+        "child-ok"
+    );
+    let records = api.query_audit_details(&rec.id, 0).unwrap().records;
+    let allow_rec = records
+        .iter()
+        .find(|r| {
+            r.result == AuditResult::Allowed
+                && (r.process.to_ascii_lowercase().contains("child.exe")
+                    || r.path.to_ascii_lowercase().ends_with("child.exe"))
+        })
+        .unwrap_or_else(|| panic!("missing allowed process audit: {records:?}"));
+    assert_eq!(allow_rec.rule_index, Some(0));
+
+    println!("SUMMARY|real-box-v3-process-rules-audit|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn real_box_registry_rules_and_value_hiding_with_driver() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let helper_path = std::env::var_os("ISOBOX_HELPER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_isobox-helper")));
+    let api = Isobox::with_helper(
+        &tmp.0,
+        Arc::new(ElevatedHelper::new(helper_path, LaunchMode::Direct)),
+    );
+    let key_dos = r"HKLM\SOFTWARE\IsBoxRegMultibox".to_string();
+    let _ = std::process::Command::new("reg.exe")
+        .args(["delete", &key_dos, "/f"])
+        .output();
+    let _key_guard = RegKeyGuard(key_dos.clone());
+    for args in [
+        vec!["add", key_dos.as_str(), "/ve", "/d", "host-default", "/f"],
+        vec!["add", key_dos.as_str(), "/v", "Blocked", "/d", "host-blocked", "/f"],
+        vec!["add", key_dos.as_str(), "/v", "Visible", "/d", "host-visible", "/f"],
+    ] {
+        let out = std::process::Command::new("reg.exe")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "host reg setup failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let policy = Policy {
+        virtualization: VirtualizationPolicy {
+            files: true,
+            strategy: WriteStrategy::Virtualize,
+        },
+        ..Policy::default()
+    };
+    let rec = api.create_box("v3-reg-rule-os", &policy).unwrap();
+    let mut guard = BoxGuard::new(&api, rec.id.clone());
+    let sid = lookup_account_sid(rec.id.as_str()).unwrap();
+    let (_stage_guard, probe_exe) = stage_virt_probe_for(&sid, "v3-regrule");
+    let profile = api.store().layout().profile_dir(&rec.id);
+    let run_probe = |prefix: String, out_name: &str| -> String {
+        let out = profile.join(out_name);
+        let _ = std::fs::remove_file(&out);
+        let spec = StartSpec::new(&probe_exe).args(format!("{prefix} \"{}\"", out.display()));
+        api.start_session(&rec.id, &spec).unwrap().wait();
+        std::fs::read_to_string(&out)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+
+    let key_rule = RegistryRule {
+        enabled: true,
+        action: RuleAction::Block,
+        access: RuleAccess::Any,
+        path: key_dos.clone(),
+        process: None,
+    };
+    let key_rule_id = key_rule.rule_id().unwrap();
+    api.set_box_registry_rules(
+        &rec.id,
+        &RegistryRuleSet {
+            rules: vec![key_rule],
+        },
+    )
+    .unwrap();
+    let block_result = run_probe("reg-burst \"A\"".to_string(), "reg-block.txt");
+    assert!(
+        block_result.starts_with("err:"),
+        "blocked registry key rule must deny key creation: {block_result}"
+    );
+    let records = api.query_audit_details(&rec.id, 0).unwrap().records;
+    let block_rec = records
+        .iter()
+        .find(|r| r.result == AuditResult::Blocked && r.rule_id == Some(key_rule_id))
+        .unwrap_or_else(|| panic!("missing registry key rule audit: {records:?}"));
+    assert_eq!(block_rec.rule_index, Some(0));
+
+    api.set_box_registry_rules(&rec.id, &RegistryRuleSet::default())
+        .unwrap();
+    let value_rules = RegistryValueRuleSet {
+        rules: vec![
+            RegistryValueRule {
+                enabled: true,
+                action: RuleAction::Block,
+                access: RuleAccess::Read,
+                path: key_dos.clone(),
+                value: "Blocked".to_string(),
+                process: None,
+            },
+            RegistryValueRule {
+                enabled: true,
+                action: RuleAction::Isolate,
+                access: RuleAccess::Any,
+                path: key_dos.clone(),
+                value: "(Default)".to_string(),
+                process: None,
+            },
+        ],
+    };
+    api.set_box_registry_value_rules(&rec.id, &value_rules)
+        .unwrap();
+
+    let vblocked = run_probe("reg-get \"Blocked\"".to_string(), "reg-vblocked.txt");
+    assert!(
+        !vblocked.contains("host-blocked") && vblocked.starts_with("err="),
+        "blocked value query must not expose host value: {vblocked}"
+    );
+    let records = api.query_audit_details(&rec.id, 0).unwrap().records;
+    let value_block = records
+        .iter()
+        .find(|r| {
+            r.result == AuditResult::Blocked
+                && r.path.to_ascii_lowercase().ends_with("\\blocked")
+        })
+        .unwrap_or_else(|| panic!("missing blocked value audit: {records:?}"));
+    assert_eq!(value_block.rule_index, Some(0));
+
+    let vdef_host = run_probe("reg-get \"\"".to_string(), "reg-vdef-host.txt");
+    assert!(
+        !vdef_host.contains("host-default") && vdef_host.starts_with("err="),
+        "isolated default value query must hide host default: {vdef_host}"
+    );
+    let records = api.query_audit_details(&rec.id, 0).unwrap().records;
+    let value_isolate = records
+        .iter()
+        .find(|r| {
+            r.result == AuditResult::Isolated
+                && r.path.to_ascii_lowercase().contains("(default)")
+        })
+        .unwrap_or_else(|| panic!("missing isolated default value audit: {records:?}"));
+    assert_eq!(value_isolate.rule_index, Some(1));
+
+    let venum1 = run_probe("reg-enum".to_string(), "reg-venum1.txt");
+    assert!(
+        venum1.contains("Visible")
+            && !venum1.contains("host-blocked")
+            && !venum1.contains("host-default"),
+        "enumeration must hide blocked and isolated host values: {venum1}"
+    );
+
+    let vset = run_probe(
+        "reg-set \"\" \"virt-default\"".to_string(),
+        "reg-vsetdef.txt",
+    );
+    assert_eq!(vset, "ok", "isolated default write must succeed");
+    let records = api.query_audit_details(&rec.id, 0).unwrap().records;
+    assert!(
+        records.iter().any(|r| r.result == AuditResult::Isolated
+            && r.path.to_ascii_lowercase().contains("(default)")
+            && r.rule_index == Some(1)),
+        "missing isolated default write audit: {records:?}"
+    );
+    let vdef_virt = run_probe("reg-get \"\"".to_string(), "reg-vdef-virt.txt");
+    assert_eq!(
+        vdef_virt, "virt-default",
+        "isolated default write must be readable in virtual view"
+    );
+    let venum2 = run_probe("reg-enum".to_string(), "reg-venum2.txt");
+    assert!(
+        venum2.contains("Visible")
+            && venum2.contains("(Default)=virt-default")
+            && !venum2.contains("host-blocked")
+            && !venum2.contains("host-default"),
+        "virtual enumeration must keep isolated default virtual and hide host values: {venum2}"
+    );
+
+    let host_default = std::process::Command::new("reg.exe")
+        .args(["query", &key_dos, "/ve"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&host_default.stdout).contains("host-default"),
+        "host default value must stay untouched"
+    );
+    let host_blocked = std::process::Command::new("reg.exe")
+        .args(["query", &key_dos, "/v", "Blocked"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&host_blocked.stdout).contains("host-blocked"),
+        "host Blocked value must stay untouched"
+    );
+
+    println!("SUMMARY|real-box-v3-registry-rules-values|ok");
+    api.delete_box(&rec.id).unwrap();
+    guard.disarm();
+}
+
+#[test]
+fn driver_capabilities_report_v3_features() {
+    require_admin();
+    let tmp = TempRoot::new();
+    let api = Isobox::with_helper(&tmp.0, helper());
+    let status = api.driver_status().expect("driver status query");
+    assert_eq!(status.protocol, 2);
+    assert_eq!(status.icmp_protocol, 1);
+    assert!(status.compatible());
+    for capability in [
+        isobox::driver::DRIVER_CAPABILITY_STATUS_QUERY,
+        isobox::driver::DRIVER_CAPABILITY_AUDIT_QUERY,
+        isobox::driver::DRIVER_CAPABILITY_FILE_RULES,
+        isobox::driver::DRIVER_CAPABILITY_REGISTRY_RULES,
+        isobox::driver::DRIVER_CAPABILITY_PROCESS_RULES,
+        isobox::driver::DRIVER_CAPABILITY_REGISTRY_VALUE_RULES,
+        isobox::driver::DRIVER_CAPABILITY_ICMP_RULES,
+        isobox::driver::DRIVER_CAPABILITY_AUDIT_DETAILS,
+    ] {
+        assert!(
+            status.supports(capability),
+            "missing capability bit {capability:#x} in {status:?}"
+        );
+    }
+    println!("SUMMARY|real-box-v3-driver-capabilities|ok");
 }

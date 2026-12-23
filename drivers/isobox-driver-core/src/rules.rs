@@ -127,6 +127,13 @@ pub fn rule_id(action: u32, access: u32, process: &[u16], path: &[u16]) -> u64 {
     let mut hash = FNV_OFFSET_BASIS;
     hash = fnv_u32(hash, action);
     hash = fnv_u32(hash, access);
+    // Hosts encode an omitted process pattern as "*" while the content hash
+    // treats "no process filter" as empty.
+    let process = if process == [b'*' as u16] {
+        &[][..]
+    } else {
+        process
+    };
     hash = fnv_units(hash, process);
     hash = fnv_units(hash, path);
     if hash == 0 {

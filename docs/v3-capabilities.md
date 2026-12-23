@@ -41,7 +41,7 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 驱动新增 `\Device\IsoboxStatus` / `\\.\IsoboxStatus` 只读设备（独立于仅管理员可访问的 `\\.\IsoboxControl`），SDDL 仅授予 SYSTEM/Administrators 完全访问和交互用户 `GR`（通用读）；该设备只允许只读状态查询与带令牌认证的审计查询（见 V3-27），其他 IOCTL 一律 `STATUS_ACCESS_DENIED`，不会暴露写控制面；
   - 新 IOCTL `0x00226014` 返回 12 字节：协议版本、ICMP 协议版本、能力位（当前值 255：bit0 状态查询、bit1 审计查询、bit2 文件规则、bit3 注册表规则、bit4 进程规则、bit5 注册表值级规则、bit6 ICMP 规则、bit7 审计详情查询）；宿主 `DriverStatus::supports(capability)` 可按位探测；
   - 新增 `DriverStatus`（serde 可序列化）、`decode_driver_status`、`DriverStatus::compatible`、`query_driver_status`、`Isobox::driver_status()`，非提权宿主无需 UAC 即可查询驱动是否连接及协议/能力；
-  - 尚未实现驱动断开/重载事件推送、询问能力位以及测试签名 VM 运行时验证（规则/审计详情能力位已宣告，当前返回 `0xFF`；近期新增内核路径的 VM 复验计划见 `docs/v3-kernel-special-review.md`）；状态查询不包含敏感盒路径或策略内容。
+  - 尚未实现驱动断开/重载事件推送、询问能力位；2026-12-23 已在 Hyper-V Win10 19044 + Driver Verifier VM 通过能力位 `0xFF` 与真实盒内核能力验证（见 `docs/v3-kernel-special-review.md`）；状态查询不包含敏感盒路径或策略内容。
 - **V3-01 / V3-02（基础）**：已实现盒元数据、归档状态与对应持久化抽象：
   - 新增 `BoxMetadata`（`archived`、`archived_at_ms`、`template_id`、`template_version`）、`BoxMetaStore`、`MetadataStoreError`（现有 `SnapshotMetaError` 的别名）与默认 `FileBoxMetaStore`；
   - 新增 `IsoboxStores` 与 `Isobox::with_stores(...)`，应用可同时注入自己的快照元数据存储和盒元数据存储；`FileBoxMetaStore` 默认写入盒目录 `box-meta.json`；
@@ -98,11 +98,11 @@ v2 的关键事实需要在 v3 中先修正/扩展：
 - **V3-23（基础，注册表值级规则）**：已实现按盒注册表值级规则模型、存储、协议与驱动执行：
   - 新增 `RegistryValueRuleSet` / `RegistryValueRule`（复用 `RuleAction`/`RuleAccess`，`path` 规范化根别名，`value` 为大小写不敏感值名 glob，可选 `process`）；最多 1024 条，拒绝控制字符、分隔符、冒号、空值与 `.`/`..`；`value` 为 `(Default)`（大小写不敏感）时规范化为 `(Default)` 并专门匹配注册表默认值（空值名），审计路径显示为 `key\(Default)`；`RuleStore` 增加默认 `get_registry_values`/`put_registry_values`，`FileRuleStore` 持久化 `<box_dir>/registry_value_rules.json`；新增 `Isobox::box_registry_value_rules` / `set_box_registry_value_rules`，会话启动要求文件虚拟化并物化缓存；
   - helper 在 `ApplyVirtualizationPolicy` 中读取物化规则并通过新 IOCTL `0x0022A02C` 下发；驱动维护 `REG_VALUE_RULES` 表，在注册表回调的 query/set/delete/query-multiple value 阶段按 `key\value`、进程名、访问掩码顺序评估：`block` 返回 `STATUS_ACCESS_DENIED`，`isolate` 在读取时禁止宿主回退并维持虚拟写入/删除，`allow` 保持正常虚拟化语义；规则命中写入 V3-27 审计 ring（path 为 `key\value`，access 为 `read`/`write`/`delete`，`rule_index` 为规则索引）；枚举值阶段按 read/any 规则过滤：`block` 隐藏该值，`isolate` 隐藏仅来自宿主的值、保留虚拟层值，`allow` 不隐藏；直接查询仍由 query 回调拦截；`REMOVE_BOX` 与卸载清理规则表；
-  - 尚未实现：无 `RegObjectCtx` 的宿主直通/自有 hive 句柄上的值规则、完整 VM 下默认值/枚举隐藏/值规则运行验证；进程名沿用驱动短映像名匹配。
+  - 尚未实现：自有 hive 句柄上的值规则、完整 VM 下默认值/枚举隐藏/值规则运行验证（2026-12-23 已在 Hyper-V Win10 19044 + Driver Verifier VM 通过真实盒测试，宿主直通键通过 post-open 上下文支持值规则）；进程名沿用驱动短映像名匹配。
 - **V3-23（基础，进程规则执行）**：已实现按盒进程创建阻断/允许规则：
   - 新增 `ProcessRuleSet` / `ProcessRule` / `ProcessRuleAction`（`block`/`allow`）与 serde JSON 契约；规则按声明顺序匹配，`image` 为可执行文件名大小写不敏感 glob（`*`/`?`），最多 1024 条，拒绝路径分隔符、冒号、控制字符与空名称；`RuleStore` 增加默认 `get_process`/`put_process`（兼容现有存储），`FileRuleStore` 持久化 `<box_dir>/process_rules.json`，新增 `Isobox::box_process_rules` / `set_box_process_rules`；
   - 会话启动要求 `virtualization.files = true` + `virtualize`，物化 `process_rules.json`；helper 在 `ApplyVirtualizationPolicy` 中通过新 IOCTL `0x0022A028` 下发（wire 携带 box_id、SID 与规则）；驱动维护按 SID 的进程规则表，在 `PsSetCreateProcessNotifyRoutineEx` 创建回调中提取映像名并顺序评估：`block` 设置 `CreationStatus = STATUS_ACCESS_DENIED` 阻止创建，`allow` 放行并停止匹配，无命中默认放行；配置了规则但映像名不可获取时 fail-closed 拒绝；规则命中（允许或阻断）写入 V3-27 审计 ring（`access=any`、`rule_index` 为规则索引、`path` 为映像路径、`process` 为映像名）；`REMOVE_BOX` 与驱动卸载清理规则表；
-  - 尚未实现：按完整映像路径/父进程/签名匹配、剪贴板规则以及真实盒账户/VM 下阻断子进程创建验证；当前规则仅作用于开启文件虚拟化并成功下发驱动策略的会话。
+  - 尚未实现：按完整映像路径/父进程/签名匹配、剪贴板规则；真实盒账户/VM 下阻断与放行子进程创建及审计已于 2026-12-23 在 Hyper-V Win10 19044 + Driver Verifier VM 通过；当前规则仅作用于开启文件虚拟化并成功下发驱动策略的会话。
 - **V3-26（基础，规则包导出/导入）**：已实现跨盒带版本号的 JSON 规则包：
   - 新增 `RulePack`（`version`、`name`、`exported_at_ms` 及文件/注册表/进程/入站/注册表值级/ICMP/网络七类规则集，`deny_unknown_fields`）、`RULE_PACK_VERSION=1`、`RulePackImportMode::{Replace,Merge}`、`RulePackInfo`、`RulePackImportOutcome` 与 `RulePackError`；`RulePack::validate_and_expand()` 校验版本并规范化/验证全部规则集（规则数上限、路径/值/域名校验等）；
   - `Isobox::export_rule_pack(id, dest)` 读取存储中的全部规则并校验后写入临时文件原子重命名（目标已存在报错）；`Isobox::import_rule_pack(id, source, mode)` 限制 8 MiB、先完整校验再写回所有注入存储；`Replace` 全量替换；`Merge` 在现有规则后追加（现有规则优先），网络规则模式为任一 AllowList 即 AllowList，并在合并后重新校验上限；返回导入与合并后规则总数；
