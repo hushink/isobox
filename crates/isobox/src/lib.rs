@@ -39,5 +39,7 @@ pub use registry::{
     validate_registry_mappings,
 };
 pub use runtime::{BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionState};
-pub use snapshot::ExportArea;
+pub use snapshot::{
+    DiffChange, DiffEntry, DiffLayer, DiffSummary, ExportArea, RestorePlan, SnapshotDiff,
+};
 pub use store::{BoxRecord, Store, StoreError};

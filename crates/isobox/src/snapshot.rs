@@ -1,9 +1,11 @@
 //! File-level box data lifecycle: snapshots, restore, reset and export.
 //! Callers must ensure the box has no active session before mutating data.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
@@ -365,6 +367,326 @@ pub(crate) fn ensure_profile_seeded(profile_dir: &Path) -> Result<bool, Snapshot
 pub enum ExportArea {
     Profile,
     Virtual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum DiffLayer {
+    Profile,
+    Virtual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum DiffChange {
+    Added,
+    Modified,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffEntry {
+    pub layer: DiffLayer,
+    pub path: PathBuf,
+    pub change: DiffChange,
+    pub old_size_bytes: Option<u64>,
+    pub new_size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffSummary {
+    pub added_files: u64,
+    pub modified_files: u64,
+    pub removed_files: u64,
+    pub total_changes: u64,
+    pub added_bytes: u64,
+    pub modified_bytes: u64,
+    pub removed_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDiff {
+    pub from_snapshot: Option<String>,
+    pub to_snapshot: Option<String>,
+    pub entries: Vec<DiffEntry>,
+    pub summary: DiffSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorePlan {
+    pub snapshot: String,
+    pub entries: Vec<DiffEntry>,
+    pub summary: DiffSummary,
+    pub bytes_to_reclaim: u64,
+    pub bytes_to_restore: u64,
+}
+
+struct FileEntry {
+    path: PathBuf,
+    full_path: PathBuf,
+    size: u64,
+}
+
+struct LayerRoots {
+    profile: PathBuf,
+    virtual_dir: PathBuf,
+}
+
+/// Compare a snapshot to the current box state (snapshot -> current).
+pub fn diff_snapshot_to_current(
+    layout: &Layout,
+    id: &BoxId,
+    name: &str,
+) -> Result<SnapshotDiff, SnapshotError> {
+    let snapshot = snapshot_roots(layout, id, name)?;
+    let current = current_roots(layout, id);
+    let entries = diff_roots(&snapshot, &current)?;
+    let summary = summarize(&entries);
+    Ok(SnapshotDiff {
+        from_snapshot: Some(name.to_owned()),
+        to_snapshot: None,
+        entries,
+        summary,
+    })
+}
+
+/// Compare two stored snapshots (from -> to).
+pub fn diff_snapshots(
+    layout: &Layout,
+    id: &BoxId,
+    from: &str,
+    to: &str,
+) -> Result<SnapshotDiff, SnapshotError> {
+    let from_roots = snapshot_roots(layout, id, from)?;
+    let to_roots = snapshot_roots(layout, id, to)?;
+    let entries = diff_roots(&from_roots, &to_roots)?;
+    let summary = summarize(&entries);
+    Ok(SnapshotDiff {
+        from_snapshot: Some(from.to_owned()),
+        to_snapshot: Some(to.to_owned()),
+        entries,
+        summary,
+    })
+}
+
+/// Preview restoring a snapshot: changes are expressed as current -> snapshot.
+pub fn plan_restore(layout: &Layout, id: &BoxId, name: &str) -> Result<RestorePlan, SnapshotError> {
+    let current = current_roots(layout, id);
+    let snapshot = snapshot_roots(layout, id, name)?;
+    let entries = diff_roots(&current, &snapshot)?;
+    let summary = summarize(&entries);
+    let bytes_to_reclaim = summary.removed_bytes;
+    let bytes_to_restore = summary.added_bytes.saturating_add(summary.modified_bytes);
+    Ok(RestorePlan {
+        snapshot: name.to_owned(),
+        entries,
+        summary,
+        bytes_to_reclaim,
+        bytes_to_restore,
+    })
+}
+
+fn snapshot_roots(layout: &Layout, id: &BoxId, name: &str) -> Result<LayerRoots, SnapshotError> {
+    ensure_box(layout, id)?;
+    let snap = layout.snapshot_dir(id, name)?;
+    if !snap.is_dir() {
+        return Err(SnapshotError::NotFound(snap));
+    }
+    Ok(LayerRoots {
+        profile: snap,
+        virtual_dir: layout.snapshot_virtual_dir(id, name)?,
+    })
+}
+
+fn current_roots(layout: &Layout, id: &BoxId) -> LayerRoots {
+    LayerRoots {
+        profile: layout.profile_dir(id),
+        virtual_dir: layout.virtual_dir(id),
+    }
+}
+
+fn diff_roots(from: &LayerRoots, to: &LayerRoots) -> Result<Vec<DiffEntry>, SnapshotError> {
+    let mut entries = Vec::new();
+    diff_layer(DiffLayer::Profile, &from.profile, &to.profile, &mut entries)?;
+    diff_layer(
+        DiffLayer::Virtual,
+        &from.virtual_dir,
+        &to.virtual_dir,
+        &mut entries,
+    )?;
+    Ok(entries)
+}
+
+fn diff_layer(
+    layer: DiffLayer,
+    from_root: &Path,
+    to_root: &Path,
+    out: &mut Vec<DiffEntry>,
+) -> Result<(), SnapshotError> {
+    let from = scan_layer(from_root)?;
+    let to = scan_layer(to_root)?;
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    keys.extend(from.keys().cloned());
+    keys.extend(to.keys().cloned());
+    for key in keys {
+        match (from.get(&key), to.get(&key)) {
+            (Some(old), None) => out.push(DiffEntry {
+                layer,
+                path: old.path.clone(),
+                change: DiffChange::Removed,
+                old_size_bytes: Some(old.size),
+                new_size_bytes: None,
+            }),
+            (None, Some(new)) => out.push(DiffEntry {
+                layer,
+                path: new.path.clone(),
+                change: DiffChange::Added,
+                old_size_bytes: None,
+                new_size_bytes: Some(new.size),
+            }),
+            (Some(old), Some(new)) => {
+                if !files_equal(old, new)? {
+                    out.push(DiffEntry {
+                        layer,
+                        path: new.path.clone(),
+                        change: DiffChange::Modified,
+                        old_size_bytes: Some(old.size),
+                        new_size_bytes: Some(new.size),
+                    });
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
+fn summarize(entries: &[DiffEntry]) -> DiffSummary {
+    let mut summary = DiffSummary::default();
+    for entry in entries {
+        summary.total_changes = summary.total_changes.saturating_add(1);
+        match entry.change {
+            DiffChange::Added => {
+                summary.added_files = summary.added_files.saturating_add(1);
+                summary.added_bytes = summary
+                    .added_bytes
+                    .saturating_add(entry.new_size_bytes.unwrap_or(0));
+            }
+            DiffChange::Modified => {
+                summary.modified_files = summary.modified_files.saturating_add(1);
+                summary.modified_bytes = summary
+                    .modified_bytes
+                    .saturating_add(entry.new_size_bytes.unwrap_or(0));
+            }
+            DiffChange::Removed => {
+                summary.removed_files = summary.removed_files.saturating_add(1);
+                summary.removed_bytes = summary
+                    .removed_bytes
+                    .saturating_add(entry.old_size_bytes.unwrap_or(0));
+            }
+        }
+    }
+    summary
+}
+
+fn scan_layer(root: &Path) -> Result<std::collections::BTreeMap<String, FileEntry>, SnapshotError> {
+    let mut out = std::collections::BTreeMap::new();
+    let meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(io_at(root, e)),
+    };
+    if is_reparse(&meta) {
+        return Err(SnapshotError::ReparsePointNotAllowed(root.to_path_buf()));
+    }
+    if !meta.is_dir() {
+        return Ok(out);
+    }
+    scan_dir(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn scan_dir(
+    root: &Path,
+    dir: &Path,
+    out: &mut std::collections::BTreeMap<String, FileEntry>,
+) -> Result<(), SnapshotError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_at(dir, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| io_at(dir, e))?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_at(&path, e)),
+        };
+        if is_reparse(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            scan_dir(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|_| path.clone());
+            let key = rel.to_string_lossy().to_lowercase();
+            out.insert(
+                key,
+                FileEntry {
+                    path: rel,
+                    full_path: path,
+                    size: meta.len(),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn files_equal(old: &FileEntry, new: &FileEntry) -> Result<bool, SnapshotError> {
+    if old.size != new.size {
+        return Ok(false);
+    }
+    let open = |entry: &FileEntry| match fs::File::open(&entry.full_path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_at(&entry.full_path, e)),
+    };
+    let (Some(mut old_file), Some(mut new_file)) = (open(old)?, open(new)?) else {
+        return Ok(false);
+    };
+    let mut old_buf = vec![0u8; 64 * 1024];
+    let mut new_buf = vec![0u8; 64 * 1024];
+    loop {
+        let old_len =
+            read_full(&mut old_file, &mut old_buf).map_err(|e| io_at(&old.full_path, e))?;
+        let new_len =
+            read_full(&mut new_file, &mut new_buf).map_err(|e| io_at(&new.full_path, e))?;
+        if old_len != new_len || old_buf[..old_len] != new_buf[..new_len] {
+            return Ok(false);
+        }
+        if old_len == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_full(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match file.read(&mut buf[total..])? {
+            0 => break,
+            n => total += n,
+        }
+    }
+    Ok(total)
 }
 
 /// Copy a file or directory from the box profile to an explicit host path.

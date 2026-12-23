@@ -28,7 +28,7 @@ use crate::registry::same_registry_key;
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
 };
-use crate::snapshot::{self, ExportArea, SnapshotError};
+use crate::snapshot::{self, ExportArea, RestorePlan, SnapshotDiff, SnapshotError};
 use crate::store::{BoxRecord, Store, StoreError};
 
 /// What to launch inside a box.
@@ -458,6 +458,33 @@ impl Isobox {
 
     pub fn list_snapshots(&self, id: &BoxId) -> Result<Vec<String>, IsoboxError> {
         Ok(snapshot::list(self.store.layout(), id)?)
+    }
+
+    /// Compare a stored snapshot against the current profile and virtual layers.
+    pub fn diff_snapshot_to_current(
+        &self,
+        id: &BoxId,
+        snapshot: &str,
+    ) -> Result<SnapshotDiff, IsoboxError> {
+        Ok(snapshot::diff_snapshot_to_current(
+            self.store.layout(),
+            id,
+            snapshot,
+        )?)
+    }
+
+    pub fn diff_snapshots(
+        &self,
+        id: &BoxId,
+        from: &str,
+        to: &str,
+    ) -> Result<SnapshotDiff, IsoboxError> {
+        Ok(snapshot::diff_snapshots(self.store.layout(), id, from, to)?)
+    }
+
+    /// Preview file changes that restoring `snapshot` would apply.
+    pub fn preview_restore(&self, id: &BoxId, snapshot: &str) -> Result<RestorePlan, IsoboxError> {
+        Ok(snapshot::plan_restore(self.store.layout(), id, snapshot)?)
     }
 
     /// Durable snapshot metadata (timestamps, kind and size) from the injected

@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07 运行时查询与 V3-11/V3-15/V3-16 快照/存储基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据基础、V3-06/V3-07 运行时查询、V3-11/V3-15/V3-16 快照/存储基础与 V3-19/V3-20 文件差异/恢复预览基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -39,6 +39,11 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 快照内容 = profile 目录 + 伴生 `<name>.virtual` 目录（虚拟文件层）；恢复原子交换两者，重置同时清空 profile 与虚拟层；旧快照（无 `.virtual`）恢复时移除当前虚拟层；
   - 新增 `SnapshotInfo` / `SnapshotKind` / `SnapshotMetaStore`：**应用可通过 `Isobox::with_snapshot_store(...)` 注入自己的持久化实现**；默认 `FileSnapshotMetaStore` 写入盒目录 `snapshot-meta.json`，`Isobox::list_snapshot_info()` 返回时间、类型、大小和文件数；
   - 尚未实现自动/在线快照、快照差异、快照归档导入导出；其它持久化能力（审计日志、盒状态/模板）后续应沿用同样的应用可注入存储抽象。
+- **V3-19 / V3-20（文件层基础）**：已实现文件层快照差异与恢复计划预览：
+  - 新增 `DiffLayer`（`profile`/`virtual`）、`DiffChange`（`added`/`modified`/`removed`）、`DiffEntry`、`DiffSummary`、`SnapshotDiff`、`RestorePlan`；
+  - 新增 `snapshot::diff_snapshot_to_current`、`snapshot::diff_snapshots`、`snapshot::plan_restore` 及 `Isobox::diff_snapshot_to_current`、`diff_snapshots`、`preview_restore`；
+  - 文件差异按内容（流式字节比较）和大小识别新增/修改/删除，覆盖 profile 与虚拟层；恢复计划以 `current -> snapshot` 方向给出待恢复/删除文件、计数、字节与预计释放空间；
+  - 当前仅覆盖文件层，注册表 hive 的结构化键值差异、差异分页/过滤、恢复时自动创建快照与运行中终止/冻结进程尚未实现；实际回滚仍使用现有 `restore_snapshot`。
 
 ---
 
