@@ -42,6 +42,10 @@ use crate::registry::same_registry_key;
 use crate::registry_rules::{RegistryRuleError, RegistryRuleSet};
 use crate::registry_value_rules::{RegistryValueRuleError, RegistryValueRuleSet};
 use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
+use crate::snapshot_policy::{
+    FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
+    SnapshotPolicyStore,
+};
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
 };
@@ -134,6 +138,7 @@ pub struct Isobox {
     dns_policy_store: Arc<dyn DnsPolicyStore>,
     proxy_policy_store: Arc<dyn ProxyPolicyStore>,
     cleanup_policy_store: Arc<dyn CleanupPolicyStore>,
+    snapshot_policy_store: Arc<dyn SnapshotPolicyStore>,
     session_control: Mutex<()>,
     next_session_id: AtomicU64,
 }
@@ -352,6 +357,32 @@ impl Isobox {
         )
     }
 
+    /// Construct with an application-provided automatic snapshot policy store.
+    pub fn with_snapshot_policy_store(
+        root: impl Into<PathBuf>,
+        helper: Arc<dyn HelperClient>,
+        snapshot_policy_store: Arc<dyn SnapshotPolicyStore>,
+    ) -> Self {
+        let root = root.into();
+        let stores = IsoboxStores::file_backed(root.clone());
+        let rule_store = Arc::new(FileRuleStore::new(root.clone()));
+        let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
+        let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
+        let cleanup_policy_store = Arc::new(FileCleanupPolicyStore::new(root.clone()));
+        Self::with_all_stores_full(
+            root,
+            helper,
+            stores,
+            rule_store,
+            network_rule_store,
+            dns_policy_store,
+            proxy_policy_store,
+            cleanup_policy_store,
+            snapshot_policy_store,
+        )
+    }
+
     fn with_all_stores(
         root: PathBuf,
         helper: Arc<dyn HelperClient>,
@@ -361,6 +392,32 @@ impl Isobox {
         dns_policy_store: Arc<dyn DnsPolicyStore>,
         proxy_policy_store: Arc<dyn ProxyPolicyStore>,
         cleanup_policy_store: Arc<dyn CleanupPolicyStore>,
+    ) -> Self {
+        let snapshot_policy_store = Arc::new(FileSnapshotPolicyStore::new(root.clone()));
+        Self::with_all_stores_full(
+            root,
+            helper,
+            stores,
+            rule_store,
+            network_rule_store,
+            dns_policy_store,
+            proxy_policy_store,
+            cleanup_policy_store,
+            snapshot_policy_store,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_all_stores_full(
+        root: PathBuf,
+        helper: Arc<dyn HelperClient>,
+        stores: IsoboxStores,
+        rule_store: Arc<dyn RuleStore>,
+        network_rule_store: Arc<dyn NetworkRuleStore>,
+        dns_policy_store: Arc<dyn DnsPolicyStore>,
+        proxy_policy_store: Arc<dyn ProxyPolicyStore>,
+        cleanup_policy_store: Arc<dyn CleanupPolicyStore>,
+        snapshot_policy_store: Arc<dyn SnapshotPolicyStore>,
     ) -> Self {
         Isobox {
             store: Store::new(root),
@@ -374,6 +431,7 @@ impl Isobox {
             dns_policy_store,
             proxy_policy_store,
             cleanup_policy_store,
+            snapshot_policy_store,
             session_control: Mutex::new(()),
             next_session_id: AtomicU64::new(0),
         }
@@ -651,6 +709,84 @@ impl Isobox {
         self.store.get(id)?;
         self.cleanup_policy_store.put(id, policy)?;
         Ok(())
+    }
+
+    pub fn box_snapshot_policy(&self, id: &BoxId) -> Result<SnapshotPolicy, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.snapshot_policy_store.get(id)?.unwrap_or_default())
+    }
+
+    /// Persist the automatic snapshot and retention policy for a box.
+    pub fn set_box_snapshot_policy(
+        &self,
+        id: &BoxId,
+        policy: &SnapshotPolicy,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        policy.validate()?;
+        self.snapshot_policy_store.put(id, policy)?;
+        Ok(())
+    }
+
+    /// Capture an automatic snapshot when the configured interval has elapsed
+    /// since the newest auto snapshot, then apply retention. Requires no active
+    /// session; returns `None` when no interval is configured or not yet due.
+    pub fn run_snapshot_policy(
+        &self,
+        id: &BoxId,
+    ) -> Result<Option<SnapshotInfo>, IsoboxError> {
+        self.store.get(id)?;
+        let policy = self.snapshot_policy_store.get(id)?.unwrap_or_default();
+        policy.validate()?;
+        let Some(interval_secs) = policy.auto_snapshot_interval_secs else {
+            return Ok(None);
+        };
+        let layout = self.store.layout();
+        let _lock = acquire_exclusive(layout, id)?;
+        let now = crate::runtime::now_ms();
+        let newest_auto = self
+            .snapshot_store
+            .list(id)?
+            .into_iter()
+            .filter(|info| info.kind == SnapshotKind::Auto)
+            .map(|info| info.created_at_ms)
+            .max();
+        if let Some(last) = newest_auto {
+            if now.saturating_sub(last) < interval_secs.saturating_mul(1000) {
+                return Ok(None);
+            }
+        }
+        let name = unique_snapshot_name(layout, id, &format!("auto-{now}"))?;
+        let info = create_snapshot_recorded(
+            &self.hub,
+            &self.snapshot_store,
+            layout,
+            id,
+            &name,
+            SnapshotKind::Auto,
+        )?;
+        apply_snapshot_retention_locked(
+            &self.hub,
+            layout,
+            id,
+            &self.snapshot_store,
+            &policy,
+        )?;
+        Ok(Some(info))
+    }
+
+    /// Delete oldest automatic snapshots until count/byte limits hold. Manual
+    /// and pre-restore snapshots are never removed by retention.
+    pub fn apply_snapshot_retention(
+        &self,
+        id: &BoxId,
+    ) -> Result<RetentionOutcome, IsoboxError> {
+        self.store.get(id)?;
+        let policy = self.snapshot_policy_store.get(id)?.unwrap_or_default();
+        policy.validate()?;
+        let layout = self.store.layout();
+        let _lock = acquire_exclusive(layout, id)?;
+        apply_snapshot_retention_locked(&self.hub, layout, id, &self.snapshot_store, &policy)
     }
 
     pub fn subscribe(&self) -> Receiver<Event> {
@@ -985,6 +1121,7 @@ impl Isobox {
         self.dns_policy_store.remove_box(id)?;
         self.proxy_policy_store.remove_box(id)?;
         self.cleanup_policy_store.remove_box(id)?;
+        self.snapshot_policy_store.remove_box(id)?;
         self.hub
             .publish(EventKind::BoxDeleted { box_id: id.clone() });
         Ok(())
@@ -1037,24 +1174,7 @@ impl Isobox {
         name: &str,
         kind: SnapshotKind,
     ) -> Result<SnapshotInfo, IsoboxError> {
-        snapshot::create(layout, id, name)?;
-        let mut info = match snapshot::inspect(layout, id, name) {
-            Ok(info) => info,
-            Err(e) => {
-                let _ = snapshot::delete(layout, id, name);
-                return Err(e.into());
-            }
-        };
-        info.kind = kind;
-        if let Err(e) = self.snapshot_store.put(id, &info) {
-            let _ = snapshot::delete(layout, id, name);
-            return Err(IsoboxError::Persistence(e));
-        }
-        self.hub.publish(EventKind::SnapshotCreated {
-            box_id: id.clone(),
-            name: name.to_owned(),
-        });
-        Ok(info)
+        create_snapshot_recorded(&self.hub, &self.snapshot_store, layout, id, name, kind)
     }
 
     fn unique_pre_restore_name(&self, layout: &Layout, id: &BoxId) -> Result<String, IsoboxError> {
@@ -1343,6 +1463,8 @@ impl Isobox {
         let proxy_policy = self.proxy_policy_store.get(id)?.unwrap_or_default();
         proxy_policy.validate().map_err(IsoboxError::ProxyPolicy)?;
         let cleanup_policy = self.cleanup_policy_store.get(id)?.unwrap_or_default();
+        let snapshot_policy = self.snapshot_policy_store.get(id)?.unwrap_or_default();
+        snapshot_policy.validate()?;
         let layout = self.store.layout();
         let lock = acquire_exclusive(layout, id)?;
         crate::rules::materialize_for_helper(&layout.box_dir(id), &rules)
@@ -1519,6 +1641,25 @@ impl Isobox {
         // sandbox account, or Windows would drop the ProfileList entry.
         snapshot::ensure_profile_seeded(&layout.profile_dir(id))?;
 
+        if snapshot_policy.snapshot_on_session_start {
+            let name = unique_snapshot_name(layout, id, &format!("auto-{}", runtime::now_ms()))?;
+            create_snapshot_recorded(
+                &self.hub,
+                &self.snapshot_store,
+                layout,
+                id,
+                &name,
+                SnapshotKind::Auto,
+            )?;
+            apply_snapshot_retention_locked(
+                &self.hub,
+                layout,
+                id,
+                &self.snapshot_store,
+                &snapshot_policy,
+            )?;
+        }
+
         let process = spawn_with_logon(&SpawnSpec {
             username: id.as_str().to_owned(),
             password,
@@ -1562,6 +1703,8 @@ impl Isobox {
         let box_id = id.clone();
         let monitor_layout = layout.clone();
         let monitor_cleanup = cleanup_policy;
+        let monitor_snapshot_policy = snapshot_policy;
+        let monitor_snapshot_store = Arc::clone(&self.snapshot_store);
         let monitor = std::thread::spawn(move || {
             // The box lock stays held until the whole process tree is gone.
             let lock = lock;
@@ -1613,7 +1756,7 @@ impl Isobox {
                 pid,
                 exit_code,
             });
-            finish_session_monitor(
+            finish_session_monitor_with_snapshot(
                 &hub,
                 &sessions,
                 lock,
@@ -1621,6 +1764,8 @@ impl Isobox {
                 &box_id,
                 session_id,
                 &monitor_cleanup,
+                &monitor_snapshot_policy,
+                &monitor_snapshot_store,
             );
         });
 
@@ -1651,6 +1796,110 @@ impl Isobox {
     }
 }
 
+fn create_snapshot_recorded(
+    hub: &EventHub,
+    snapshot_store: &Arc<dyn SnapshotMetaStore>,
+    layout: &Layout,
+    id: &BoxId,
+    name: &str,
+    kind: SnapshotKind,
+) -> Result<SnapshotInfo, IsoboxError> {
+    snapshot::create(layout, id, name)?;
+    let mut info = match snapshot::inspect(layout, id, name) {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = snapshot::delete(layout, id, name);
+            return Err(e.into());
+        }
+    };
+    info.kind = kind;
+    if let Err(e) = snapshot_store.put(id, &info) {
+        let _ = snapshot::delete(layout, id, name);
+        return Err(IsoboxError::Persistence(e));
+    }
+    hub.publish(EventKind::SnapshotCreated {
+        box_id: id.clone(),
+        name: name.to_owned(),
+    });
+    Ok(info)
+}
+
+fn unique_snapshot_name(
+    layout: &Layout,
+    id: &BoxId,
+    prefix: &str,
+) -> Result<String, IsoboxError> {
+    for suffix in 0..1000u32 {
+        let name = if suffix == 0 {
+            prefix.to_string()
+        } else {
+            format!("{prefix}-{suffix}")
+        };
+        let dir = layout.snapshot_dir(id, &name)?;
+        let virtual_dir = layout.snapshot_virtual_dir(id, &name)?;
+        if !dir.exists() && !virtual_dir.exists() {
+            return Ok(name);
+        }
+    }
+    Err(IsoboxError::InvalidStart(
+        "unable to allocate a unique snapshot name".to_string(),
+    ))
+}
+
+fn apply_snapshot_retention_locked(
+    hub: &EventHub,
+    layout: &Layout,
+    id: &BoxId,
+    snapshot_store: &Arc<dyn SnapshotMetaStore>,
+    policy: &SnapshotPolicy,
+) -> Result<RetentionOutcome, IsoboxError> {
+    let mut autos: Vec<SnapshotInfo> = snapshot_store
+        .list(id)?
+        .into_iter()
+        .filter(|info| info.kind == SnapshotKind::Auto)
+        .collect();
+    autos.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let mut remaining = autos.len() as u64;
+    let mut bytes = autos
+        .iter()
+        .fold(0u64, |acc, info| acc.saturating_add(info.size_bytes));
+    let mut outcome = RetentionOutcome::default();
+    for info in autos {
+        // Always keep the newest automatic snapshot, even if it alone exceeds
+        // max_auto_bytes.
+        if remaining <= 1 {
+            break;
+        }
+        let over_count = policy
+            .max_auto_snapshots
+            .is_some_and(|max| remaining > u64::from(max));
+        let over_bytes = policy.max_auto_bytes.is_some_and(|max| bytes > max);
+        if !over_count && !over_bytes {
+            break;
+        }
+        match snapshot::delete(layout, id, &info.name) {
+            Ok(()) => {}
+            Err(SnapshotError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        snapshot_store.remove(id, &info.name)?;
+        hub.publish(EventKind::SnapshotDeleted {
+            box_id: id.clone(),
+            name: info.name.clone(),
+        });
+        outcome.deleted.push(info.name);
+        outcome.freed_bytes = outcome.freed_bytes.saturating_add(info.size_bytes);
+        remaining = remaining.saturating_sub(1);
+        bytes = bytes.saturating_sub(info.size_bytes);
+    }
+    Ok(outcome)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn finish_session_monitor(
     hub: &EventHub,
     sessions: &SessionRegistry,
@@ -1660,11 +1909,91 @@ fn finish_session_monitor(
     session_id: u64,
     cleanup_policy: &CleanupPolicy,
 ) {
+    finish_session_monitor_full(
+        hub,
+        sessions,
+        lock,
+        layout,
+        box_id,
+        session_id,
+        cleanup_policy,
+        &SnapshotPolicy::default(),
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_session_monitor_with_snapshot(
+    hub: &EventHub,
+    sessions: &SessionRegistry,
+    lock: BoxLock,
+    layout: &Layout,
+    box_id: &BoxId,
+    session_id: u64,
+    cleanup_policy: &CleanupPolicy,
+    snapshot_policy: &SnapshotPolicy,
+    snapshot_store: &Arc<dyn SnapshotMetaStore>,
+) {
+    finish_session_monitor_full(
+        hub,
+        sessions,
+        lock,
+        layout,
+        box_id,
+        session_id,
+        cleanup_policy,
+        snapshot_policy,
+        Some(snapshot_store),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_session_monitor_full(
+    hub: &EventHub,
+    sessions: &SessionRegistry,
+    lock: BoxLock,
+    layout: &Layout,
+    box_id: &BoxId,
+    session_id: u64,
+    cleanup_policy: &CleanupPolicy,
+    snapshot_policy: &SnapshotPolicy,
+    snapshot_store: Option<&Arc<dyn SnapshotMetaStore>>,
+) {
     if let Err(message) = crate::cleanup::apply_session_end_cleanup(layout, box_id, cleanup_policy) {
         hub.publish(EventKind::PolicyWarning {
             box_id: box_id.clone(),
             message: format!("session-end cleanup failed: {message}"),
         });
+    }
+    if snapshot_policy.snapshot_on_session_end {
+        if let Some(snapshot_store) = snapshot_store {
+            let result = (|| -> Result<(), IsoboxError> {
+                let name =
+                    unique_snapshot_name(layout, box_id, &format!("auto-{}", runtime::now_ms()))?;
+                create_snapshot_recorded(
+                    hub,
+                    snapshot_store,
+                    layout,
+                    box_id,
+                    &name,
+                    SnapshotKind::Auto,
+                )?;
+                apply_snapshot_retention_locked(
+                    hub,
+                    layout,
+                    box_id,
+                    snapshot_store,
+                    snapshot_policy,
+                )?;
+                Ok(())
+            })();
+            if let Err(e) = result {
+                hub.publish(EventKind::PolicyWarning {
+                    box_id: box_id.clone(),
+                    message: format!("session-end snapshot failed: {e}"),
+                });
+            }
+        }
     }
     sessions.unregister(box_id, session_id);
     // Release the box lock before publishing SessionEnded so event handlers
@@ -1720,6 +2049,7 @@ pub enum IsoboxError {
     Proxy(ProxyError),
     Signature(SignatureError),
     Audit(AuditError),
+    SnapshotPolicy(SnapshotPolicyError),
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
     SessionNotActive(BoxId),
@@ -1753,6 +2083,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Proxy(e) => write!(f, "{e}"),
             IsoboxError::Signature(e) => write!(f, "{e}"),
             IsoboxError::Audit(e) => write!(f, "{e}"),
+            IsoboxError::SnapshotPolicy(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
                 write!(f, "box has an active session: {id}")
@@ -1815,6 +2146,12 @@ impl From<BoxLockError> for IsoboxError {
 impl From<SnapshotMetaError> for IsoboxError {
     fn from(e: SnapshotMetaError) -> Self {
         IsoboxError::Persistence(e)
+    }
+}
+
+impl From<SnapshotPolicyError> for IsoboxError {
+    fn from(e: SnapshotPolicyError) -> Self {
+        IsoboxError::SnapshotPolicy(e)
     }
 }
 
@@ -2290,6 +2627,76 @@ mod session_cleanup_tests {
             matches!(second.kind, EventKind::SessionEnded { session_id: 10, .. }),
             "{second:?}"
         );
+        drop(BoxLock::acquire(&layout, &rec.id).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_policy_api_tests {
+    use super::*;
+    use crate::persistence::FileSnapshotMetaStore;
+
+    #[test]
+    fn session_end_snapshot_runs_under_lock_and_applies_retention() {
+        let root =
+            std::env::temp_dir().join(format!("isobox-snap-end-api-{}", BoxId::generate()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root);
+        let rec = store.create("A", &Policy::default()).unwrap();
+        let layout = Layout::new(&root);
+        let profile = layout.profile_dir(&rec.id);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("state.txt"), "saved").unwrap();
+
+        let snapshot_store: Arc<dyn SnapshotMetaStore> =
+            Arc::new(FileSnapshotMetaStore::new(&root));
+        crate::snapshot::create(&layout, &rec.id, "auto-old").unwrap();
+        let mut old = crate::snapshot::inspect(&layout, &rec.id, "auto-old").unwrap();
+        old.kind = SnapshotKind::Auto;
+        old.created_at_ms = 1;
+        snapshot_store.put(&rec.id, &old).unwrap();
+
+        let lock = BoxLock::acquire(&layout, &rec.id).unwrap();
+        let hub = EventHub::new();
+        let events = hub.subscribe();
+        let sessions = SessionRegistry::new();
+        let policy = SnapshotPolicy {
+            snapshot_on_session_end: true,
+            max_auto_snapshots: Some(1),
+            ..Default::default()
+        };
+        finish_session_monitor_with_snapshot(
+            &hub,
+            &sessions,
+            lock,
+            &layout,
+            &rec.id,
+            11,
+            &CleanupPolicy::default(),
+            &policy,
+            &snapshot_store,
+        );
+
+        let first = events.try_recv().unwrap();
+        assert!(
+            matches!(first.kind, EventKind::SnapshotCreated { .. }),
+            "{first:?}"
+        );
+        let second = events.try_recv().unwrap();
+        assert!(
+            matches!(second.kind, EventKind::SnapshotDeleted { .. }),
+            "{second:?}"
+        );
+        let third = events.try_recv().unwrap();
+        assert!(
+            matches!(third.kind, EventKind::SessionEnded { session_id: 11, .. }),
+            "{third:?}"
+        );
+        assert!(!layout.snapshot_dir(&rec.id, "auto-old").unwrap().exists());
+        let infos = snapshot_store.list(&rec.id).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].kind, SnapshotKind::Auto);
         drop(BoxLock::acquire(&layout, &rec.id).unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }

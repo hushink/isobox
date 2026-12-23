@@ -31,6 +31,7 @@ pub mod rules;
 pub mod runtime;
 pub mod signature;
 pub mod snapshot;
+pub mod snapshot_policy;
 pub mod store;
 
 pub use api::{Isobox, IsoboxError, SessionHandle, StartSpec};
@@ -82,5 +83,9 @@ pub use signature::{
 pub use snapshot::{
     DiffChange, DiffEntry, DiffLayer, DiffSummary, ExportArea, RestoreOptions, RestoreOutcome,
     RestorePlan, SnapshotDiff,
+};
+pub use snapshot_policy::{
+    FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
+    SnapshotPolicyStore,
 };
 pub use store::{BoxRecord, Store, StoreError};
