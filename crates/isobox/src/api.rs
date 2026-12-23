@@ -1537,6 +1537,59 @@ impl Isobox {
         Ok(())
     }
 
+    /// Export one snapshot (profile + virtual layer) to a versioned archive.
+    pub fn export_snapshot_archive(
+        &self,
+        id: &BoxId,
+        name: &str,
+        dest: &Path,
+    ) -> Result<crate::snapshot_archive::SnapshotArchiveInfo, IsoboxError> {
+        self.store.get(id)?;
+        let layout = self.store.layout();
+        let snap = layout.snapshot_dir(id, name)?;
+        if !snap.is_dir() {
+            return Err(SnapshotError::NotFound(snap).into());
+        }
+        let info = match self.snapshot_store.get(id, name)? {
+            Some(info) => info,
+            None => {
+                let mut info = snapshot::inspect(layout, id, name)?;
+                info.kind = SnapshotKind::Manual;
+                info
+            }
+        };
+        Ok(crate::snapshot_archive::export(
+            layout,
+            id,
+            name,
+            dest,
+            info.kind,
+            info.created_at_ms,
+        )?)
+    }
+
+    /// Import a snapshot archive as a new snapshot of an existing box.
+    pub fn import_snapshot_archive(
+        &self,
+        id: &BoxId,
+        archive: &Path,
+        name: &str,
+    ) -> Result<SnapshotInfo, IsoboxError> {
+        self.store.get(id)?;
+        let layout = self.store.layout();
+        let _lock = acquire_exclusive(layout, id)?;
+        let info = crate::snapshot_archive::import(layout, id, archive, name)?;
+        if let Err(e) = self.snapshot_store.put(id, &info) {
+            let _ = snapshot::delete(layout, id, name);
+            return Err(IsoboxError::Persistence(e));
+        }
+        self.hub.publish(EventKind::SnapshotCreated {
+            box_id: id.clone(),
+            name: name.to_owned(),
+        });
+        Ok(info)
+    }
+
     pub fn restore_snapshot(&self, id: &BoxId, name: &str) -> Result<(), IsoboxError> {
         let layout = self.store.layout();
         let _lock = acquire_exclusive(layout, id)?;

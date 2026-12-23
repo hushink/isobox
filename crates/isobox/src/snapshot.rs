@@ -1099,6 +1099,7 @@ pub enum SnapshotError {
     AlreadyExists(PathBuf),
     InvalidName(SnapshotNameError),
     InvalidExportPath(PathBuf),
+    InvalidArchive(String),
     ReparsePointNotAllowed(PathBuf),
     Io(std::io::Error),
     IoAt(PathBuf, std::io::Error),
@@ -1112,6 +1113,9 @@ impl fmt::Display for SnapshotError {
             SnapshotError::InvalidName(e) => write!(f, "invalid snapshot name: {e}"),
             SnapshotError::InvalidExportPath(p) => {
                 write!(f, "invalid export path: {}", p.display())
+            }
+            SnapshotError::InvalidArchive(msg) => {
+                write!(f, "invalid snapshot archive: {msg}")
             }
             SnapshotError::ReparsePointNotAllowed(p) => {
                 write!(f, "reparse points are not followed: {}", p.display())

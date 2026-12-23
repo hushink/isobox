@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -53,7 +53,7 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - `Layout::virtual_dir()`、`Layout::snapshot_virtual_dir()`；`snapshot::export` 保持 profile 兼容，新增 `ExportArea::{Profile, Virtual}` 与 `export_area`；
   - 快照内容 = profile 目录 + 伴生 `<name>.virtual` 目录（虚拟文件层）；恢复原子交换两者，重置同时清空 profile 与虚拟层；旧快照（无 `.virtual`）恢复时移除当前虚拟层；
   - 新增 `SnapshotInfo` / `SnapshotKind` / `SnapshotMetaStore`：**应用可通过 `Isobox::with_snapshot_store(...)` 注入自己的持久化实现**；默认 `FileSnapshotMetaStore` 写入盒目录 `snapshot-meta.json`，`Isobox::list_snapshot_info()` 返回时间、类型、大小和文件数；
-  - 尚未实现自动/在线快照、快照差异、快照归档导入导出；其它持久化能力（审计日志、盒状态/模板）后续应沿用同样的应用可注入存储抽象。
+  - 尚未实现运行中在线快照（快照归档导出/导入基础见 V3-21）；其它持久化能力（审计日志、盒状态/模板）后续应沿用同样的应用可注入存储抽象。
 - **V3-15 / V3-16（基础）/ V3-17（离线自动）/ V3-18（基础，保留策略）**：已实现每盒自动快照边界策略与自动快照保留清理：
   - 新增 `SnapshotPolicy`（`snapshot_on_session_start`、`snapshot_on_session_end`、`auto_snapshot_interval_secs`、`max_auto_snapshots`、`max_auto_bytes`）、`SnapshotPolicyError`、`SnapshotPolicyStore` 与默认 `FileSnapshotPolicyStore`（`<box_dir>/snapshot_policy.json`）；`Isobox::with_snapshot_policy_store` 可注入应用存储，`box_snapshot_policy` / `set_box_snapshot_policy` 读写并校验（间隔/上限必须 >= 1，拒绝未知 JSON 字段）；删除盒同步清理策略；
   - 会话启动在持锁且凭据/策略校验通过后、进程创建前，可按 `snapshot_on_session_start` 捕获 `kind=auto` 的 `auto-<unix_ms>[-n]` 快照；会话结束在清理之后、释放 BoxLock 之前按 `snapshot_on_session_end` 捕获 auto 快照，失败发布 `PolicyWarning` 而不阻止会话收尾；`run_snapshot_policy` 在无活动会话且距最新 auto 快照达到间隔时捕获 auto 快照（宿主关闭期间不运行后台线程，重启后按持久化元数据判断是否到期）；
@@ -67,7 +67,11 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `VirtualLayerRecord`（`host_path` 逻辑宿主 DOS 路径、`virtual_path` 虚拟层存储路径、`change` 复用 `DiffChange::{Added,Modified,Removed}`、`is_tombstone`、`size_bytes`）、`VirtualLayerQuery`（`change`、`path_contains`、`is_tombstone`、`offset`、`limit` 0 默认 500 / 最大 5000）、`VirtualLayerPage`（`entries`、`total`、`offset`、`has_more`）与 `VirtualLayerError`；`Isobox::virtual_layer(id, query)` 要求盒存在，虚拟层不存在时返回空页；
   - 枚举 `<box_dir>/virtual/<Drive>/...` 普通文件并按宿主目标是否存在区分 `added` 与 `modified`，枚举 `<box_dir>/virtual/.tombstones/...` 文件为 `removed` 墓碑项（跳过 reparse point、ADS/标记名与无效盘符路径）；结果按宿主路径大小写不敏感稳定排序并支持过滤/分页；
   - 尚未实现：虚拟目录项枚举与目录墓碑、注册表虚拟键值计数/枚举摘要（依赖加载沙盒用户 hive）、来源层标注、按大小/类型分类过滤以及 UI 差异层分页联动。
-- **V3-19 / V3-20（文件层基础）**：已实现文件层快照差异与恢复计划预览：
+- **V3-21（基础，快照归档导出/导入）**：已实现带版本号清单的单文件快照归档：
+  - 归档格式 `ISOBXSNP` magic + `version=1` + 清单长度 + JSON 清单（`snapshot_name`、`snapshot_kind`、`created_at_ms`、每条 `layer`/`path`/`size_bytes`）+ 顺序文件数据；新增 `SnapshotArchiveInfo`、`SNAPSHOT_ARCHIVE_VERSION` 与 `SnapshotError::InvalidArchive`；
+  - `Isobox::export_snapshot_archive(id, name, dest)` 读取快照 profile 与虚拟层文件，拒绝 reparse point 与非法相对路径，按层/路径稳定排序后写入临时文件并原子重命名；保留快照 `kind`/`created_at_ms` 与元数据时间；目标已存在返回 `AlreadyExists`；
+  - `Isobox::import_snapshot_archive(id, archive, name)` 在独占 BoxLock 下解析并校验 magic/版本/清单长度/条目上限/总文件长度、拒绝 `..`、绝对路径、反斜杠、冒号、控制字符、Windows 非法字符、尾随点/空格与大小写不敏感重复路径；校验通过后先解压到暂存目录，再重命名到目标快照（失败回滚），恢复清单中的 `kind`/`created_at_ms`，写入注入的快照元数据存储并发布 `SnapshotCreated`；删除盒仍清理快照；
+  - 尚未实现：归档压缩/加密、数字签名与完整性哈希、跨版本迁移/分卷、归档内盒 ID/策略校验、盒级归档（V3-05，含账户凭据/ACL 导入）以及真实快照恢复联动运行验证。
   - 新增 `DiffLayer`（`profile`/`virtual`）、`DiffChange`（`added`/`modified`/`removed`）、`DiffEntry`、`DiffSummary`、`SnapshotDiff`、`RestorePlan`；
   - 新增 `snapshot::diff_snapshot_to_current`、`snapshot::diff_snapshots`、`snapshot::plan_restore` 及 `Isobox::diff_snapshot_to_current`、`diff_snapshots`、`preview_restore`；
   - 文件差异按内容（流式字节比较）和大小识别新增/修改/删除，覆盖 profile 与虚拟层；恢复计划以 `current -> snapshot` 方向给出待恢复/删除文件、计数、字节与预计释放空间；

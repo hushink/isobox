@@ -32,6 +32,7 @@ pub mod rules;
 pub mod runtime;
 pub mod signature;
 pub mod snapshot;
+pub mod snapshot_archive;
 pub mod snapshot_policy;
 pub mod storage;
 pub mod store;
@@ -95,6 +96,7 @@ pub use snapshot_policy::{
     FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
     SnapshotPolicyStore,
 };
+pub use snapshot_archive::{SnapshotArchiveInfo, SNAPSHOT_ARCHIVE_VERSION};
 pub use storage::{
     BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport,
 };
