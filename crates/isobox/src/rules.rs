@@ -1,0 +1,314 @@
+//! Ordered, UI-agnostic file rules shared with the kernel driver.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::id::BoxId;
+use crate::layout::Layout;
+use crate::persistence::MetadataStoreError;
+
+const MAX_RULES: usize = 1024;
+const MAX_PATH_CHARS: usize = 1024;
+const MAX_PROCESS_CHARS: usize = 260;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuleSet {
+    pub rules: Vec<FileRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRule {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    pub action: RuleAction,
+    pub access: RuleAccess,
+    pub path: String,
+    #[serde(default)]
+    pub process: Option<String>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum RuleAction {
+    Block,
+    Isolate,
+    Allow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum RuleAccess {
+    Read,
+    Write,
+    Delete,
+    Any,
+}
+
+#[derive(Debug)]
+pub enum RuleError {
+    InvalidRule(String),
+    UnsupportedPolicy,
+    Io(io::Error),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for RuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuleError::InvalidRule(msg) => write!(f, "invalid file rule: {msg}"),
+            RuleError::UnsupportedPolicy => f.write_str(
+                "file rules require virtualization.files = true with strategy = \"virtualize\"",
+            ),
+            RuleError::Io(e) => write!(f, "file rule i/o: {e}"),
+            RuleError::Json(e) => write!(f, "file rule json: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RuleError {}
+
+impl From<io::Error> for RuleError {
+    fn from(e: io::Error) -> Self {
+        RuleError::Io(e)
+    }
+}
+
+impl From<serde_json::Error> for RuleError {
+    fn from(e: serde_json::Error) -> Self {
+        RuleError::Json(e)
+    }
+}
+
+impl RuleSet {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), RuleError> {
+        self.expanded().map(|_| ())
+    }
+
+    /// Validate and return a copy with `%VAR%` path variables expanded and
+    /// slashes normalized. Disabled rules are validated too so a later enable
+    /// cannot surface a malformed pattern.
+    pub fn expanded(&self) -> Result<RuleSet, RuleError> {
+        if self.rules.len() > MAX_RULES {
+            return Err(RuleError::InvalidRule(format!(
+                "at most {MAX_RULES} rules are allowed"
+            )));
+        }
+        let mut rules = Vec::with_capacity(self.rules.len());
+        for rule in &self.rules {
+            let path = normalize_path(&rule.path)?;
+            let process = match &rule.process {
+                Some(process) => Some(normalize_process(process)?),
+                None => None,
+            };
+            rules.push(FileRule {
+                enabled: rule.enabled,
+                action: rule.action,
+                access: rule.access,
+                path,
+                process,
+            });
+        }
+        Ok(RuleSet { rules })
+    }
+}
+
+fn expand_env(input: &str) -> Result<String, RuleError> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '%' {
+            let Some(offset) = chars[i + 1..].iter().position(|&c| c == '%') else {
+                return Err(RuleError::InvalidRule(
+                    "unterminated %VARIABLE% in path".to_string(),
+                ));
+            };
+            let end = i + 1 + offset;
+            let name: String = chars[i + 1..end].iter().collect();
+            if name.is_empty() {
+                return Err(RuleError::InvalidRule(
+                    "empty %VARIABLE% in path".to_string(),
+                ));
+            }
+            let value = std::env::var(&name).map_err(|_| {
+                RuleError::InvalidRule(format!("environment variable {name:?} is not set"))
+            })?;
+            out.push_str(&value);
+            i = end + 1;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_path(raw: &str) -> Result<String, RuleError> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(RuleError::InvalidRule(
+            "path pattern must not contain control characters".to_string(),
+        ));
+    }
+    let expanded = expand_env(raw.trim())?;
+    let path = expanded.replace('/', "\\");
+    if path.is_empty() || path.chars().count() > MAX_PATH_CHARS {
+        return Err(RuleError::InvalidRule(
+            "path pattern must be 1..=1024 characters".to_string(),
+        ));
+    }
+    if path.chars().any(|c| c.is_control()) {
+        return Err(RuleError::InvalidRule(
+            "path pattern must not contain control characters".to_string(),
+        ));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err(RuleError::InvalidRule(format!(
+            "path pattern must be an absolute <drive>:\\ path: {path}"
+        )));
+    }
+    for segment in path[3..].split('\\') {
+        if segment == ".." || segment == "." || segment.contains(':') {
+            return Err(RuleError::InvalidRule(format!(
+                "invalid path segment in pattern: {path}"
+            )));
+        }
+    }
+    Ok(path)
+}
+
+fn normalize_process(raw: &str) -> Result<String, RuleError> {
+    let process = raw.trim();
+    if process.is_empty()
+        || process.chars().count() > MAX_PROCESS_CHARS
+        || process
+            .chars()
+            .any(|c| c.is_control() || c == '\\' || c == '/')
+    {
+        return Err(RuleError::InvalidRule(
+            "process pattern must be a non-empty executable name without separators".to_string(),
+        ));
+    }
+    Ok(process.to_string())
+}
+
+/// Application-provided persistence for per-box file rules.
+pub trait RuleStore: Send + Sync {
+    fn get(&self, box_id: &BoxId) -> Result<Option<RuleSet>, MetadataStoreError>;
+    fn put(&self, box_id: &BoxId, rules: &RuleSet) -> Result<(), MetadataStoreError>;
+    fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError>;
+}
+
+/// Default standalone store writing `<box_dir>/rules.json`, which is also the
+/// cache file read by the elevated helper when applying driver policy.
+pub struct FileRuleStore {
+    root: PathBuf,
+}
+
+impl FileRuleStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        FileRuleStore { root: root.into() }
+    }
+
+    fn path(&self, id: &BoxId) -> PathBuf {
+        Layout::new(self.root.clone())
+            .box_dir(id)
+            .join("rules.json")
+    }
+}
+
+impl RuleStore for FileRuleStore {
+    fn get(&self, box_id: &BoxId) -> Result<Option<RuleSet>, MetadataStoreError> {
+        match fs::read_to_string(self.path(box_id)) {
+            Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn put(&self, box_id: &BoxId, rules: &RuleSet) -> Result<(), MetadataStoreError> {
+        let path = self.path(box_id);
+        if rules.is_empty() {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            };
+        }
+        write_rules_file(&path, rules).map_err(rule_error_to_metadata)?;
+        Ok(())
+    }
+
+    fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError> {
+        match fs::remove_file(self.path(box_id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+fn rule_error_to_metadata(e: RuleError) -> MetadataStoreError {
+    match e {
+        RuleError::Io(e) => e.into(),
+        RuleError::Json(e) => e.into(),
+        other => MetadataStoreError::Backend(other.to_string()),
+    }
+}
+
+fn write_rules_file(path: &Path, rules: &RuleSet) -> Result<(), RuleError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(rules)?;
+    let tmp = path.with_file_name(format!(".rules.tmp-{}", BoxId::generate().as_str()));
+    fs::write(&tmp, &bytes)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn materialize_for_helper(box_dir: &Path, rules: &RuleSet) -> Result<(), RuleError> {
+    let path = box_dir.join("rules.json");
+    if rules.is_empty() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        };
+    }
+    write_rules_file(&path, rules)
+}
+
+pub(crate) fn read_materialized_rules(box_dir: &Path) -> Result<RuleSet, String> {
+    let path = box_dir.join("rules.json");
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            let parsed: RuleSet = serde_json::from_str(&text)
+                .map_err(|e| format!("parse {}: {e}", path.display()))?;
+            parsed
+                .expanded()
+                .map_err(|e| format!("validate {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RuleSet::default()),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}

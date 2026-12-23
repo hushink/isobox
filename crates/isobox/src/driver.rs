@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::BoxId;
 use crate::policy::{Mapping, MappingAccess, RegistryMapping, VirtualizationPolicy, WriteStrategy};
+use crate::rules::{RuleAccess, RuleAction, RuleSet};
 
 pub const DRIVER_PROTOCOL_VERSION: u32 = 2;
 pub const DRIVER_DEVICE_PATH: &str = r"\\.\IsoboxControl";
@@ -64,7 +65,14 @@ pub const IOCTL_ISOBOX_QUERY_STATUS: u32 = ctl_code(
     METHOD_BUFFERED,
     FILE_READ_DATA_ACCESS,
 );
+pub const IOCTL_ISOBOX_SET_BOX_RULES: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x806,
+    METHOD_BUFFERED,
+    FILE_WRITE_DATA_ACCESS,
+);
 pub const DRIVER_ICMP_PROTOCOL_VERSION: u32 = 1;
+pub const DRIVER_RULE_PROTOCOL_VERSION: u32 = 1;
 const MAX_ICMP_CIDRS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +123,12 @@ pub trait DriverClient {
     fn query_status(&self) -> Result<DriverStatus, DriverError> {
         Err(DriverError::Unavailable(
             "driver status query not supported by driver client".to_string(),
+        ))
+    }
+
+    fn set_box_rules(&self, _box_id: &BoxId, _rules: &RuleSet) -> Result<(), DriverError> {
+        Err(DriverError::Unavailable(
+            "file rules not supported by driver client".to_string(),
         ))
     }
 }
@@ -188,6 +202,49 @@ pub fn query_driver_version(client: &dyn DriverClient) -> Result<DriverVersion, 
 
 pub fn query_driver_status(client: &dyn DriverClient) -> Result<DriverStatus, DriverError> {
     client.query_status()
+}
+
+pub fn apply_box_rules(
+    client: &dyn DriverClient,
+    box_id: &BoxId,
+    rules: &RuleSet,
+) -> Result<(), DriverError> {
+    client.set_box_rules(box_id, rules)
+}
+
+pub fn encode_box_rules(box_id: &BoxId, rules: &RuleSet) -> Result<Vec<u8>, DriverError> {
+    if rules.rules.len() > 1024 {
+        return Err(DriverError::Protocol(
+            "too many file rules for driver".to_string(),
+        ));
+    }
+    let mut buf = Vec::new();
+    write_u32(&mut buf, DRIVER_RULE_PROTOCOL_VERSION);
+    write_utf16_string(&mut buf, box_id.as_str());
+    write_u32(&mut buf, rules.rules.len() as u32);
+    for rule in &rules.rules {
+        write_u32(&mut buf, u32::from(rule.enabled));
+        write_u32(
+            &mut buf,
+            match rule.action {
+                RuleAction::Block => 0,
+                RuleAction::Isolate => 1,
+                RuleAction::Allow => 2,
+            },
+        );
+        write_u32(
+            &mut buf,
+            match rule.access {
+                RuleAccess::Read => 1,
+                RuleAccess::Write => 2,
+                RuleAccess::Delete => 4,
+                RuleAccess::Any => 7,
+            },
+        );
+        write_utf16_string(&mut buf, rule.process.as_deref().unwrap_or("*"));
+        write_utf16_string(&mut buf, &rule.path);
+    }
+    Ok(buf)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -722,6 +779,11 @@ impl DriverClient for KernelDriverClient {
             )));
         }
         decode_driver_status(&output)
+    }
+
+    fn set_box_rules(&self, box_id: &BoxId, rules: &RuleSet) -> Result<(), DriverError> {
+        let payload = encode_box_rules(box_id, rules)?;
+        send_ioctl(IOCTL_ISOBOX_SET_BOX_RULES, &payload)
     }
 }
 

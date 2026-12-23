@@ -14,7 +14,7 @@ use core::mem::size_of;
 use core::ptr::{addr_of, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use isobox_driver_core::{dir_enum, icmp, precreate, sid, virt, wire};
+use isobox_driver_core::{dir_enum, icmp, precreate, rules, sid, virt, wire};
 use wdk_alloc::WdkAllocator;
 use wdk_sys::ntddk::{
     ExFreePool, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink, IoGetCurrentProcess,
@@ -53,6 +53,7 @@ const IOCTL_REMOVE_BOX: u32 = 0x0022_A008;
 const IOCTL_SET_ICMP_POLICY: u32 = 0x0022_A00C;
 const IOCTL_QUERY_DRIVER_VERSION: u32 = 0x0022_A010;
 const IOCTL_QUERY_STATUS: u32 = 0x0022_6014;
+const IOCTL_SET_BOX_RULES: u32 = 0x0022_A018;
 const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
 const FLT_FILE_NAME_OPENED: u32 = 0x0000_0002;
@@ -108,6 +109,7 @@ const _: () = assert!(IOCTL_REMOVE_BOX == ctl_code(0x22, 0x802, 0, 2));
 const _: () = assert!(IOCTL_SET_ICMP_POLICY == ctl_code(0x22, 0x803, 0, 2));
 const _: () = assert!(IOCTL_QUERY_DRIVER_VERSION == ctl_code(0x22, 0x804, 0, 2));
 const _: () = assert!(IOCTL_QUERY_STATUS == ctl_code(0x22, 0x805, 0, 1));
+const _: () = assert!(IOCTL_SET_BOX_RULES == ctl_code(0x22, 0x806, 0, 2));
 
 const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -136,6 +138,7 @@ const ISOBOX_DEVICE_CLASS_GUID: flt::GUID = flt::GUID {
 
 unsafe extern "C" {
     fn IoCompleteRequest(irp: PIRP, priority_boost: wdk_sys::CCHAR);
+    fn PsGetProcessImageFileName(process: PEPROCESS) -> *const u8;
 }
 
 static FILTER: AtomicPtr<flt::_FLT_FILTER> = AtomicPtr::new(null_mut());
@@ -253,6 +256,78 @@ impl PolicyTable {
 
 static POLICIES: PolicyTable = PolicyTable::new();
 static POLICY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+struct CompiledRule {
+    action: u32,
+    access: u32,
+    process: Vec<u16>,
+    path: Vec<u16>,
+}
+
+struct RuleTable {
+    lock: UnsafeCell<KSPIN_LOCK>,
+    items: UnsafeCell<Vec<([u8; 32], Arc<Vec<CompiledRule>>)>>,
+}
+
+// SAFETY: accesses to `lock` and `items` are serialized by the spinlock.
+unsafe impl Sync for RuleTable {}
+
+impl RuleTable {
+    const fn new() -> Self {
+        Self {
+            lock: UnsafeCell::new(0),
+            items: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    unsafe fn init(&self) {
+        unsafe { KeInitializeSpinLock(self.lock.get()) };
+    }
+
+    fn locked<R>(&self, f: impl FnOnce(&mut Vec<([u8; 32], Arc<Vec<CompiledRule>>)>) -> R) -> R {
+        unsafe {
+            let irql = KeAcquireSpinLockRaiseToDpc(self.lock.get());
+            let result = f(&mut *self.items.get());
+            KeReleaseSpinLock(self.lock.get(), irql);
+            result
+        }
+    }
+
+    fn lookup(&self, box_id: &[u8; 32]) -> Option<Arc<Vec<CompiledRule>>> {
+        self.locked(|items| {
+            items
+                .iter()
+                .find(|(id, _)| id == box_id)
+                .map(|(_, rules)| Arc::clone(rules))
+        })
+    }
+
+    fn insert_or_replace(&self, box_id: [u8; 32], rules: Arc<Vec<CompiledRule>>) -> Option<Arc<Vec<CompiledRule>>> {
+        self.locked(|items| {
+            if let Some(pos) = items.iter().position(|(id, _)| *id == box_id) {
+                Some(core::mem::replace(&mut items[pos].1, rules))
+            } else {
+                items.push((box_id, rules));
+                None
+            }
+        })
+    }
+
+    fn remove_by_box_id(&self, box_id: &[u8]) -> Option<Arc<Vec<CompiledRule>>> {
+        self.locked(|items| {
+            items
+                .iter()
+                .position(|(id, _)| id.as_slice() == box_id)
+                .map(|pos| items.remove(pos).1)
+        })
+    }
+
+    fn clear(&self) -> Vec<Arc<Vec<CompiledRule>>> {
+        self.locked(|items| core::mem::take(items).into_iter().map(|(_, rules)| rules).collect())
+    }
+}
+
+static RULES: RuleTable = RuleTable::new();
 
 struct DirQueryState {
     class: u32,
@@ -789,12 +864,50 @@ unsafe fn handle_set_box_policy(buf: &[u8]) -> NTSTATUS {
     }
 }
 
+unsafe fn handle_set_box_rules(buf: &[u8]) -> NTSTATUS {
+    let Some(view) = rules::parse_box_rules(buf) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if view.box_id.len() != 32 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut box_id = [0u8; 32];
+    box_id.copy_from_slice(view.box_id);
+    let mut compiled = Vec::with_capacity(view.rule_count as usize);
+    let mut cursor = view.rules;
+    for _ in 0..view.rule_count {
+        let Some(rule) = rules::next_rule(&mut cursor) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if rule.enabled == 0 {
+            continue;
+        }
+        let Some(process) = wire_units(rule.process) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let Some(path) = wire_units(rule.path) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        compiled.push(CompiledRule {
+            action: rule.action,
+            access: rule.access,
+            process,
+            path,
+        });
+    }
+    let old = RULES.insert_or_replace(box_id, Arc::new(compiled));
+    drop(old);
+    STATUS_SUCCESS
+}
+
 unsafe fn handle_remove_box(buf: &[u8]) -> NTSTATUS {
     let Some(box_id) = wire::parse_remove_box(buf) else {
         return STATUS_INVALID_PARAMETER;
     };
     let old = POLICIES.remove_by_box_id(box_id);
     drop(old);
+    let old_rules = RULES.remove_by_box_id(box_id);
+    drop(old_rules);
     wfp::remove_box_policy(box_id);
     STATUS_SUCCESS
 }
@@ -845,6 +958,23 @@ pub(crate) unsafe fn query_process_sid(
 
 unsafe fn current_process_sid(out: &mut [u8; sid::SID_MAX_BYTES]) -> Option<usize> {
     unsafe { query_process_sid(IoGetCurrentProcess(), out) }
+}
+
+unsafe fn current_process_image_name() -> Vec<u16> {
+    let mut out = Vec::new();
+    let ptr = unsafe { PsGetProcessImageFileName(IoGetCurrentProcess()) };
+    if ptr.is_null() {
+        return out;
+    }
+    // The process image name is a fixed 15-byte buffer in KPROCESS.
+    for i in 0..15 {
+        let byte = unsafe { *ptr.add(i) };
+        if byte == 0 {
+            break;
+        }
+        out.push(u16::from(byte));
+    }
+    out
 }
 
 unsafe fn complete_status(
@@ -2937,7 +3067,66 @@ unsafe fn virtualize_with_name(
     };
     let volume = resolved.volume;
     let host_path: &[u16] = &resolved.nt_path;
-    let route = virt::route_path(&cfg, &resolved.dos_path, access);
+    let base_route = virt::route_path(&cfg, &resolved.dos_path, access);
+    let mut rule_route: Option<virt::Route> = None;
+    if let Some(rule_set) = RULES.lookup(&policy.box_id) {
+        if !rule_set.is_empty() {
+            let process_name = unsafe { current_process_image_name() };
+            let access_mask = match access {
+                virt::Access::Read | virt::Access::Enum => rules::RULE_ACCESS_READ,
+                virt::Access::Write => rules::RULE_ACCESS_WRITE,
+                virt::Access::Delete => rules::RULE_ACCESS_DELETE,
+            };
+            for rule in rule_set.iter() {
+                if !rules::rule_matches(
+                    1,
+                    rule.action,
+                    rule.access,
+                    &rule.process,
+                    &rule.path,
+                    &resolved.dos_path,
+                    &process_name,
+                    access_mask,
+                ) {
+                    continue;
+                }
+                match rule.action {
+                    rules::RULE_ACTION_BLOCK => return unsafe { deny_pre_create(data) },
+                    rules::RULE_ACTION_ALLOW => {
+                        if !precreate::path_within(&policy.box_dir, host_path)
+                            && !precreate::path_within(&policy.profile_dir, host_path)
+                        {
+                            rule_route = Some(virt::Route::Host);
+                        }
+                    }
+                    rules::RULE_ACTION_ISOLATE => {
+                        if !precreate::path_within(&policy.box_dir, host_path)
+                            && !precreate::path_within(&policy.profile_dir, host_path)
+                        {
+                            match access {
+                                virt::Access::Write => rule_route = Some(virt::Route::VirtualWrite),
+                                virt::Access::Delete => rule_route = Some(virt::Route::VirtualDelete),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
+    let protected = matches!(
+        base_route,
+        virt::Route::Invalid
+            | virt::Route::Box
+            | virt::Route::DenyBoxInternal
+            | virt::Route::DenySystemCritical
+    );
+    let route = match rule_route {
+        Some(route) if !protected => route,
+        _ => base_route,
+    };
     let instance = if flt_objects.is_null() {
         null_mut()
     } else {
@@ -4001,6 +4190,8 @@ unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt:
         PENDING_DISPOSITIONS.clear();
         let policies = POLICIES.clear();
         drop(policies);
+        let rule_sets = RULES.clear();
+        drop(rule_sets);
         delete_status_device();
     }
     STATUS_SUCCESS
@@ -4209,6 +4400,7 @@ unsafe extern "C" fn dispatch_device_control(
                 let input = core::slice::from_raw_parts(buffer, input_len as usize);
                 match ioctl {
                     IOCTL_SET_BOX_POLICY => handle_set_box_policy(input),
+                    IOCTL_SET_BOX_RULES => handle_set_box_rules(input),
                     IOCTL_SET_ICMP_POLICY => handle_set_icmp_policy(input),
                     IOCTL_REMOVE_BOX => handle_remove_box(input),
                     _ => STATUS_INVALID_DEVICE_REQUEST,
@@ -4234,6 +4426,7 @@ pub unsafe extern "system" fn driver_entry(
     }
     unsafe {
         POLICIES.init();
+        RULES.init();
         DIR_STATES.init();
         DELETE_OPENS.init();
         PENDING_DISPOSITIONS.init();

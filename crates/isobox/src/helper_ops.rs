@@ -609,8 +609,17 @@ pub fn execute_with_warning(command: &HelperCommand) -> Result<Option<String>, S
                 policy,
                 mappings,
                 registry_mappings,
-            )
-            .map(|()| None)
+            )?;
+            if policy.files {
+                let rules = crate::rules::read_materialized_rules(box_dir)?;
+                crate::driver::apply_box_rules(
+                    &crate::driver::KernelDriverClient,
+                    box_id,
+                    &rules,
+                )
+                .map_err(|e| format!("apply file rules: {e}"))?;
+            }
+            Ok(None)
         }
         HelperCommand::DeleteBox {
             box_id,

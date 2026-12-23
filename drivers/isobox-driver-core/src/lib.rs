@@ -6,6 +6,7 @@ pub mod dir_enum;
 pub mod icmp;
 pub mod precreate;
 pub mod reg_virt;
+pub mod rules;
 pub mod sid;
 pub mod virt;
 pub mod wire;

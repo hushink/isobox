@@ -23,8 +23,9 @@ use crate::platform::env::{
 use crate::platform::job::{Job, JobLimits};
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
-use crate::policy::Policy;
+use crate::policy::{Policy, WriteStrategy};
 use crate::registry::same_registry_key;
+use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
 };
@@ -109,6 +110,7 @@ pub struct Isobox {
     sessions: Arc<SessionRegistry>,
     snapshot_store: Arc<dyn SnapshotMetaStore>,
     box_meta_store: Arc<dyn BoxMetaStore>,
+    rule_store: Arc<dyn RuleStore>,
     next_session_id: AtomicU64,
 }
 
@@ -160,6 +162,29 @@ impl Isobox {
         helper: Arc<dyn HelperClient>,
         stores: IsoboxStores,
     ) -> Self {
+        let root = root.into();
+        let rule_store = Arc::new(FileRuleStore::new(root.clone()));
+        Self::with_all_stores(root, helper, stores, rule_store)
+    }
+
+    /// Construct with an application-provided file rule store; snapshot and
+    /// box metadata stores use their default file-backed implementations.
+    pub fn with_rule_store(
+        root: impl Into<PathBuf>,
+        helper: Arc<dyn HelperClient>,
+        rule_store: Arc<dyn RuleStore>,
+    ) -> Self {
+        let root = root.into();
+        let stores = IsoboxStores::file_backed(root.clone());
+        Self::with_all_stores(root, helper, stores, rule_store)
+    }
+
+    fn with_all_stores(
+        root: PathBuf,
+        helper: Arc<dyn HelperClient>,
+        stores: IsoboxStores,
+        rule_store: Arc<dyn RuleStore>,
+    ) -> Self {
         Isobox {
             store: Store::new(root),
             hub: Arc::new(EventHub::new()),
@@ -167,6 +192,7 @@ impl Isobox {
             sessions: Arc::new(SessionRegistry::new()),
             snapshot_store: stores.snapshot_meta,
             box_meta_store: stores.box_meta,
+            rule_store,
             next_session_id: AtomicU64::new(0),
         }
     }
@@ -256,6 +282,18 @@ impl Isobox {
             self.hub
                 .publish(EventKind::BoxMetadataChanged { box_id: id.clone() });
         }
+        Ok(())
+    }
+
+    pub fn box_rules(&self, id: &BoxId) -> Result<RuleSet, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.rule_store.get(id)?.unwrap_or_default())
+    }
+
+    pub fn set_box_rules(&self, id: &BoxId, rules: &RuleSet) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        let expanded = rules.expanded().map_err(IsoboxError::Rules)?;
+        self.rule_store.put(id, &expanded)?;
         Ok(())
     }
 
@@ -402,6 +440,7 @@ impl Isobox {
         }
         self.snapshot_store.remove_box(id)?;
         self.box_meta_store.remove_box(id)?;
+        self.rule_store.remove_box(id)?;
         self.hub
             .publish(EventKind::BoxDeleted { box_id: id.clone() });
         Ok(())
@@ -579,8 +618,24 @@ impl Isobox {
         {
             return Err(IsoboxError::BoxArchived(id.clone()));
         }
+        // Policy and rules are frozen for the lifetime of this session.
+        let policy = rec.policy.clone();
+        let rules = self
+            .rule_store
+            .get(id)?
+            .unwrap_or_default()
+            .expanded()
+            .map_err(IsoboxError::Rules)?;
+        if !rules.is_empty()
+            && (!policy.virtualization.files
+                || policy.virtualization.strategy != WriteStrategy::Virtualize)
+        {
+            return Err(IsoboxError::Rules(RuleError::UnsupportedPolicy));
+        }
         let layout = self.store.layout();
         let lock = acquire_exclusive(layout, id)?;
+        crate::rules::materialize_for_helper(&layout.box_dir(id), &rules)
+            .map_err(IsoboxError::Rules)?;
 
         let blob = self
             .store
@@ -589,8 +644,6 @@ impl Isobox {
         let password = String::from_utf8(crypto::unprotect_secret(&blob)?)
             .map_err(|_| IsoboxError::MissingCredential(id.clone()))?;
 
-        // Policy is frozen for the lifetime of this session.
-        let policy = rec.policy.clone();
         let mappings = effective_mappings(&policy, &spec.exe_path)?;
         let previous = self.store.mapping_grants(id)?;
         let registry_mappings = policy.registry_mappings.clone();
@@ -868,6 +921,7 @@ pub enum IsoboxError {
     Helper(HelperError),
     Platform(PlatformError),
     Mapping(crate::mapping::MappingError),
+    Rules(RuleError),
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
     SessionNotActive(BoxId),
@@ -886,6 +940,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Helper(e) => write!(f, "{e}"),
             IsoboxError::Platform(e) => write!(f, "{e}"),
             IsoboxError::Mapping(e) => write!(f, "{e}"),
+            IsoboxError::Rules(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
                 write!(f, "box has an active session: {id}")
@@ -930,6 +985,12 @@ impl From<BoxLockError> for IsoboxError {
 impl From<SnapshotMetaError> for IsoboxError {
     fn from(e: SnapshotMetaError) -> Self {
         IsoboxError::Persistence(e)
+    }
+}
+
+impl From<RuleError> for IsoboxError {
+    fn from(e: RuleError) -> Self {
+        IsoboxError::Rules(e)
     }
 }
 
