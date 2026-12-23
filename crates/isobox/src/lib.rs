@@ -15,6 +15,7 @@ pub mod netplan;
 pub mod platform;
 pub mod policy;
 pub mod registry;
+pub mod runtime;
 pub mod snapshot;
 pub mod store;
 
@@ -32,4 +33,5 @@ pub use registry::{
     RegistryMappingError, parse_hklm_subkey, same_registry_key, validate_registry_key,
     validate_registry_mappings,
 };
+pub use runtime::{ProcessInfo, SessionInfo, SessionState};
 pub use store::{BoxRecord, Store, StoreError};

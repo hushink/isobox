@@ -21,6 +21,7 @@ use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
 use crate::policy::Policy;
 use crate::registry::same_registry_key;
+use crate::runtime::{self, ProcessInfo, SessionInfo, SessionRegistry, SessionState};
 use crate::snapshot::{self, SnapshotError};
 use crate::store::{BoxRecord, Store, StoreError};
 
@@ -58,6 +59,7 @@ impl StartSpec {
 pub struct SessionHandle {
     job: Arc<Job>,
     pid: u32,
+    session_id: u64,
     monitor: Option<JoinHandle<()>>,
 }
 
@@ -65,6 +67,7 @@ impl fmt::Debug for SessionHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionHandle")
             .field("pid", &self.pid)
+            .field("session_id", &self.session_id)
             .finish()
     }
 }
@@ -72,6 +75,10 @@ impl fmt::Debug for SessionHandle {
 impl SessionHandle {
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     /// Terminate every process in the session's job.
@@ -93,6 +100,7 @@ pub struct Isobox {
     store: Store,
     hub: Arc<EventHub>,
     helper: Arc<dyn HelperClient>,
+    sessions: Arc<SessionRegistry>,
     next_session_id: AtomicU64,
 }
 
@@ -121,6 +129,7 @@ impl Isobox {
             store: Store::new(root),
             hub: Arc::new(EventHub::new()),
             helper,
+            sessions: Arc::new(SessionRegistry::new()),
             next_session_id: AtomicU64::new(0),
         }
     }
@@ -139,6 +148,30 @@ impl Isobox {
 
     pub fn subscribe(&self) -> Receiver<Event> {
         self.hub.subscribe()
+    }
+
+    /// Currently active sessions started by this library instance.
+    pub fn list_sessions(&self) -> Vec<SessionInfo> {
+        self.sessions.list()
+    }
+
+    /// Runtime information for the active session of one box, if any.
+    pub fn get_session(&self, id: &BoxId) -> Option<SessionInfo> {
+        self.sessions.get(id)
+    }
+
+    /// Processes currently assigned to the active session's Job Object, with
+    /// best-effort metrics. Returns `SessionNotActive` when no session runs.
+    pub fn list_processes(&self, id: &BoxId) -> Result<Vec<ProcessInfo>, IsoboxError> {
+        let job = self
+            .sessions
+            .job(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
+        let pids = job.process_ids()?;
+        Ok(crate::platform::process::query_processes(&pids)
+            .into_iter()
+            .map(process_info_from_details)
+            .collect())
     }
 
     /// Install, start, and version-check the mandatory kernel driver through
@@ -501,6 +534,17 @@ impl Isobox {
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
         let pid = process.pid();
+        self.sessions.register(
+            SessionInfo {
+                box_id: id.clone(),
+                session_id,
+                root_pid: pid,
+                started_at_ms: runtime::now_ms(),
+                exe_path: spec.exe_path.clone(),
+                state: SessionState::Running,
+            },
+            Arc::clone(&job),
+        );
         self.hub.publish(EventKind::SessionStarted {
             box_id: id.clone(),
             session_id,
@@ -513,6 +557,7 @@ impl Isobox {
         });
 
         let hub = Arc::clone(&self.hub);
+        let sessions = Arc::clone(&self.sessions);
         let job_thread = Arc::clone(&job);
         let box_id = id.clone();
         let monitor = std::thread::spawn(move || {
@@ -566,12 +611,14 @@ impl Isobox {
                 pid,
                 exit_code,
             });
+            sessions.unregister(&box_id, session_id);
             hub.publish(EventKind::SessionEnded { box_id, session_id });
         });
 
         Ok(SessionHandle {
             job,
             pid,
+            session_id,
             monitor: Some(monitor),
         })
     }
@@ -603,6 +650,22 @@ fn acquire_exclusive(layout: &Layout, id: &BoxId) -> Result<BoxLock, IsoboxError
     })
 }
 
+fn process_info_from_details(details: crate::platform::process::ProcessDetails) -> ProcessInfo {
+    ProcessInfo {
+        pid: details.pid,
+        ppid: details.ppid,
+        name: details.name,
+        exe_path: details.exe_path,
+        command_line: details.command_line,
+        started_at_ms: details.started_at_ms,
+        thread_count: details.thread_count,
+        handle_count: details.handle_count,
+        cpu_time_ms: details.cpu_time_ms,
+        working_set_bytes: details.working_set_bytes,
+        private_bytes: details.private_bytes,
+    }
+}
+
 #[derive(Debug)]
 pub enum IsoboxError {
     Store(StoreError),
@@ -612,6 +675,7 @@ pub enum IsoboxError {
     Platform(PlatformError),
     Mapping(crate::mapping::MappingError),
     SessionActive(BoxId),
+    SessionNotActive(BoxId),
     MissingCredential(BoxId),
     InvalidStart(String),
     DefaultRootUnavailable,
@@ -628,6 +692,9 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Mapping(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
                 write!(f, "box has an active session: {id}")
+            }
+            IsoboxError::SessionNotActive(id) => {
+                write!(f, "box has no active session: {id}")
             }
             IsoboxError::MissingCredential(id) => {
                 write!(f, "box has no stored credential: {id}")
