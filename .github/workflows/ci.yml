@@ -28,7 +28,8 @@ jobs:
           @'
           @echo off
           cd /d "%GITHUB_WORKSPACE%"
-          cargo test -p isobox > "%RUNNER_TEMP%\isobox-test.log" 2>&1
+          set "CARGO_TARGET_DIR=%RUNNER_TEMP%\isobox-target"
+          cargo test --locked -p isobox > "%RUNNER_TEMP%\isobox-test.log" 2>&1
           set EXIT_CODE=%ERRORLEVEL%
           echo %EXIT_CODE% > "%RUNNER_TEMP%\isobox-test-exit.txt"
           '@ | Set-Content -Path $script -Encoding ascii
