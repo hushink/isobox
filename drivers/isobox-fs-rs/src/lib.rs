@@ -2994,7 +2994,108 @@ unsafe fn handle_virtual_rename_request(
         target_virtual_nt = virt_nt;
         target_volume = target_resolved.volume;
     }
-    let target_route = virt::route_path(&cfg, &target_dos, virt::Access::Write);
+    let mut target_route = virt::route_path(&cfg, &target_dos, virt::Access::Write);
+    let target_protected = matches!(
+        target_route,
+        virt::Route::Invalid
+            | virt::Route::Box
+            | virt::Route::DenyBoxInternal
+            | virt::Route::DenySystemCritical
+    );
+    let rule_set = RULES.lookup(&policy.box_id);
+    let has_rules = rule_set.as_ref().is_some_and(|rules| !rules.is_empty());
+    let audit_on = audit_configured(&policy.box_id);
+    let access_mask = rules::RULE_ACCESS_WRITE;
+    let process_name = if has_rules || audit_on {
+        unsafe { current_process_image_name() }
+    } else {
+        Vec::new()
+    };
+    let pid = if has_rules || audit_on {
+        unsafe { current_process_id() }
+    } else {
+        0
+    };
+    let outside = !precreate::path_within(&policy.box_dir, &target_host_nt)
+        && !precreate::path_within(&policy.profile_dir, &target_host_nt);
+    let mut audited = false;
+    if let Some(rule_set) = rule_set {
+        if !rule_set.is_empty() {
+            for rule in rule_set.iter() {
+                if !rules::rule_matches(
+                    u32::from(rule.enabled),
+                    rule.action,
+                    rule.access,
+                    &rule.process,
+                    &rule.path,
+                    &target_dos,
+                    &process_name,
+                    access_mask,
+                ) {
+                    continue;
+                }
+                match rule.action {
+                    rules::RULE_ACTION_BLOCK => {
+                        record_audit(
+                            &policy.box_id,
+                            pid,
+                            &process_name,
+                            &target_dos,
+                            audit::AUDIT_RESULT_BLOCKED,
+                            access_mask,
+                            rule.index,
+                        );
+                        unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
+                        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+                    }
+                    rules::RULE_ACTION_ALLOW => {
+                        if outside && !target_protected {
+                            record_audit(
+                                &policy.box_id,
+                                pid,
+                                &process_name,
+                                &target_dos,
+                                audit::AUDIT_RESULT_ALLOWED,
+                                access_mask,
+                                rule.index,
+                            );
+                            audited = true;
+                        }
+                    }
+                    rules::RULE_ACTION_ISOLATE => {
+                        if outside && !target_protected {
+                            target_route = virt::Route::VirtualWrite;
+                            record_audit(
+                                &policy.box_id,
+                                pid,
+                                &process_name,
+                                &target_dos,
+                                audit::AUDIT_RESULT_ISOLATED,
+                                access_mask,
+                                rule.index,
+                            );
+                            audited = true;
+                        }
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
+    if !audited && audit_on {
+        if let Some(result) = audit::file_route_audit_result(target_route) {
+            record_audit(
+                &policy.box_id,
+                pid,
+                &process_name,
+                &target_dos,
+                result,
+                access_mask,
+                u32::MAX,
+            );
+        }
+    }
     if !source_virtual {
         if matches!(source_route, virt::Route::Host | virt::Route::Box)
             && matches!(target_route, virt::Route::Host | virt::Route::Box)
@@ -3158,6 +3259,65 @@ unsafe fn handle_link_request(
     };
     if !precreate::path_within(&policy.profile_dir_dos, &target_resolved.dos_path) {
         return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+    }
+    if let Some(rule_set) = RULES.lookup(&policy.box_id) {
+        if !rule_set.is_empty() {
+            let process_name = unsafe { current_process_image_name() };
+            let pid = unsafe { current_process_id() };
+            let access_mask = rules::RULE_ACCESS_WRITE;
+            for rule in rule_set.iter() {
+                if !rules::rule_matches(
+                    u32::from(rule.enabled),
+                    rule.action,
+                    rule.access,
+                    &rule.process,
+                    &rule.path,
+                    &target_resolved.dos_path,
+                    &process_name,
+                    access_mask,
+                ) {
+                    continue;
+                }
+                match rule.action {
+                    rules::RULE_ACTION_BLOCK => {
+                        record_audit(
+                            &policy.box_id,
+                            pid,
+                            &process_name,
+                            &target_resolved.dos_path,
+                            audit::AUDIT_RESULT_BLOCKED,
+                            access_mask,
+                            rule.index,
+                        );
+                        return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
+                    }
+                    rules::RULE_ACTION_ALLOW => {
+                        record_audit(
+                            &policy.box_id,
+                            pid,
+                            &process_name,
+                            &target_resolved.dos_path,
+                            audit::AUDIT_RESULT_ALLOWED,
+                            access_mask,
+                            rule.index,
+                        );
+                    }
+                    rules::RULE_ACTION_ISOLATE => {
+                        record_audit(
+                            &policy.box_id,
+                            pid,
+                            &process_name,
+                            &target_resolved.dos_path,
+                            audit::AUDIT_RESULT_ISOLATED,
+                            access_mask,
+                            rule.index,
+                        );
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
     }
     no_callback
 }

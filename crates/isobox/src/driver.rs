@@ -380,6 +380,7 @@ pub fn decode_audit_batch(bytes: &[u8]) -> Result<AuditBatch, DriverError> {
             1 => RuleAccess::Read,
             2 => RuleAccess::Write,
             4 => RuleAccess::Delete,
+            7 => RuleAccess::Any,
             other => {
                 return Err(DriverError::Protocol(format!(
                     "invalid audit access mask {other}"

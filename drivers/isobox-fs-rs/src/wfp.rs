@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use isobox_driver_core::icmp::{self, Cidr, IcmpPolicy};
 use isobox_driver_core::process_rules;
-use isobox_driver_core::sid;
+use isobox_driver_core::{audit, rules, sid};
 use wdk_sys::ntddk::{
     ExAllocatePool2, ExFreePool, KeAcquireSpinLockRaiseToDpc, KeGetCurrentIrql, KeInitializeSpinLock,
     KeReleaseSpinLock, ObfDereferenceObject, PsGetCurrentProcessId, PsLookupProcessByProcessId,
@@ -220,6 +220,7 @@ static ICMP_POLICIES: IcmpPolicyTable = IcmpPolicyTable::new();
 
 struct CompiledProcessRule {
     enabled: bool,
+    index: u32,
     action: u32,
     image: Vec<u16>,
 }
@@ -294,13 +295,24 @@ impl ProcessRuleTable {
 
 static PROCESS_RULES: ProcessRuleTable = ProcessRuleTable::new();
 
-fn process_rules_allow(rules: &BoxProcessRules, image: &[u16]) -> bool {
+struct ProcessRuleDecision {
+    permit: bool,
+    rule_index: Option<u32>,
+}
+
+fn evaluate_process_rules(rules: &BoxProcessRules, image: &[u16]) -> ProcessRuleDecision {
     if rules.rules.is_empty() {
-        return true;
+        return ProcessRuleDecision {
+            permit: true,
+            rule_index: None,
+        };
     }
     if image.is_empty() {
         // Fail closed when a rule set exists but the image name is unavailable.
-        return false;
+        return ProcessRuleDecision {
+            permit: false,
+            rule_index: None,
+        };
     }
     for rule in &rules.rules {
         if let Some(action) = process_rules::process_rule_action(
@@ -309,10 +321,16 @@ fn process_rules_allow(rules: &BoxProcessRules, image: &[u16]) -> bool {
             &rule.image,
             image,
         ) {
-            return action == process_rules::PROCESS_RULE_ACTION_ALLOW;
+            return ProcessRuleDecision {
+                permit: action == process_rules::PROCESS_RULE_ACTION_ALLOW,
+                rule_index: Some(rule.index),
+            };
         }
     }
-    true
+    ProcessRuleDecision {
+        permit: true,
+        rule_index: None,
+    }
 }
 
 pub unsafe fn set_process_rules_from_wire(buf: &[u8]) -> NTSTATUS {
@@ -329,7 +347,7 @@ pub unsafe fn set_process_rules_from_wire(buf: &[u8]) -> NTSTATUS {
     box_id.copy_from_slice(view.box_id);
     let mut rules = Vec::with_capacity(view.rule_count as usize);
     let mut cursor = view.rules;
-    for _ in 0..view.rule_count {
+    for index in 0..view.rule_count {
         let Some(rule) = process_rules::next_process_rule(&mut cursor) else {
             return STATUS_INVALID_PARAMETER;
         };
@@ -338,6 +356,7 @@ pub unsafe fn set_process_rules_from_wire(buf: &[u8]) -> NTSTATUS {
         };
         rules.push(CompiledProcessRule {
             enabled: rule.enabled == 1,
+            index,
             action: rule.action,
             image,
         });
@@ -355,10 +374,10 @@ pub unsafe fn set_process_rules_from_wire(buf: &[u8]) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
-unsafe fn created_image_name(
+unsafe fn created_image_info(
     process: PEPROCESS,
     create_info: PPS_CREATE_NOTIFY_INFO,
-) -> Vec<u16> {
+) -> (Vec<u16>, Vec<u16>) {
     if !create_info.is_null() {
         let name = unsafe { (*create_info).ImageFileName };
         if !name.is_null() {
@@ -373,12 +392,13 @@ unsafe fn created_image_name(
                 };
                 let base = process_rules::image_name_from_path(units);
                 if !base.is_empty() {
-                    return base.to_vec();
+                    return (base.to_vec(), units.to_vec());
                 }
             }
         }
     }
-    unsafe { super::process_short_image_name(process) }
+    let short = unsafe { super::process_short_image_name(process) };
+    (short.clone(), short)
 }
 
 struct ProcEntry {
@@ -541,9 +561,26 @@ unsafe extern "C" fn process_notify(
         if unsafe { KeGetCurrentIrql() } == 0 {
             let mut sid_buf = [0u8; SID_MAX_BYTES];
             if let Some(len) = unsafe { super::query_process_sid(process, &mut sid_buf) } {
-                if let Some(rules) = PROCESS_RULES.lookup_for_sid(&sid_buf[..len]) {
-                    let image = unsafe { created_image_name(process, create_info) };
-                    if !process_rules_allow(&rules, &image) {
+                if let Some(box_rules) = PROCESS_RULES.lookup_for_sid(&sid_buf[..len]) {
+                    let (image_name, image_path) = unsafe { created_image_info(process, create_info) };
+                    let decision = evaluate_process_rules(&box_rules, &image_name);
+                    if decision.rule_index.is_some() || !decision.permit {
+                        let result = if decision.permit {
+                            audit::AUDIT_RESULT_ALLOWED
+                        } else {
+                            audit::AUDIT_RESULT_BLOCKED
+                        };
+                        super::record_audit(
+                            &box_rules.box_id,
+                            pid as u32,
+                            &image_name,
+                            &image_path,
+                            result,
+                            rules::RULE_ACCESS_ANY,
+                            decision.rule_index.unwrap_or(u32::MAX),
+                        );
+                    }
+                    if !decision.permit {
                         unsafe { (*create_info).CreationStatus = STATUS_ACCESS_DENIED };
                         return;
                     }
