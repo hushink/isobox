@@ -12,9 +12,7 @@ use crate::id::BoxId;
 use crate::inbound_rules::{InboundRuleSet, write_rules_json as write_inbound_rules_json};
 use crate::layout::Layout;
 use crate::persistence::MetadataStoreError;
-use crate::process_rules::{
-    ProcessRuleError, ProcessRuleSet, write_rules_json as write_process_rules_json,
-};
+use crate::process_rules::{ProcessRuleSet, write_rules_json as write_process_rules_json};
 pub use crate::registry_rules::RegistryRuleSet;
 use crate::registry_rules::write_rules_json as write_registry_rules_json;
 use crate::registry_value_rules::{
@@ -510,7 +508,7 @@ impl RuleStore for FileRuleStore {
         if rules.is_empty() {
             return remove_file_if_exists(&path);
         }
-        write_process_rules_json(&path, rules).map_err(ProcessRuleError::from)?;
+        write_process_rules_json(&path, rules)?;
         Ok(())
     }
 

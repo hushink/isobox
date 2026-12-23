@@ -46,7 +46,7 @@ fn record(seq: u64, timestamp_ms: u64, result: AuditResult, access: RuleAccess) 
         seq,
         timestamp_ms,
         pid: 100 + seq as u32,
-        process: if seq % 2 == 0 {
+        process: if seq.is_multiple_of(2) {
             "msedge.exe".to_string()
         } else {
             "cmd.exe".to_string()
@@ -272,9 +272,11 @@ impl AuditLogStore for MemoryAuditLogStore {
     }
 }
 
+type AuditCallLog = Mutex<Vec<(BoxId, [u8; 32], u64, u32)>>;
+
 struct FakeDetailDriver {
     batches: Mutex<VecDeque<AuditDetailBatch>>,
-    calls: Mutex<Vec<(BoxId, [u8; 32], u64, u32)>>,
+    calls: AuditCallLog,
 }
 
 impl DriverClient for FakeDetailDriver {
@@ -345,7 +347,7 @@ fn sync_audit_pulls_all_driver_pages_into_log_store_and_cursor() {
     let token_text = token_text.trim();
     assert_eq!(token_text.len(), 64);
     let mut token = [0u8; 32];
-    for (index, pair) in token_text.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in token_text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hex = std::str::from_utf8(pair).unwrap();
         token[index] = u8::from_str_radix(hex, 16).unwrap();
     }

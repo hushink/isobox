@@ -311,8 +311,10 @@ fn registry_rules_wire_contract() {
     pos += 4;
     let id: String = String::from_utf16(
         &bytes[pos..pos + id_len]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect::<Vec<_>>(),
     )
     .unwrap();
@@ -342,8 +344,10 @@ fn registry_rules_wire_contract() {
     pos += 4;
     let proc: String = String::from_utf16(
         &bytes[pos..pos + proc_len]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect::<Vec<_>>(),
     )
     .unwrap();
@@ -353,8 +357,10 @@ fn registry_rules_wire_contract() {
     pos += 4;
     let path: String = String::from_utf16(
         &bytes[pos..pos + path_len]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect::<Vec<_>>(),
     )
     .unwrap();

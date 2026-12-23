@@ -54,6 +54,7 @@ fn push_str(buf: &mut Vec<u8>, value: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_detail_record(
     buf: &mut Vec<u8>,
     seq: u64,
@@ -242,10 +243,12 @@ fn rule_ids_are_stable_content_hashes() {
     );
 }
 
+type DetailCall = Mutex<Option<(BoxId, [u8; 32], u64, u32)>>;
+
 struct RecordingDetailDriver {
     token: [u8; 32],
     batch: AuditDetailBatch,
-    call: Mutex<Option<(BoxId, [u8; 32], u64, u32)>>,
+    call: DetailCall,
 }
 
 impl DriverClient for RecordingDetailDriver {

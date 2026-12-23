@@ -1684,7 +1684,7 @@ unsafe fn read_u32_pointer(ptr: PULONG) -> Result<u32, NTSTATUS> {
         return Err(STATUS_INVALID_PARAMETER);
     }
     if is_user_previous_mode() {
-        unsafe { ProbeForRead(ptr as *const c_void, 4, 1) };
+        unsafe { ProbeForRead(ptr as *mut c_void, 4, 1) };
     }
     Ok(unsafe { *ptr })
 }
@@ -1715,7 +1715,7 @@ unsafe fn reg_pre_query_multiple_value(argument2: PVOID) -> NTSTATUS {
         None => return STATUS_INVALID_PARAMETER,
     };
     if is_user_previous_mode() {
-        unsafe { ProbeForRead(info.ValueEntries as *const c_void, entries_bytes as u64, 1) };
+        unsafe { ProbeForRead(info.ValueEntries as *mut c_void, entries_bytes as u64, 1) };
     }
     let mut entries: Vec<wdk_sys::KEY_VALUE_ENTRY> = Vec::with_capacity(count);
     for index in 0..count {
@@ -1729,14 +1729,14 @@ unsafe fn reg_pre_query_multiple_value(argument2: PVOID) -> NTSTATUS {
         if is_user_previous_mode() {
             unsafe {
                 ProbeForRead(
-                    entry.ValueName as *const c_void,
+                    entry.ValueName as *mut c_void,
                     size_of::<UNICODE_STRING>() as u64,
                     1,
                 )
             };
             let us = unsafe { &*entry.ValueName };
             if us.Length > 0 && !us.Buffer.is_null() {
-                unsafe { ProbeForRead(us.Buffer as *const c_void, us.Length as u64, 1) };
+                unsafe { ProbeForRead(us.Buffer as *mut c_void, us.Length as u64, 1) };
             }
         }
         let Some(name) = (unsafe { read_unicode_name(entry.ValueName) }) else {

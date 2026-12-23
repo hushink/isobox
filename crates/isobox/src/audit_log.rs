@@ -56,12 +56,12 @@ pub struct AuditLogQuery {
 
 impl AuditLogQuery {
     pub fn validate(&self) -> Result<(), AuditLogError> {
-        if let (Some(from), Some(to)) = (self.from_ms, self.to_ms) {
-            if from > to {
-                return Err(AuditLogError::InvalidQuery(
-                    "from_ms must not exceed to_ms".to_string(),
-                ));
-            }
+        if let (Some(from), Some(to)) = (self.from_ms, self.to_ms)
+            && from > to
+        {
+            return Err(AuditLogError::InvalidQuery(
+                "from_ms must not exceed to_ms".to_string(),
+            ));
         }
         if self.limit > AUDIT_LOG_MAX_LIMIT {
             return Err(AuditLogError::InvalidQuery(format!(
@@ -80,49 +80,48 @@ impl AuditLogQuery {
     }
 
     pub fn matches(&self, record: &AuditLogRecord) -> bool {
-        if let Some(after) = self.after_seq {
-            if record.seq <= after {
-                return false;
-            }
+        if let Some(after) = self.after_seq
+            && record.seq <= after
+        {
+            return false;
         }
-        if let Some(from) = self.from_ms {
-            if record.timestamp_ms < from {
-                return false;
-            }
+        if let Some(from) = self.from_ms
+            && record.timestamp_ms < from
+        {
+            return false;
         }
-        if let Some(to) = self.to_ms {
-            if record.timestamp_ms > to {
-                return false;
-            }
+        if let Some(to) = self.to_ms
+            && record.timestamp_ms > to
+        {
+            return false;
         }
-        if let Some(result) = self.result {
-            if record.result != result {
-                return false;
-            }
+        if let Some(result) = self.result
+            && record.result != result
+        {
+            return false;
         }
-        if let Some(access) = self.access {
-            if record.access != access {
-                return false;
-            }
+        if let Some(access) = self.access
+            && record.access != access
+        {
+            return false;
         }
-        if let Some(process) = &self.process {
-            if !record.process.eq_ignore_ascii_case(process) {
-                return false;
-            }
+        if let Some(process) = &self.process
+            && !record.process.eq_ignore_ascii_case(process)
+        {
+            return false;
         }
-        if let Some(path) = &self.path_contains {
-            if !record
+        if let Some(path) = &self.path_contains
+            && !record
                 .path
                 .to_ascii_lowercase()
                 .contains(&path.to_ascii_lowercase())
-            {
-                return false;
-            }
+        {
+            return false;
         }
-        if let Some(rule_id) = self.rule_id {
-            if record.rule_id != Some(rule_id) {
-                return false;
-            }
+        if let Some(rule_id) = self.rule_id
+            && record.rule_id != Some(rule_id)
+        {
+            return false;
         }
         true
     }
@@ -403,12 +402,12 @@ pub(crate) fn validate_range(
     from_ms: Option<u64>,
     to_ms: Option<u64>,
 ) -> Result<(), AuditLogError> {
-    if let (Some(from), Some(to)) = (from_ms, to_ms) {
-        if from > to {
-            return Err(AuditLogError::InvalidQuery(
-                "from_ms must not exceed to_ms".to_string(),
-            ));
-        }
+    if let (Some(from), Some(to)) = (from_ms, to_ms)
+        && from > to
+    {
+        return Err(AuditLogError::InvalidQuery(
+            "from_ms must not exceed to_ms".to_string(),
+        ));
     }
     Ok(())
 }

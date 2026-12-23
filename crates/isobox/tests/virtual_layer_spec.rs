@@ -61,18 +61,19 @@ fn virtual_layer_lists_added_modified_and_tombstoned_files() {
     let host_existing = tmp.0.join("host-existing.txt");
     std::fs::write(&host_existing, b"old").unwrap();
     let host_existing_s = host_existing.to_string_lossy().to_string();
-    let host_existing_upper = host_existing_s.replacen('\\', "\\", 1);
-    let modified_virtual = virtual_path_for_host(&layout, &rec.id, &host_existing_upper, false);
+    let host_existing_upper = host_existing_s.clone();
+    let modified_virtual =
+        virtual_path_for_host(layout, &rec.id, host_existing_upper.as_str(), false);
     std::fs::create_dir_all(modified_virtual.parent().unwrap()).unwrap();
     std::fs::write(&modified_virtual, b"newdata").unwrap();
 
     let missing_host = format!(r"C:\__isobox_missing_{}\added.txt", BoxId::generate());
-    let added_virtual = virtual_path_for_host(&layout, &rec.id, &missing_host, false);
+    let added_virtual = virtual_path_for_host(layout, &rec.id, missing_host.as_str(), false);
     std::fs::create_dir_all(added_virtual.parent().unwrap()).unwrap();
     std::fs::write(&added_virtual, b"hello").unwrap();
 
     let deleted_host = format!(r"C:\__isobox_missing_{}\deleted.txt", BoxId::generate());
-    let tombstone_virtual = virtual_path_for_host(&layout, &rec.id, &deleted_host, true);
+    let tombstone_virtual = virtual_path_for_host(layout, &rec.id, deleted_host.as_str(), true);
     std::fs::create_dir_all(tombstone_virtual.parent().unwrap()).unwrap();
     std::fs::write(&tombstone_virtual, b"").unwrap();
 

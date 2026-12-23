@@ -51,6 +51,7 @@ fn push_str(buf: &mut Vec<u8>, value: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_record(
     buf: &mut Vec<u8>,
     seq: u64,
@@ -233,10 +234,12 @@ fn audit_models_serialize_as_ui_contract_json() {
     assert_eq!(value["has_more"], false);
 }
 
+type AuditCall = Mutex<Option<(BoxId, [u8; 32], u64, u32)>>;
+
 struct RecordingAuditDriver {
     token: [u8; 32],
     batch: AuditBatch,
-    call: Mutex<Option<(BoxId, [u8; 32], u64, u32)>>,
+    call: AuditCall,
 }
 
 impl DriverClient for RecordingAuditDriver {

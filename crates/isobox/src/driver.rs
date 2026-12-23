@@ -910,12 +910,10 @@ fn valid_sid_string(sid: &str) -> bool {
     {
         return false;
     }
-    let mut subauth_count = 0usize;
-    for part in parts {
-        if parse_dec_u64(part, 0xFFFF_FFFF).is_none() || subauth_count >= 15 {
+    for (index, part) in parts.enumerate() {
+        if index >= 15 || parse_dec_u64(part, 0xFFFF_FFFF).is_none() {
             return false;
         }
-        subauth_count += 1;
     }
     true
 }

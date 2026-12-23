@@ -261,7 +261,7 @@ fn send_raw_icmp_v4(icmp_type: u8, target: &str) -> String {
         unsafe { WSACleanup() };
         return format!("err:socket={err}");
     }
-    let mut packet = vec![0u8; 16];
+    let mut packet = [0u8; 16];
     packet[0] = icmp_type;
     packet[1] = 0;
     packet[4] = 0x12;
@@ -646,7 +646,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                 let mut returned = 0u32;
                 let ok = unsafe {
                     DeviceIoControl(
-                        file.as_raw_handle() as *mut c_void,
+                        file.as_raw_handle(),
                         0x0009_40CF, // FSCTL_QUERY_ALLOCATED_RANGES
                         input.as_ptr() as *const c_void,
                         input.len() as u32,
@@ -778,7 +778,7 @@ fn run(args: &[String]) -> std::io::Result<()> {
                     let mut returned = 0u32;
                     let ok = unsafe {
                         DeviceIoControl(
-                            file.as_raw_handle() as *mut c_void,
+                            file.as_raw_handle(),
                             0x0009_00C4, // FSCTL_SET_SPARSE
                             &set as *const u8 as *const c_void,
                             1,
@@ -1247,8 +1247,10 @@ fn run(args: &[String]) -> std::io::Result<()> {
                         let value = if typ == REG_SZ {
                             let units = (data_len as usize / 2).min(1024);
                             let wide: Vec<u16> = data[..units * 2]
-                                .chunks_exact(2)
-                                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|pair| u16::from_le_bytes(*pair))
                                 .collect();
                             let mut text = String::from_utf16_lossy(&wide);
                             while text.ends_with('\0') {

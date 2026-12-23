@@ -401,6 +401,7 @@ impl Isobox {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_all_stores(
         root: PathBuf,
         helper: Arc<dyn HelperClient>,
@@ -2979,34 +2980,28 @@ fn finish_session_monitor_full(
             message: format!("session-end cleanup failed: {message}"),
         });
     }
-    if snapshot_policy.snapshot_on_session_end {
-        if let Some(snapshot_store) = snapshot_store {
-            let result = (|| -> Result<(), IsoboxError> {
-                let name =
-                    unique_snapshot_name(layout, box_id, &format!("auto-{}", runtime::now_ms()))?;
-                create_snapshot_recorded(
-                    hub,
-                    snapshot_store,
-                    layout,
-                    box_id,
-                    &name,
-                    SnapshotKind::Auto,
-                )?;
-                apply_snapshot_retention_locked(
-                    hub,
-                    layout,
-                    box_id,
-                    snapshot_store,
-                    snapshot_policy,
-                )?;
-                Ok(())
-            })();
-            if let Err(e) = result {
-                hub.publish(EventKind::PolicyWarning {
-                    box_id: box_id.clone(),
-                    message: format!("session-end snapshot failed: {e}"),
-                });
-            }
+    if snapshot_policy.snapshot_on_session_end
+        && let Some(snapshot_store) = snapshot_store
+    {
+        let result = (|| -> Result<(), IsoboxError> {
+            let name =
+                unique_snapshot_name(layout, box_id, &format!("auto-{}", runtime::now_ms()))?;
+            create_snapshot_recorded(
+                hub,
+                snapshot_store,
+                layout,
+                box_id,
+                &name,
+                SnapshotKind::Auto,
+            )?;
+            apply_snapshot_retention_locked(hub, layout, box_id, snapshot_store, snapshot_policy)?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            hub.publish(EventKind::PolicyWarning {
+                box_id: box_id.clone(),
+                message: format!("session-end snapshot failed: {e}"),
+            });
         }
     }
     sessions.unregister(box_id, session_id);

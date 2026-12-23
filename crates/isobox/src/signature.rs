@@ -101,10 +101,10 @@ pub fn verify_signature(path: &Path) -> Result<ProcessSignature, SignatureError>
         return Err(SignatureError::NotFile(path.to_path_buf()));
     }
     let embedded = verify_embedded(path)?;
-    if embedded.status == SignatureStatus::Unsigned {
-        if let Some(catalog) = verify_catalog(path) {
-            return Ok(catalog);
-        }
+    if embedded.status == SignatureStatus::Unsigned
+        && let Some(catalog) = verify_catalog(path)
+    {
+        return Ok(catalog);
     }
     Ok(embedded)
 }

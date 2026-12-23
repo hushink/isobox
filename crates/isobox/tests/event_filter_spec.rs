@@ -148,7 +148,7 @@ fn isobox_filtered_subscription_integrates_with_lifecycle() {
     let snapshots = api.subscribe_categories(&[EventCategory::Snapshot]);
     let lifecycle = api.subscribe_categories(&[EventCategory::Lifecycle]);
     let rec = api.create_box("A", &Policy::default()).unwrap();
-    let _ = api.create_snapshot(&rec.id, "s1").unwrap();
+    api.create_snapshot(&rec.id, "s1").unwrap();
 
     let snap: Vec<EventKind> = snapshots.try_iter().map(|event| event.kind).collect();
     assert_eq!(snap.len(), 1);

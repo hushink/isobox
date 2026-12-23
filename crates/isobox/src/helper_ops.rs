@@ -2275,14 +2275,13 @@ pub fn apply_network_rules(box_id: &BoxId, rules: &NetworkRuleSet) -> Result<(),
             if !rule.enabled {
                 continue;
             }
-            if let Some(domain) = &rule.domain {
-                if !resolved
+            if let Some(domain) = &rule.domain
+                && !resolved
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case(domain))
-                {
-                    let ips = crate::platform::net::resolve_domains(std::slice::from_ref(domain))?;
-                    resolved.push((domain.clone(), ips));
-                }
+            {
+                let ips = crate::platform::net::resolve_domains(std::slice::from_ref(domain))?;
+                resolved.push((domain.clone(), ips));
             }
         }
         let filters = plan_network_rule_filters(rules, &resolved);

@@ -197,12 +197,11 @@ fn proxy_policy_store_is_injectable_and_cleaned_on_delete() {
     api.delete_box(&rec.id).unwrap();
     assert!(memory.get(&rec.id).unwrap().is_none());
     assert!(api.box_proxy_policy(&rec.id).is_err());
-    assert_eq!(
-        api.proxy_status(&rec.id)
+    assert!(
+        !api.proxy_status(&rec.id)
             .unwrap_err()
             .to_string()
-            .is_empty(),
-        false
+            .is_empty()
     );
 }
 

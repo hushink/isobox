@@ -106,8 +106,7 @@ fn fetch_table(
         }
         return Err(io::Error::from_raw_os_error(status as i32).into());
     }
-    Err(PlatformError::Io(io::Error::new(
-        io::ErrorKind::Other,
+    Err(PlatformError::Io(io::Error::other(
         "IP Helper table kept growing",
     )))
 }

@@ -221,24 +221,23 @@ pub(crate) fn list(
         Err(e) => return Err(e.into()),
     }
     records.retain(|record| {
-        if let Some(change) = query.change {
-            if record.change != change {
-                return false;
-            }
+        if let Some(change) = query.change
+            && record.change != change
+        {
+            return false;
         }
-        if let Some(tombstone) = query.is_tombstone {
-            if record.is_tombstone != tombstone {
-                return false;
-            }
+        if let Some(tombstone) = query.is_tombstone
+            && record.is_tombstone != tombstone
+        {
+            return false;
         }
-        if let Some(needle) = &query.path_contains {
-            if !record
+        if let Some(needle) = &query.path_contains
+            && !record
                 .host_path
                 .to_ascii_lowercase()
                 .contains(&needle.to_ascii_lowercase())
-            {
-                return false;
-            }
+        {
+            return false;
         }
         true
     });

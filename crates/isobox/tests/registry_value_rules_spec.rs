@@ -293,8 +293,10 @@ fn take_u32(bytes: &[u8], pos: &mut usize) -> u32 {
 fn take_str(bytes: &[u8], pos: &mut usize) -> String {
     let len = take_u32(bytes, pos) as usize;
     let units: Vec<u16> = bytes[*pos..*pos + len]
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect();
     *pos += len;
     String::from_utf16(&units).unwrap()

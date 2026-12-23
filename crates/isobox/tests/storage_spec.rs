@@ -153,7 +153,7 @@ fn reclaim_space_requires_no_active_session() {
     let api = Isobox::with_helper(&tmp.0, Arc::new(NoopHelper));
     let rec = api.store().create("A", &Policy::default()).unwrap();
     let layout = api.store().layout();
-    let lock = isobox::box_lock::BoxLock::acquire(&layout, &rec.id).unwrap();
+    let lock = isobox::box_lock::BoxLock::acquire(layout, &rec.id).unwrap();
     let err = api
         .reclaim_space(
             &rec.id,

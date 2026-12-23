@@ -426,7 +426,7 @@ fn network_policy_blocks_sandbox_icmp_with_driver() {
             result_path.display()
         ));
         api.start_session(&rec.id, &spec).unwrap().wait();
-        matches!(listener.accept(), Ok(_))
+        listener.accept().is_ok()
     };
     let udp_loopback = || -> bool {
         let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
@@ -605,7 +605,7 @@ fn network_policy_without_driver_reports_icmp_degradation() {
             result_path.display()
         ));
         api.start_session(&rec.id, &spec).unwrap().wait();
-        matches!(listener.accept(), Ok(_))
+        listener.accept().is_ok()
     };
 
     assert!(ping("127.0.0.1"), "v1 allow-all must permit loopback ping");

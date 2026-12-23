@@ -148,9 +148,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
                 i += 2;
             } else {
                 for j in 0..=text.len() {
-                    if dp[j] {
-                        next[j] = true;
-                    } else if j > 0 && next[j - 1] && text[j - 1] != b'\\' as u16 {
+                    if dp[j] || (j > 0 && next[j - 1] && text[j - 1] != b'\\' as u16) {
                         next[j] = true;
                     }
                 }
@@ -165,9 +163,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
                 if dp[k] {
                     next[k] = true;
                     if k < text.len() && text[k] == b'\\' as u16 {
-                        for j in k + 1..=text.len() {
-                            next[j] = true;
-                        }
+                        next[k + 1..].fill(true);
                     }
                 }
             }
@@ -274,10 +270,10 @@ fn network_rule_matches(rule: &NetworkRule, request: &SimulationRequest) -> bool
     if !rule.enabled || !protocol_matches(rule.protocol, *protocol) {
         return false;
     }
-    if let Some(port) = rule.port {
-        if *remote_port != Some(port) {
-            return false;
-        }
+    if let Some(port) = rule.port
+        && *remote_port != Some(port)
+    {
+        return false;
     }
     if let Some(rule_domain) = &rule.domain {
         let Some(request_domain) = domain else {
@@ -339,15 +335,15 @@ fn icmp_rule_matches(
     if !rule.enabled {
         return false;
     }
-    if let Some(expected) = rule.icmp_type {
-        if expected != icmp_type {
-            return false;
-        }
+    if let Some(expected) = rule.icmp_type
+        && expected != icmp_type
+    {
+        return false;
     }
-    if let Some(expected) = rule.icmp_code {
-        if icmp_code != Some(expected) {
-            return false;
-        }
+    if let Some(expected) = rule.icmp_code
+        && icmp_code != Some(expected)
+    {
+        return false;
     }
     if let Some(cidr) = &rule.cidr {
         let Some(remote) = remote else {

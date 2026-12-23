@@ -25,7 +25,7 @@ fn driver_status_wire_contract_and_decode() {
     );
     assert!(status.compatible());
 
-    let value = serde_json::to_value(&status).unwrap();
+    let value = serde_json::to_value(status).unwrap();
     assert_eq!(value["protocol"], DRIVER_PROTOCOL_VERSION);
     assert_eq!(value["icmp_protocol"], DRIVER_ICMP_PROTOCOL_VERSION);
     assert_eq!(value["capabilities"], DRIVER_CAPABILITY_STATUS_QUERY);

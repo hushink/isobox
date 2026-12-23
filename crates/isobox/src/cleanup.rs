@@ -106,15 +106,15 @@ pub(crate) fn apply_session_end_cleanup(
         return Ok(());
     }
     let mut errors = Vec::new();
-    if policy.clear_virtual_layer {
-        if let Err(e) = crate::snapshot::clear_virtual_layer(layout, id) {
-            errors.push(format!("clear virtual layer: {e}"));
-        }
+    if policy.clear_virtual_layer
+        && let Err(e) = crate::snapshot::clear_virtual_layer(layout, id)
+    {
+        errors.push(format!("clear virtual layer: {e}"));
     }
-    if policy.clear_temp_files {
-        if let Err(e) = crate::snapshot::clear_profile_temp(layout, id) {
-            errors.push(format!("clear temp files: {e}"));
-        }
+    if policy.clear_temp_files
+        && let Err(e) = crate::snapshot::clear_profile_temp(layout, id)
+    {
+        errors.push(format!("clear temp files: {e}"));
     }
     if errors.is_empty() {
         Ok(())

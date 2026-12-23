@@ -67,7 +67,7 @@ impl SnapshotPolicyStore for MemorySnapshotPolicyStore {
 fn install_metadata(api: &Isobox, id: &BoxId, entries: &[(&str, u64, SnapshotKind, u64)]) {
     let layout = api.store().layout();
     for (name, _, _, _) in entries {
-        isobox::snapshot::create(&layout, id, name).unwrap();
+        isobox::snapshot::create(layout, id, name).unwrap();
     }
     let mut map = BTreeMap::new();
     for (name, created_at_ms, kind, size_bytes) in entries {
@@ -254,8 +254,8 @@ fn retention_prunes_only_auto_snapshots_by_count_and_bytes() {
     assert_eq!(outcome.freed_bytes, 300);
 
     let layout = api.store().layout();
-    assert!(layout.snapshot_dir(&rec.id, "auto-1").unwrap().exists() == false);
-    assert!(layout.snapshot_dir(&rec.id, "auto-2").unwrap().exists() == false);
+    assert!(!layout.snapshot_dir(&rec.id, "auto-1").unwrap().exists());
+    assert!(!layout.snapshot_dir(&rec.id, "auto-2").unwrap().exists());
     assert!(layout.snapshot_dir(&rec.id, "auto-3").unwrap().is_dir());
     assert!(layout.snapshot_dir(&rec.id, "auto-4").unwrap().is_dir());
     assert!(layout.snapshot_dir(&rec.id, "manual-old").unwrap().is_dir());
