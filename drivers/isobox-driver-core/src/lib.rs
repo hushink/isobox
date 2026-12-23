@@ -6,6 +6,7 @@ pub mod audit;
 pub mod dir_enum;
 pub mod icmp;
 pub mod precreate;
+pub mod process_rules;
 pub mod reg_virt;
 pub mod rules;
 pub mod sid;

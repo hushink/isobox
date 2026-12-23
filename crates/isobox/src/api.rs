@@ -30,6 +30,7 @@ use crate::platform::job::{Job, JobLimits};
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
 use crate::policy::{Policy, WriteStrategy};
+use crate::process_rules::{ProcessRuleError, ProcessRuleSet};
 use crate::registry::same_registry_key;
 use crate::registry_rules::{RegistryRuleError, RegistryRuleSet};
 use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
@@ -407,6 +408,22 @@ impl Isobox {
         self.store.get(id)?;
         let expanded = rules.expanded().map_err(IsoboxError::RegistryRules)?;
         self.rule_store.put_registry(id, &expanded)?;
+        Ok(())
+    }
+
+    pub fn box_process_rules(&self, id: &BoxId) -> Result<ProcessRuleSet, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.rule_store.get_process(id)?.unwrap_or_default())
+    }
+
+    pub fn set_box_process_rules(
+        &self,
+        id: &BoxId,
+        rules: &ProcessRuleSet,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        let expanded = rules.expanded().map_err(IsoboxError::ProcessRules)?;
+        self.rule_store.put_process(id, &expanded)?;
         Ok(())
     }
 
@@ -962,6 +979,20 @@ impl Isobox {
                 RegistryRuleError::UnsupportedPolicy,
             ));
         }
+        let process_rules = self
+            .rule_store
+            .get_process(id)?
+            .unwrap_or_default()
+            .expanded()
+            .map_err(IsoboxError::ProcessRules)?;
+        if !process_rules.is_empty()
+            && (!policy.virtualization.files
+                || policy.virtualization.strategy != WriteStrategy::Virtualize)
+        {
+            return Err(IsoboxError::ProcessRules(
+                ProcessRuleError::UnsupportedPolicy,
+            ));
+        }
         let network_rules = self.network_rule_store.get(id)?.unwrap_or_default();
         network_rules.validate().map_err(IsoboxError::NetworkRules)?;
         let dns_policy = self.dns_policy_store.get(id)?.unwrap_or_default();
@@ -972,6 +1003,8 @@ impl Isobox {
             .map_err(IsoboxError::Rules)?;
         crate::registry_rules::materialize_for_helper(&layout.box_dir(id), &registry_rules)
             .map_err(IsoboxError::RegistryRules)?;
+        crate::process_rules::materialize_for_helper(&layout.box_dir(id), &process_rules)
+            .map_err(IsoboxError::ProcessRules)?;
         crate::audit::materialize_for_helper(&layout.box_dir(id))?;
 
         let blob = self
@@ -1266,6 +1299,7 @@ pub enum IsoboxError {
     Mapping(crate::mapping::MappingError),
     Rules(RuleError),
     RegistryRules(RegistryRuleError),
+    ProcessRules(ProcessRuleError),
     NetworkRules(NetworkRuleError),
     DnsPolicy(DnsPolicyError),
     Audit(AuditError),
@@ -1292,6 +1326,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Mapping(e) => write!(f, "{e}"),
             IsoboxError::Rules(e) => write!(f, "{e}"),
             IsoboxError::RegistryRules(e) => write!(f, "{e}"),
+            IsoboxError::ProcessRules(e) => write!(f, "{e}"),
             IsoboxError::NetworkRules(e) => write!(f, "{e}"),
             IsoboxError::DnsPolicy(e) => write!(f, "{e}"),
             IsoboxError::Audit(e) => write!(f, "{e}"),
@@ -1363,6 +1398,12 @@ impl From<RuleError> for IsoboxError {
 impl From<RegistryRuleError> for IsoboxError {
     fn from(e: RegistryRuleError) -> Self {
         IsoboxError::RegistryRules(e)
+    }
+}
+
+impl From<ProcessRuleError> for IsoboxError {
+    fn from(e: ProcessRuleError) -> Self {
+        IsoboxError::ProcessRules(e)
     }
 }
 

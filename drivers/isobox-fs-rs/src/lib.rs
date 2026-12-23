@@ -58,6 +58,7 @@ const IOCTL_SET_BOX_RULES: u32 = 0x0022_A018;
 const IOCTL_QUERY_AUDIT: u32 = 0x0022_601C;
 const IOCTL_SET_BOX_AUDIT: u32 = 0x0022_A020;
 const IOCTL_SET_BOX_REGISTRY_RULES: u32 = 0x0022_A024;
+const IOCTL_SET_BOX_PROCESS_RULES: u32 = 0x0022_A028;
 const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
 const DRIVER_CAPABILITY_AUDIT_QUERY: u32 = 2;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
@@ -118,6 +119,7 @@ const _: () = assert!(IOCTL_SET_BOX_RULES == ctl_code(0x22, 0x806, 0, 2));
 const _: () = assert!(IOCTL_QUERY_AUDIT == ctl_code(0x22, 0x807, 0, 1));
 const _: () = assert!(IOCTL_SET_BOX_AUDIT == ctl_code(0x22, 0x808, 0, 2));
 const _: () = assert!(IOCTL_SET_BOX_REGISTRY_RULES == ctl_code(0x22, 0x809, 0, 2));
+const _: () = assert!(IOCTL_SET_BOX_PROCESS_RULES == ctl_code(0x22, 0x80A, 0, 2));
 
 const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -824,7 +826,7 @@ fn wdk_unicode(units: &[u16]) -> wdk_sys::UNICODE_STRING {
     }
 }
 
-fn wire_units(bytes: &[u8]) -> Option<Vec<u16>> {
+pub(crate) fn wire_units(bytes: &[u8]) -> Option<Vec<u16>> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
         return None;
     }
@@ -1232,9 +1234,9 @@ unsafe fn current_process_sid(out: &mut [u8; sid::SID_MAX_BYTES]) -> Option<usiz
     unsafe { query_process_sid(IoGetCurrentProcess(), out) }
 }
 
-pub(crate) unsafe fn current_process_image_name() -> Vec<u16> {
+pub(crate) unsafe fn process_short_image_name(process: PEPROCESS) -> Vec<u16> {
     let mut out = Vec::new();
-    let ptr = unsafe { PsGetProcessImageFileName(IoGetCurrentProcess()) };
+    let ptr = unsafe { PsGetProcessImageFileName(process) };
     if ptr.is_null() {
         return out;
     }
@@ -1247,6 +1249,10 @@ pub(crate) unsafe fn current_process_image_name() -> Vec<u16> {
         out.push(u16::from(byte));
     }
     out
+}
+
+pub(crate) unsafe fn current_process_image_name() -> Vec<u16> {
+    unsafe { process_short_image_name(IoGetCurrentProcess()) }
 }
 
 pub(crate) unsafe fn current_process_id() -> u32 {
@@ -4745,6 +4751,7 @@ unsafe extern "C" fn dispatch_device_control(
                     IOCTL_SET_BOX_POLICY => handle_set_box_policy(input),
                     IOCTL_SET_BOX_RULES => handle_set_box_rules(input),
                     IOCTL_SET_BOX_REGISTRY_RULES => handle_set_box_registry_rules(input),
+                    IOCTL_SET_BOX_PROCESS_RULES => wfp::set_process_rules_from_wire(input),
                     IOCTL_SET_BOX_AUDIT => handle_set_box_audit(input),
                     IOCTL_SET_ICMP_POLICY => handle_set_icmp_policy(input),
                     IOCTL_REMOVE_BOX => handle_remove_box(input),

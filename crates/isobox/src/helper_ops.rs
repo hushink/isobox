@@ -630,6 +630,15 @@ pub fn execute_with_warning(command: &HelperCommand) -> Result<Option<String>, S
                     &registry_rules,
                 )
                 .map_err(|e| format!("apply registry rules: {e}"))?;
+                let process_rules =
+                    crate::process_rules::read_materialized_process_rules(box_dir)?;
+                crate::driver::apply_box_process_rules(
+                    &crate::driver::KernelDriverClient,
+                    box_id,
+                    &sid,
+                    &process_rules,
+                )
+                .map_err(|e| format!("apply process rules: {e}"))?;
             }
             let audit_token = crate::audit::read_materialized_token(box_dir)?;
             crate::driver::apply_box_audit(

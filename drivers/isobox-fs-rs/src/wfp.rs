@@ -11,6 +11,7 @@ use core::ptr::{null, null_mut, write};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use isobox_driver_core::icmp::{self, Cidr, IcmpPolicy};
+use isobox_driver_core::process_rules;
 use isobox_driver_core::sid;
 use wdk_sys::ntddk::{
     ExAllocatePool2, ExFreePool, KeAcquireSpinLockRaiseToDpc, KeGetCurrentIrql, KeInitializeSpinLock,
@@ -18,8 +19,8 @@ use wdk_sys::ntddk::{
     PsSetCreateProcessNotifyRoutineEx,
 };
 use wdk_sys::{
-    HANDLE, KSPIN_LOCK, NTSTATUS, PEPROCESS, PPS_CREATE_NOTIFY_INFO, STATUS_INVALID_PARAMETER,
-    STATUS_SUCCESS,
+    HANDLE, KSPIN_LOCK, NTSTATUS, PEPROCESS, PPS_CREATE_NOTIFY_INFO, STATUS_ACCESS_DENIED,
+    STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 
 use super::flt;
@@ -217,6 +218,169 @@ impl IcmpPolicyTable {
 
 static ICMP_POLICIES: IcmpPolicyTable = IcmpPolicyTable::new();
 
+struct CompiledProcessRule {
+    enabled: bool,
+    action: u32,
+    image: Vec<u16>,
+}
+
+struct BoxProcessRules {
+    box_id: [u8; 32],
+    sid: [u8; SID_MAX_BYTES],
+    sid_size: usize,
+    rules: Vec<CompiledProcessRule>,
+}
+
+struct ProcessRuleTable {
+    lock: UnsafeCell<KSPIN_LOCK>,
+    items: UnsafeCell<Vec<Arc<BoxProcessRules>>>,
+}
+
+// SAFETY: `lock` and `items` are only accessed while holding the spinlock.
+unsafe impl Sync for ProcessRuleTable {}
+
+impl ProcessRuleTable {
+    const fn new() -> Self {
+        Self {
+            lock: UnsafeCell::new(0),
+            items: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    unsafe fn init(&self) {
+        unsafe { KeInitializeSpinLock(self.lock.get()) };
+    }
+
+    fn locked<R>(&self, f: impl FnOnce(&mut Vec<Arc<BoxProcessRules>>) -> R) -> R {
+        unsafe {
+            let irql = KeAcquireSpinLockRaiseToDpc(self.lock.get());
+            let result = f(&mut *self.items.get());
+            KeReleaseSpinLock(self.lock.get(), irql);
+            result
+        }
+    }
+
+    fn insert_or_replace(&self, rules: Arc<BoxProcessRules>) -> Option<Arc<BoxProcessRules>> {
+        self.locked(|items| {
+            let existing = items.iter().position(|p| p.box_id == rules.box_id);
+            let old = existing.map(|i| items.remove(i));
+            items.push(rules);
+            old
+        })
+    }
+
+    fn remove_box(&self, box_id: &[u8]) -> Option<Arc<BoxProcessRules>> {
+        self.locked(|items| {
+            items
+                .iter()
+                .position(|p| p.box_id.as_slice() == box_id)
+                .map(|i| items.remove(i))
+        })
+    }
+
+    fn lookup_for_sid(&self, sid: &[u8]) -> Option<Arc<BoxProcessRules>> {
+        self.locked(|items| {
+            items
+                .iter()
+                .find(|p| p.sid_size == sid.len() && &p.sid[..p.sid_size] == sid)
+                .cloned()
+        })
+    }
+
+    fn clear(&self) -> Vec<Arc<BoxProcessRules>> {
+        self.locked(|items| core::mem::take(items))
+    }
+}
+
+static PROCESS_RULES: ProcessRuleTable = ProcessRuleTable::new();
+
+fn process_rules_allow(rules: &BoxProcessRules, image: &[u16]) -> bool {
+    if rules.rules.is_empty() {
+        return true;
+    }
+    if image.is_empty() {
+        // Fail closed when a rule set exists but the image name is unavailable.
+        return false;
+    }
+    for rule in &rules.rules {
+        if let Some(action) = process_rules::process_rule_action(
+            u32::from(rule.enabled),
+            rule.action,
+            &rule.image,
+            image,
+        ) {
+            return action == process_rules::PROCESS_RULE_ACTION_ALLOW;
+        }
+    }
+    true
+}
+
+pub unsafe fn set_process_rules_from_wire(buf: &[u8]) -> NTSTATUS {
+    let Some(view) = process_rules::parse_box_process_rules(buf) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if view.box_id.len() != 32 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some((sid_bytes, sid_size)) = sid::parse_sid_utf16(view.sid) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let mut box_id = [0u8; 32];
+    box_id.copy_from_slice(view.box_id);
+    let mut rules = Vec::with_capacity(view.rule_count as usize);
+    let mut cursor = view.rules;
+    for _ in 0..view.rule_count {
+        let Some(rule) = process_rules::next_process_rule(&mut cursor) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let Some(image) = super::wire_units(rule.image) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        rules.push(CompiledProcessRule {
+            enabled: rule.enabled == 1,
+            action: rule.action,
+            image,
+        });
+    }
+    if !cursor.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let old = PROCESS_RULES.insert_or_replace(Arc::new(BoxProcessRules {
+        box_id,
+        sid: sid_bytes,
+        sid_size,
+        rules,
+    }));
+    drop(old);
+    STATUS_SUCCESS
+}
+
+unsafe fn created_image_name(
+    process: PEPROCESS,
+    create_info: PPS_CREATE_NOTIFY_INFO,
+) -> Vec<u16> {
+    if !create_info.is_null() {
+        let name = unsafe { (*create_info).ImageFileName };
+        if !name.is_null() {
+            let us = unsafe { &*name };
+            if !us.Buffer.is_null()
+                && us.Length > 0
+                && (us.Length as usize) % 2 == 0
+                && us.Length <= 4096
+            {
+                let units = unsafe {
+                    core::slice::from_raw_parts(us.Buffer as *const u16, us.Length as usize / 2)
+                };
+                let base = process_rules::image_name_from_path(units);
+                if !base.is_empty() {
+                    return base.to_vec();
+                }
+            }
+        }
+    }
+    unsafe { super::process_short_image_name(process) }
+}
+
 struct ProcEntry {
     pid: u64,
     sid_len: usize,
@@ -377,6 +541,13 @@ unsafe extern "C" fn process_notify(
         if unsafe { KeGetCurrentIrql() } == 0 {
             let mut sid_buf = [0u8; SID_MAX_BYTES];
             if let Some(len) = unsafe { super::query_process_sid(process, &mut sid_buf) } {
+                if let Some(rules) = PROCESS_RULES.lookup_for_sid(&sid_buf[..len]) {
+                    let image = unsafe { created_image_name(process, create_info) };
+                    if !process_rules_allow(&rules, &image) {
+                        unsafe { (*create_info).CreationStatus = STATUS_ACCESS_DENIED };
+                        return;
+                    }
+                }
                 unsafe { PROCESSES.insert(pid, &sid_buf[..len]) };
             }
         }
@@ -482,6 +653,8 @@ pub unsafe fn set_policy_from_wire(buf: &[u8]) -> NTSTATUS {
 
 pub fn remove_box_policy(box_id: &[u8]) {
     let old = ICMP_POLICIES.remove_box(box_id);
+    drop(old);
+    let old = PROCESS_RULES.remove_box(box_id);
     drop(old);
 }
 
@@ -789,6 +962,7 @@ unsafe fn unregister_process_notify() {
 pub unsafe fn register(device: *mut c_void) -> NTSTATUS {
     unsafe {
         ICMP_POLICIES.init();
+        PROCESS_RULES.init();
         PROCESSES.init();
     }
     let status = unsafe { PsSetCreateProcessNotifyRoutineEx(Some(process_notify), 0) };
@@ -821,5 +995,7 @@ pub unsafe fn unregister() {
         PROCESSES.clear();
         let policies = ICMP_POLICIES.clear();
         drop(policies);
+        let process_rules = PROCESS_RULES.clear();
+        drop(process_rules);
     }
 }

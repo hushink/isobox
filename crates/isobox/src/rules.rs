@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use crate::id::BoxId;
 use crate::layout::Layout;
 use crate::persistence::MetadataStoreError;
-use crate::registry_rules::{RegistryRuleSet, write_rules_json as write_registry_rules_json};
+use crate::process_rules::{
+    ProcessRuleError, ProcessRuleSet, write_rules_json as write_process_rules_json,
+};
+pub use crate::registry_rules::RegistryRuleSet;
+use crate::registry_rules::write_rules_json as write_registry_rules_json;
 
 const MAX_RULES: usize = 1024;
 const MAX_PATH_CHARS: usize = 1024;
@@ -233,6 +237,24 @@ pub trait RuleStore: Send + Sync {
             "registry rules are not supported by this rule store".to_string(),
         ))
     }
+
+    /// Process rules also default to "not present" for existing stores.
+    fn get_process(
+        &self,
+        _box_id: &BoxId,
+    ) -> Result<Option<ProcessRuleSet>, MetadataStoreError> {
+        Ok(None)
+    }
+
+    fn put_process(
+        &self,
+        _box_id: &BoxId,
+        _rules: &ProcessRuleSet,
+    ) -> Result<(), MetadataStoreError> {
+        Err(MetadataStoreError::Backend(
+            "process rules are not supported by this rule store".to_string(),
+        ))
+    }
 }
 
 /// Default standalone store writing `<box_dir>/rules.json` and
@@ -257,6 +279,12 @@ impl FileRuleStore {
         Layout::new(self.root.clone())
             .box_dir(id)
             .join("registry_rules.json")
+    }
+
+    fn process_path(&self, id: &BoxId) -> PathBuf {
+        Layout::new(self.root.clone())
+            .box_dir(id)
+            .join("process_rules.json")
     }
 }
 
@@ -288,7 +316,8 @@ impl RuleStore for FileRuleStore {
 
     fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError> {
         remove_file_if_exists(&self.path(box_id))?;
-        remove_file_if_exists(&self.registry_path(box_id))
+        remove_file_if_exists(&self.registry_path(box_id))?;
+        remove_file_if_exists(&self.process_path(box_id))
     }
 
     fn get_registry(
@@ -312,6 +341,30 @@ impl RuleStore for FileRuleStore {
             return remove_file_if_exists(&path);
         }
         write_registry_rules_json(&path, rules)?;
+        Ok(())
+    }
+
+    fn get_process(
+        &self,
+        box_id: &BoxId,
+    ) -> Result<Option<ProcessRuleSet>, MetadataStoreError> {
+        match fs::read_to_string(self.process_path(box_id)) {
+            Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn put_process(
+        &self,
+        box_id: &BoxId,
+        rules: &ProcessRuleSet,
+    ) -> Result<(), MetadataStoreError> {
+        let path = self.process_path(box_id);
+        if rules.is_empty() {
+            return remove_file_if_exists(&path);
+        }
+        write_process_rules_json(&path, rules).map_err(ProcessRuleError::from)?;
         Ok(())
     }
 }

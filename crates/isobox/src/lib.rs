@@ -19,6 +19,7 @@ pub mod netplan;
 pub mod persistence;
 pub mod platform;
 pub mod policy;
+pub mod process_rules;
 pub mod registry;
 pub mod registry_rules;
 pub mod rules;
@@ -50,6 +51,7 @@ pub use policy::{
     Policy, PolicyError, RegistryMapping, ResourceLimits, UiRestrictions, VirtualizationPolicy,
     WriteStrategy,
 };
+pub use process_rules::{ProcessRule, ProcessRuleAction, ProcessRuleError, ProcessRuleSet};
 pub use registry::{
     RegistryMappingError, parse_hklm_subkey, same_registry_key, validate_registry_key,
     validate_registry_mappings,

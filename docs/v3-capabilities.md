@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件/注册表规则基础、V3-27 规则审计基础、V3-31 显式网络规则基础、V3-32 DNS 管控基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览基础、V3-22/V3-23 文件/注册表规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络规则基础、V3-32 DNS 管控基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -62,7 +62,11 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 内核在 pre-create 阶段对目标路径与进程映像名评估规则：`block` 拒绝访问，`isolate` 在盒目录/profile 外强制文件写入/删除进入虚拟层，`allow` 在盒目录/profile 外放行直接写宿主；盒目录内部与系统关键路径保护优先；
   - 新增注册表规则：`RegistryRuleSet` / `RegistryRule`（复用 `RuleAction`/`RuleAccess`），路径根别名规范化为 `HKLM`/`HKCU`/`HKU`（`HKCR` 展开为 `HKLM\Software\Classes`），拒绝控制字符、空段与 `.`/`..`；`RuleStore` 增加默认 `get_registry`/`put_registry`（旧文件存储默认无注册表规则，`put_registry` 明确报错），`FileRuleStore` 持久化 `<box_dir>/registry_rules.json`；新增 `Isobox::box_registry_rules` / `set_box_registry_rules`，会话启动要求同样 `files=true` + `virtualize`，物化 `registry_rules.json` 缓存并通过新 IOCTL `0x0022A024` 下发；驱动维护独立 `REG_RULES` 表并在 `REMOVE_BOX`/卸载清理；
   - 驱动在注册表 key pre-create/open 阶段按顺序评估 `block`/`isolate`/`allow`：`block` 返回 `STATUS_ACCESS_DENIED`，`isolate` 对 HKLM/HKCR 写入/删除强制进入虚拟注册表，`allow` 对匹配键强制 Host 直通；HKCU 自有 hive 与根键/系统关键路由保护优先；注册表规则命中同样写入 V3-27 审计 ring（path 为规范化注册表路径）；
-  - 尚未实现：规则 ID/作用域/模板来源/规则包导入导出/模拟器、`ask` 动作、剪贴板/进程规则类别、注册表值级细粒度规则与完整 VM 运行时验证（文件/注册表规则命中审计见 V3-27 基础）。
+  - 尚未实现：规则 ID/作用域/模板来源/规则包导入导出/模拟器、`ask` 动作、剪贴板规则类别、注册表值级细粒度规则与完整 VM 运行时验证（文件/注册表规则命中审计见 V3-27 基础，进程创建规则见 V3-23 进程规则执行）。
+- **V3-23（基础，进程规则执行）**：已实现按盒进程创建阻断/允许规则：
+  - 新增 `ProcessRuleSet` / `ProcessRule` / `ProcessRuleAction`（`block`/`allow`）与 serde JSON 契约；规则按声明顺序匹配，`image` 为可执行文件名大小写不敏感 glob（`*`/`?`），最多 1024 条，拒绝路径分隔符、冒号、控制字符与空名称；`RuleStore` 增加默认 `get_process`/`put_process`（兼容现有存储），`FileRuleStore` 持久化 `<box_dir>/process_rules.json`，新增 `Isobox::box_process_rules` / `set_box_process_rules`；
+  - 会话启动要求 `virtualization.files = true` + `virtualize`，物化 `process_rules.json`；helper 在 `ApplyVirtualizationPolicy` 中通过新 IOCTL `0x0022A028` 下发（wire 携带 box_id、SID 与规则）；驱动维护按 SID 的进程规则表，在 `PsSetCreateProcessNotifyRoutineEx` 创建回调中提取映像名并顺序评估：`block` 设置 `CreationStatus = STATUS_ACCESS_DENIED` 阻止创建，`allow` 放行并停止匹配，无命中默认放行；配置了规则但映像名不可获取时 fail-closed 拒绝；`REMOVE_BOX` 与驱动卸载清理规则表；
+  - 尚未实现：按完整映像路径/父进程/签名匹配、进程规则命中审计、剪贴板规则、驱动能力位宣告以及真实盒账户/VM 下阻断子进程创建验证；当前规则仅作用于开启文件虚拟化并成功下发驱动策略的会话。
 - **V3-27（基础，规则与默认决策审计）**：已实现内核文件/注册表规则命中及默认隔离/拒绝决策审计与令牌认证只读查询通道：
   - 驱动在文件 pre-create 与注册表 key pre-create/open 阶段对实际生效的 `block`/`allow`/`isolate` 规则命中生成 `AuditRecord`（`seq`、时间戳、PID、进程映像名、目标 DOS/注册表路径、访问类型、结果、规则索引），按盒维护有界 256 条 ring 与 `dropped` 计数；规则索引对应保存的完整规则集顺序（含 disabled 规则）；
   - 未命中规则时也记录默认隔离/拒绝决策（`rule_index = None`）：文件路由 `VirtualWrite`/`VirtualDelete` 记为 `isolated`，`DenyReadOnly`/`DenyBoxInternal`/`DenySystemCritical`/`DenyUnmapped`/`Invalid` 记为 `blocked`；注册表路由 `VirtualWrite`/`VirtualDelete` 记为 `isolated`，`DenyReadOnly`/`DenySystem`/`DenyUnmapped`/`Invalid` 记为 `blocked`；普通读取/枚举/Host/OwnHive 不记录；只有已配置审计令牌的盒才产生记录；
@@ -267,7 +271,7 @@ v3 不引入 UI 框架、HTTP 服务、Tauri 命令、ChakraUI 或本地化资�
 
 以下能力缺少数据源或安全边界，放在应用层只能是绕过库的脆弱实现，不能作为正式能力：
 
-- **文件/注册表/剪贴板/进程规则执行**：驱动已支持有序文件与注册表规则执行（V3-23 基础）；剪贴板/进程规则执行仍缺失，用户态 hook 或独立服务无法可靠约束不可信沙盒进程。
+- **文件/注册表/剪贴板/进程规则执行**：驱动已支持有序文件、注册表与进程创建规则执行（V3-23 基础）；剪贴板规则执行仍缺失，用户态 hook 或独立服务无法可靠约束不可信沙盒进程。
 - **拦截审计日志、规则命中和时间线**：文件/注册表规则命中及默认隔离/拒绝决策审计通道（V3-27 基础）已实现；重定向目标、网络决策、命中规则 ID 与精确字节数仍未回传，持久查询/时间线/导出也尚未实现，应用层无法自行补齐这些内核事实。
 - **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：显式出站端口/协议/CIDR/精确域名与阻断优先已实现（V3-31 基础），按 IP/端口的 DNS 锁定已实现（V3-32 基础），活动连接列表已实现（V3-33 基础）；端口范围、通配域名、进程作用域、强制 SOCKS5 代理/重定向、DoH 识别、吞吐/阻断统计、历史桶与连接事件仍缺失，应用自建 WFP/代理会与库的策略和安全边界分离。
 - **Ask 权限询问、进程签名校验、系统调用规则**：进程签名（嵌入式 + catalog）验签基础（V3-35）已在库中实现；Ask 权限询问与系统调用规则仍需内核/驱动与用户态的同步决策通道，签名条件接入驱动/WFP 规则也需后续联动，应用层无法自行拦截并等待用户响应。

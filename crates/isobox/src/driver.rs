@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{AuditBatch, AuditRecord, AuditResult};
 use crate::id::BoxId;
 use crate::policy::{Mapping, MappingAccess, RegistryMapping, VirtualizationPolicy, WriteStrategy};
+use crate::process_rules::{ProcessRuleAction, ProcessRuleSet};
 use crate::registry_rules::RegistryRuleSet;
 use crate::rules::{RuleAccess, RuleAction, RuleSet};
 
@@ -80,6 +81,12 @@ pub const IOCTL_ISOBOX_SET_BOX_REGISTRY_RULES: u32 = ctl_code(
     METHOD_BUFFERED,
     FILE_WRITE_DATA_ACCESS,
 );
+pub const IOCTL_ISOBOX_SET_BOX_PROCESS_RULES: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x80A,
+    METHOD_BUFFERED,
+    FILE_WRITE_DATA_ACCESS,
+);
 pub const IOCTL_ISOBOX_QUERY_AUDIT: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x807,
@@ -95,6 +102,7 @@ pub const IOCTL_ISOBOX_SET_BOX_AUDIT: u32 = ctl_code(
 pub const DRIVER_ICMP_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_REGISTRY_RULE_PROTOCOL_VERSION: u32 = 1;
+pub const DRIVER_PROCESS_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_AUDIT_PROTOCOL_VERSION: u32 = 1;
 const AUDIT_MAX_RECORDS_PER_QUERY: u32 = 256;
 const MAX_ICMP_CIDRS: usize = 4096;
@@ -163,6 +171,17 @@ pub trait DriverClient {
     ) -> Result<(), DriverError> {
         Err(DriverError::Unavailable(
             "registry rules not supported by driver client".to_string(),
+        ))
+    }
+
+    fn set_box_process_rules(
+        &self,
+        _box_id: &BoxId,
+        _sid: &str,
+        _rules: &ProcessRuleSet,
+    ) -> Result<(), DriverError> {
+        Err(DriverError::Unavailable(
+            "process rules not supported by driver client".to_string(),
         ))
     }
 
@@ -413,6 +432,47 @@ pub fn apply_box_registry_rules(
     rules: &RegistryRuleSet,
 ) -> Result<(), DriverError> {
     client.set_box_registry_rules(box_id, rules)
+}
+
+pub fn apply_box_process_rules(
+    client: &dyn DriverClient,
+    box_id: &BoxId,
+    sid: &str,
+    rules: &ProcessRuleSet,
+) -> Result<(), DriverError> {
+    client.set_box_process_rules(box_id, sid, rules)
+}
+
+pub fn encode_box_process_rules(
+    box_id: &BoxId,
+    sid: &str,
+    rules: &ProcessRuleSet,
+) -> Result<Vec<u8>, DriverError> {
+    if !valid_sid_string(sid) {
+        return Err(DriverError::Protocol(format!("invalid sid {sid:?}")));
+    }
+    if rules.rules.len() > 1024 {
+        return Err(DriverError::Protocol(
+            "too many process rules for driver".to_string(),
+        ));
+    }
+    let mut buf = Vec::new();
+    write_u32(&mut buf, DRIVER_PROCESS_RULE_PROTOCOL_VERSION);
+    write_utf16_string(&mut buf, box_id.as_str());
+    write_utf16_string(&mut buf, sid);
+    write_u32(&mut buf, rules.rules.len() as u32);
+    for rule in &rules.rules {
+        write_u32(&mut buf, u32::from(rule.enabled));
+        write_u32(
+            &mut buf,
+            match rule.action {
+                ProcessRuleAction::Block => 0,
+                ProcessRuleAction::Allow => 1,
+            },
+        );
+        write_utf16_string(&mut buf, &rule.image);
+    }
+    Ok(buf)
 }
 
 pub fn encode_box_registry_rules(
@@ -1050,6 +1110,16 @@ impl DriverClient for KernelDriverClient {
     ) -> Result<(), DriverError> {
         let payload = encode_box_registry_rules(box_id, rules)?;
         send_ioctl(IOCTL_ISOBOX_SET_BOX_REGISTRY_RULES, &payload)
+    }
+
+    fn set_box_process_rules(
+        &self,
+        box_id: &BoxId,
+        sid: &str,
+        rules: &ProcessRuleSet,
+    ) -> Result<(), DriverError> {
+        let payload = encode_box_process_rules(box_id, sid, rules)?;
+        send_ioctl(IOCTL_ISOBOX_SET_BOX_PROCESS_RULES, &payload)
     }
 
     fn set_box_audit(&self, box_id: &BoxId, token: Option<&[u8; 32]>) -> Result<(), DriverError> {
