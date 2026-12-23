@@ -30,6 +30,7 @@ use crate::platform::session::{SpawnSpec, spawn_with_logon};
 use crate::platform::{PlatformError, crypto, process};
 use crate::policy::{Policy, WriteStrategy};
 use crate::registry::same_registry_key;
+use crate::registry_rules::{RegistryRuleError, RegistryRuleSet};
 use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
@@ -333,6 +334,22 @@ impl Isobox {
         self.store.get(id)?;
         let expanded = rules.expanded().map_err(IsoboxError::Rules)?;
         self.rule_store.put(id, &expanded)?;
+        Ok(())
+    }
+
+    pub fn box_registry_rules(&self, id: &BoxId) -> Result<RegistryRuleSet, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.rule_store.get_registry(id)?.unwrap_or_default())
+    }
+
+    pub fn set_box_registry_rules(
+        &self,
+        id: &BoxId,
+        rules: &RegistryRuleSet,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        let expanded = rules.expanded().map_err(IsoboxError::RegistryRules)?;
+        self.rule_store.put_registry(id, &expanded)?;
         Ok(())
     }
 
@@ -841,12 +858,28 @@ impl Isobox {
         {
             return Err(IsoboxError::Rules(RuleError::UnsupportedPolicy));
         }
+        let registry_rules = self
+            .rule_store
+            .get_registry(id)?
+            .unwrap_or_default()
+            .expanded()
+            .map_err(IsoboxError::RegistryRules)?;
+        if !registry_rules.is_empty()
+            && (!policy.virtualization.files
+                || policy.virtualization.strategy != WriteStrategy::Virtualize)
+        {
+            return Err(IsoboxError::RegistryRules(
+                RegistryRuleError::UnsupportedPolicy,
+            ));
+        }
         let network_rules = self.network_rule_store.get(id)?.unwrap_or_default();
         network_rules.validate().map_err(IsoboxError::NetworkRules)?;
         let layout = self.store.layout();
         let lock = acquire_exclusive(layout, id)?;
         crate::rules::materialize_for_helper(&layout.box_dir(id), &rules)
             .map_err(IsoboxError::Rules)?;
+        crate::registry_rules::materialize_for_helper(&layout.box_dir(id), &registry_rules)
+            .map_err(IsoboxError::RegistryRules)?;
         crate::audit::materialize_for_helper(&layout.box_dir(id))?;
 
         let blob = self
@@ -1137,6 +1170,7 @@ pub enum IsoboxError {
     Platform(PlatformError),
     Mapping(crate::mapping::MappingError),
     Rules(RuleError),
+    RegistryRules(RegistryRuleError),
     NetworkRules(NetworkRuleError),
     Audit(AuditError),
     Persistence(SnapshotMetaError),
@@ -1161,6 +1195,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Platform(e) => write!(f, "{e}"),
             IsoboxError::Mapping(e) => write!(f, "{e}"),
             IsoboxError::Rules(e) => write!(f, "{e}"),
+            IsoboxError::RegistryRules(e) => write!(f, "{e}"),
             IsoboxError::NetworkRules(e) => write!(f, "{e}"),
             IsoboxError::Audit(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
@@ -1225,6 +1260,12 @@ impl From<SnapshotMetaError> for IsoboxError {
 impl From<RuleError> for IsoboxError {
     fn from(e: RuleError) -> Self {
         IsoboxError::Rules(e)
+    }
+}
+
+impl From<RegistryRuleError> for IsoboxError {
+    fn from(e: RegistryRuleError) -> Self {
+        IsoboxError::RegistryRules(e)
     }
 }
 

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::BoxId;
 use crate::layout::Layout;
 use crate::persistence::MetadataStoreError;
+use crate::registry_rules::{RegistryRuleSet, write_rules_json as write_registry_rules_json};
 
 const MAX_RULES: usize = 1024;
 const MAX_PATH_CHARS: usize = 1024;
@@ -193,7 +194,7 @@ fn normalize_path(raw: &str) -> Result<String, RuleError> {
     Ok(path)
 }
 
-fn normalize_process(raw: &str) -> Result<String, RuleError> {
+pub(crate) fn normalize_process(raw: &str) -> Result<String, RuleError> {
     let process = raw.trim();
     if process.is_empty()
         || process.chars().count() > MAX_PROCESS_CHARS
@@ -208,15 +209,35 @@ fn normalize_process(raw: &str) -> Result<String, RuleError> {
     Ok(process.to_string())
 }
 
-/// Application-provided persistence for per-box file rules.
+/// Application-provided persistence for per-box file and registry rules.
 pub trait RuleStore: Send + Sync {
     fn get(&self, box_id: &BoxId) -> Result<Option<RuleSet>, MetadataStoreError>;
     fn put(&self, box_id: &BoxId, rules: &RuleSet) -> Result<(), MetadataStoreError>;
     fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError>;
+
+    /// Registry rules default to "not present" so existing file-only stores
+    /// remain compatible; `put_registry` rejects until a store implements both.
+    fn get_registry(
+        &self,
+        _box_id: &BoxId,
+    ) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
+        Ok(None)
+    }
+
+    fn put_registry(
+        &self,
+        _box_id: &BoxId,
+        _rules: &RegistryRuleSet,
+    ) -> Result<(), MetadataStoreError> {
+        Err(MetadataStoreError::Backend(
+            "registry rules are not supported by this rule store".to_string(),
+        ))
+    }
 }
 
-/// Default standalone store writing `<box_dir>/rules.json`, which is also the
-/// cache file read by the elevated helper when applying driver policy.
+/// Default standalone store writing `<box_dir>/rules.json` and
+/// `<box_dir>/registry_rules.json`, which are also the cache files read by the
+/// elevated helper when applying driver policy.
 pub struct FileRuleStore {
     root: PathBuf,
 }
@@ -230,6 +251,20 @@ impl FileRuleStore {
         Layout::new(self.root.clone())
             .box_dir(id)
             .join("rules.json")
+    }
+
+    fn registry_path(&self, id: &BoxId) -> PathBuf {
+        Layout::new(self.root.clone())
+            .box_dir(id)
+            .join("registry_rules.json")
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<(), MetadataStoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -245,22 +280,39 @@ impl RuleStore for FileRuleStore {
     fn put(&self, box_id: &BoxId, rules: &RuleSet) -> Result<(), MetadataStoreError> {
         let path = self.path(box_id);
         if rules.is_empty() {
-            return match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.into()),
-            };
+            return remove_file_if_exists(&path);
         }
         write_rules_file(&path, rules).map_err(rule_error_to_metadata)?;
         Ok(())
     }
 
     fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError> {
-        match fs::remove_file(self.path(box_id)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        remove_file_if_exists(&self.path(box_id))?;
+        remove_file_if_exists(&self.registry_path(box_id))
+    }
+
+    fn get_registry(
+        &self,
+        box_id: &BoxId,
+    ) -> Result<Option<RegistryRuleSet>, MetadataStoreError> {
+        match fs::read_to_string(self.registry_path(box_id)) {
+            Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    fn put_registry(
+        &self,
+        box_id: &BoxId,
+        rules: &RegistryRuleSet,
+    ) -> Result<(), MetadataStoreError> {
+        let path = self.registry_path(box_id);
+        if rules.is_empty() {
+            return remove_file_if_exists(&path);
+        }
+        write_registry_rules_json(&path, rules)?;
+        Ok(())
     }
 }
 

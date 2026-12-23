@@ -15,7 +15,7 @@ use core::mem::size_of;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use isobox_driver_core::{reg_virt, wire};
+use isobox_driver_core::{audit, reg_virt, rules, wire};
 use wdk_sys::ntddk::{
     CmCallbackGetKeyObjectIDEx, CmCallbackReleaseKeyObjectIDEx, CmRegisterCallbackEx,
     CmSetCallbackObjectContext, CmUnRegisterCallback, ExGetPreviousMode,
@@ -30,7 +30,7 @@ use wdk_sys::{
     STATUS_NOT_SUPPORTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, UNICODE_STRING,
 };
 
-use super::{current_process_sid, Policy, POLICIES, POLICY_COUNT};
+use super::{current_process_sid, Policy, POLICIES, POLICY_COUNT, REG_RULES};
 
 const STATUS_CALLBACK_BYPASS: NTSTATUS = wdk_sys::STATUS_CALLBACK_BYPASS;
 const STATUS_KEY_HAS_CHILDREN: NTSTATUS = wdk_sys::STATUS_KEY_HAS_CHILDREN;
@@ -644,7 +644,92 @@ unsafe fn reg_pre_create_open(argument2: PVOID, is_create: bool) -> NTSTATUS {
         return STATUS_SUCCESS;
     }
     let access = reg_virt::classify_desired_access(info.DesiredAccess);
-    let route = route_for(&policy, &host_dos, access);
+    let mut route = route_for(&policy, &host_dos, access);
+    let rule_protected = matches!(
+        route,
+        reg_virt::RegRoute::Invalid
+            | reg_virt::RegRoute::DenySystem
+            | reg_virt::RegRoute::OwnHive
+    );
+    if let Some(rule_set) = REG_RULES.lookup(&policy.box_id) {
+        if !rule_set.is_empty() {
+            let process_name = unsafe { super::current_process_image_name() };
+            let access_mask = match access {
+                reg_virt::RegAccess::Read | reg_virt::RegAccess::Enum => {
+                    rules::RULE_ACCESS_READ
+                }
+                reg_virt::RegAccess::Write => rules::RULE_ACCESS_WRITE,
+                reg_virt::RegAccess::Delete => rules::RULE_ACCESS_DELETE,
+            };
+            let pid = unsafe { super::current_process_id() };
+            for rule in rule_set.iter() {
+                if !rules::rule_matches(
+                    u32::from(rule.enabled),
+                    rule.action,
+                    rule.access,
+                    &rule.process,
+                    &rule.path,
+                    &host_dos,
+                    &process_name,
+                    access_mask,
+                ) {
+                    continue;
+                }
+                match rule.action {
+                    rules::RULE_ACTION_BLOCK => {
+                        super::record_audit(
+                            &policy.box_id,
+                            pid,
+                            &process_name,
+                            &host_dos,
+                            audit::AUDIT_RESULT_BLOCKED,
+                            access_mask,
+                            rule.index,
+                        );
+                        return STATUS_ACCESS_DENIED;
+                    }
+                    rules::RULE_ACTION_ALLOW => {
+                        if !rule_protected {
+                            route = reg_virt::RegRoute::Host;
+                            super::record_audit(
+                                &policy.box_id,
+                                pid,
+                                &process_name,
+                                &host_dos,
+                                audit::AUDIT_RESULT_ALLOWED,
+                                access_mask,
+                                rule.index,
+                            );
+                        }
+                    }
+                    rules::RULE_ACTION_ISOLATE => {
+                        if !rule_protected {
+                            match access {
+                                reg_virt::RegAccess::Write => {
+                                    route = reg_virt::RegRoute::VirtualWrite
+                                }
+                                reg_virt::RegAccess::Delete => {
+                                    route = reg_virt::RegRoute::VirtualDelete
+                                }
+                                _ => {}
+                            }
+                            super::record_audit(
+                                &policy.box_id,
+                                pid,
+                                &process_name,
+                                &host_dos,
+                                audit::AUDIT_RESULT_ISOLATED,
+                                access_mask,
+                                rule.index,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+    }
     if !info.Transaction.is_null()
         && !matches!(
             route,

@@ -18,6 +18,7 @@ pub mod persistence;
 pub mod platform;
 pub mod policy;
 pub mod registry;
+pub mod registry_rules;
 pub mod rules;
 pub mod runtime;
 pub mod snapshot;
@@ -46,6 +47,7 @@ pub use registry::{
     RegistryMappingError, parse_hklm_subkey, same_registry_key, validate_registry_key,
     validate_registry_mappings,
 };
+pub use registry_rules::{RegistryRule, RegistryRuleError, RegistryRuleSet};
 pub use rules::{FileRule, FileRuleStore, RuleAccess, RuleAction, RuleError, RuleSet, RuleStore};
 pub use runtime::{BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionState};
 pub use snapshot::{

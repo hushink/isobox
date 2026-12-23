@@ -57,6 +57,7 @@ const IOCTL_QUERY_STATUS: u32 = 0x0022_6014;
 const IOCTL_SET_BOX_RULES: u32 = 0x0022_A018;
 const IOCTL_QUERY_AUDIT: u32 = 0x0022_601C;
 const IOCTL_SET_BOX_AUDIT: u32 = 0x0022_A020;
+const IOCTL_SET_BOX_REGISTRY_RULES: u32 = 0x0022_A024;
 const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
 const DRIVER_CAPABILITY_AUDIT_QUERY: u32 = 2;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
@@ -116,6 +117,7 @@ const _: () = assert!(IOCTL_QUERY_STATUS == ctl_code(0x22, 0x805, 0, 1));
 const _: () = assert!(IOCTL_SET_BOX_RULES == ctl_code(0x22, 0x806, 0, 2));
 const _: () = assert!(IOCTL_QUERY_AUDIT == ctl_code(0x22, 0x807, 0, 1));
 const _: () = assert!(IOCTL_SET_BOX_AUDIT == ctl_code(0x22, 0x808, 0, 2));
+const _: () = assert!(IOCTL_SET_BOX_REGISTRY_RULES == ctl_code(0x22, 0x809, 0, 2));
 
 const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -336,6 +338,7 @@ impl RuleTable {
 }
 
 static RULES: RuleTable = RuleTable::new();
+pub(crate) static REG_RULES: RuleTable = RuleTable::new();
 
 const AUDIT_MAX_PROCESS_CHARS: usize = 64;
 const AUDIT_MAX_PATH_CHARS: usize = 512;
@@ -440,7 +443,7 @@ fn current_time_ticks() -> u64 {
     }
 }
 
-fn record_audit(
+pub(crate) fn record_audit(
     box_id: &[u8; 32],
     pid: u32,
     process: &[u16],
@@ -1008,12 +1011,14 @@ unsafe fn handle_set_box_policy(buf: &[u8]) -> NTSTATUS {
     }
 }
 
-unsafe fn handle_set_box_rules(buf: &[u8]) -> NTSTATUS {
+unsafe fn compile_box_rules(
+    buf: &[u8],
+) -> Result<([u8; 32], Vec<CompiledRule>), NTSTATUS> {
     let Some(view) = rules::parse_box_rules(buf) else {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     };
     if view.box_id.len() != 32 {
-        return STATUS_INVALID_PARAMETER;
+        return Err(STATUS_INVALID_PARAMETER);
     }
     let mut box_id = [0u8; 32];
     box_id.copy_from_slice(view.box_id);
@@ -1021,13 +1026,13 @@ unsafe fn handle_set_box_rules(buf: &[u8]) -> NTSTATUS {
     let mut cursor = view.rules;
     for index in 0..view.rule_count {
         let Some(rule) = rules::next_rule(&mut cursor) else {
-            return STATUS_INVALID_PARAMETER;
+            return Err(STATUS_INVALID_PARAMETER);
         };
         let Some(process) = wire_units(rule.process) else {
-            return STATUS_INVALID_PARAMETER;
+            return Err(STATUS_INVALID_PARAMETER);
         };
         let Some(path) = wire_units(rule.path) else {
-            return STATUS_INVALID_PARAMETER;
+            return Err(STATUS_INVALID_PARAMETER);
         };
         compiled.push(CompiledRule {
             enabled: rule.enabled == 1,
@@ -1038,9 +1043,29 @@ unsafe fn handle_set_box_rules(buf: &[u8]) -> NTSTATUS {
             path,
         });
     }
-    let old = RULES.insert_or_replace(box_id, Arc::new(compiled));
-    drop(old);
-    STATUS_SUCCESS
+    Ok((box_id, compiled))
+}
+
+unsafe fn handle_set_box_rules(buf: &[u8]) -> NTSTATUS {
+    match unsafe { compile_box_rules(buf) } {
+        Ok((box_id, compiled)) => {
+            let old = RULES.insert_or_replace(box_id, Arc::new(compiled));
+            drop(old);
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
+}
+
+unsafe fn handle_set_box_registry_rules(buf: &[u8]) -> NTSTATUS {
+    match unsafe { compile_box_rules(buf) } {
+        Ok((box_id, compiled)) => {
+            let old = REG_RULES.insert_or_replace(box_id, Arc::new(compiled));
+            drop(old);
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
 }
 
 unsafe fn handle_set_box_audit(buf: &[u8]) -> NTSTATUS {
@@ -1147,6 +1172,8 @@ unsafe fn handle_remove_box(buf: &[u8]) -> NTSTATUS {
     drop(old);
     let old_rules = RULES.remove_by_box_id(box_id);
     drop(old_rules);
+    let old_reg_rules = REG_RULES.remove_by_box_id(box_id);
+    drop(old_reg_rules);
     let old_audit = AUDITS.remove_by_box_id(box_id);
     drop(old_audit);
     wfp::remove_box_policy(box_id);
@@ -1201,7 +1228,7 @@ unsafe fn current_process_sid(out: &mut [u8; sid::SID_MAX_BYTES]) -> Option<usiz
     unsafe { query_process_sid(IoGetCurrentProcess(), out) }
 }
 
-unsafe fn current_process_image_name() -> Vec<u16> {
+pub(crate) unsafe fn current_process_image_name() -> Vec<u16> {
     let mut out = Vec::new();
     let ptr = unsafe { PsGetProcessImageFileName(IoGetCurrentProcess()) };
     if ptr.is_null() {
@@ -1216,6 +1243,10 @@ unsafe fn current_process_image_name() -> Vec<u16> {
         out.push(u16::from(byte));
     }
     out
+}
+
+pub(crate) unsafe fn current_process_id() -> u32 {
+    unsafe { PsGetCurrentProcessId() as usize as u32 }
 }
 
 unsafe fn complete_status(
@@ -4461,6 +4492,8 @@ unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt:
         drop(policies);
         let rule_sets = RULES.clear();
         drop(rule_sets);
+        let registry_rule_sets = REG_RULES.clear();
+        drop(registry_rule_sets);
         let audits = AUDITS.clear();
         drop(audits);
         delete_status_device();
@@ -4680,6 +4713,7 @@ unsafe extern "C" fn dispatch_device_control(
                 match ioctl {
                     IOCTL_SET_BOX_POLICY => handle_set_box_policy(input),
                     IOCTL_SET_BOX_RULES => handle_set_box_rules(input),
+                    IOCTL_SET_BOX_REGISTRY_RULES => handle_set_box_registry_rules(input),
                     IOCTL_SET_BOX_AUDIT => handle_set_box_audit(input),
                     IOCTL_SET_ICMP_POLICY => handle_set_icmp_policy(input),
                     IOCTL_REMOVE_BOX => handle_remove_box(input),
@@ -4707,6 +4741,7 @@ pub unsafe extern "system" fn driver_entry(
     unsafe {
         POLICIES.init();
         RULES.init();
+        REG_RULES.init();
         AUDITS.init();
         DIR_STATES.init();
         DELETE_OPENS.init();
