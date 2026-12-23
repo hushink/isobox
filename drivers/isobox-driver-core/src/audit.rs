@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use crate::{reg_virt, virt};
 use crate::wire::{read_string, read_u32, valid_box_id};
 
 pub const AUDIT_WIRE_VERSION: u32 = 1;
@@ -111,6 +112,41 @@ pub fn tokens_equal(a: &[u8], b: &[u8]) -> bool {
         i += 1;
     }
     diff == 0
+}
+
+/// Maps a default (non-rule) file route to an audit result when it represents
+/// an isolation or denial decision.
+pub fn file_route_audit_result(route: virt::Route) -> Option<u32> {
+    match route {
+        virt::Route::VirtualWrite | virt::Route::VirtualDelete => Some(AUDIT_RESULT_ISOLATED),
+        virt::Route::DenyReadOnly
+        | virt::Route::DenyBoxInternal
+        | virt::Route::DenySystemCritical
+        | virt::Route::DenyUnmapped
+        | virt::Route::Invalid => Some(AUDIT_RESULT_BLOCKED),
+        virt::Route::Host
+        | virt::Route::Box
+        | virt::Route::VirtualRead
+        | virt::Route::VirtualEnum => None,
+    }
+}
+
+/// Maps a default (non-rule) registry route to an audit result when it
+/// represents an isolation or denial decision.
+pub fn registry_route_audit_result(route: reg_virt::RegRoute) -> Option<u32> {
+    match route {
+        reg_virt::RegRoute::VirtualWrite | reg_virt::RegRoute::VirtualDelete => {
+            Some(AUDIT_RESULT_ISOLATED)
+        }
+        reg_virt::RegRoute::DenyReadOnly
+        | reg_virt::RegRoute::DenySystem
+        | reg_virt::RegRoute::DenyUnmapped
+        | reg_virt::RegRoute::Invalid => Some(AUDIT_RESULT_BLOCKED),
+        reg_virt::RegRoute::OwnHive
+        | reg_virt::RegRoute::Host
+        | reg_virt::RegRoute::VirtualRead
+        | reg_virt::RegRoute::VirtualEnum => None,
+    }
 }
 
 fn push_u32(buf: &mut Vec<u8>, value: u32) {

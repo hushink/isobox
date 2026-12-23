@@ -476,6 +476,10 @@ pub(crate) fn record_audit(
     });
 }
 
+pub(crate) fn audit_configured(box_id: &[u8; 32]) -> bool {
+    AUDITS.locked(|items| items.iter().any(|entry| &entry.box_id == box_id))
+}
+
 struct DirQueryState {
     class: u32,
     tombstones: Vec<Vec<u16>>,
@@ -3347,16 +3351,28 @@ unsafe fn virtualize_with_name(
             | virt::Route::DenyBoxInternal
             | virt::Route::DenySystemCritical
     );
+    let rule_set = RULES.lookup(&policy.box_id);
+    let has_rules = rule_set.as_ref().is_some_and(|rules| !rules.is_empty());
+    let audit_on = audit_configured(&policy.box_id);
+    let access_mask = match access {
+        virt::Access::Read | virt::Access::Enum => rules::RULE_ACCESS_READ,
+        virt::Access::Write => rules::RULE_ACCESS_WRITE,
+        virt::Access::Delete => rules::RULE_ACCESS_DELETE,
+    };
+    let process_name = if has_rules || audit_on {
+        unsafe { current_process_image_name() }
+    } else {
+        Vec::new()
+    };
+    let pid = if has_rules || audit_on {
+        unsafe { current_process_id() }
+    } else {
+        0
+    };
     let mut rule_route: Option<virt::Route> = None;
-    if let Some(rule_set) = RULES.lookup(&policy.box_id) {
+    let mut audited = false;
+    if let Some(rule_set) = rule_set {
         if !rule_set.is_empty() {
-            let process_name = unsafe { current_process_image_name() };
-            let access_mask = match access {
-                virt::Access::Read | virt::Access::Enum => rules::RULE_ACCESS_READ,
-                virt::Access::Write => rules::RULE_ACCESS_WRITE,
-                virt::Access::Delete => rules::RULE_ACCESS_DELETE,
-            };
-            let pid = unsafe { PsGetCurrentProcessId() } as usize as u32;
             let outside = !precreate::path_within(&policy.box_dir, host_path)
                 && !precreate::path_within(&policy.profile_dir, host_path);
             for rule in rule_set.iter() {
@@ -3397,6 +3413,7 @@ unsafe fn virtualize_with_name(
                                 access_mask,
                                 rule.index,
                             );
+                            audited = true;
                         }
                     }
                     rules::RULE_ACTION_ISOLATE => {
@@ -3415,6 +3432,7 @@ unsafe fn virtualize_with_name(
                                 access_mask,
                                 rule.index,
                             );
+                            audited = true;
                         }
                     }
                     _ => {}
@@ -3427,6 +3445,19 @@ unsafe fn virtualize_with_name(
         Some(route) if !protected => route,
         _ => base_route,
     };
+    if !audited && audit_on {
+        if let Some(result) = audit::file_route_audit_result(route) {
+            record_audit(
+                &policy.box_id,
+                pid,
+                &process_name,
+                &resolved.dos_path,
+                result,
+                access_mask,
+                u32::MAX,
+            );
+        }
+    }
     let instance = if flt_objects.is_null() {
         null_mut()
     } else {

@@ -651,17 +651,27 @@ unsafe fn reg_pre_create_open(argument2: PVOID, is_create: bool) -> NTSTATUS {
             | reg_virt::RegRoute::DenySystem
             | reg_virt::RegRoute::OwnHive
     );
-    if let Some(rule_set) = REG_RULES.lookup(&policy.box_id) {
+    let rule_set = REG_RULES.lookup(&policy.box_id);
+    let has_rules = rule_set.as_ref().is_some_and(|rules| !rules.is_empty());
+    let audit_on = super::audit_configured(&policy.box_id);
+    let access_mask = match access {
+        reg_virt::RegAccess::Read | reg_virt::RegAccess::Enum => rules::RULE_ACCESS_READ,
+        reg_virt::RegAccess::Write => rules::RULE_ACCESS_WRITE,
+        reg_virt::RegAccess::Delete => rules::RULE_ACCESS_DELETE,
+    };
+    let process_name = if has_rules || audit_on {
+        unsafe { super::current_process_image_name() }
+    } else {
+        Vec::new()
+    };
+    let pid = if has_rules || audit_on {
+        unsafe { super::current_process_id() }
+    } else {
+        0
+    };
+    let mut audited = false;
+    if let Some(rule_set) = rule_set {
         if !rule_set.is_empty() {
-            let process_name = unsafe { super::current_process_image_name() };
-            let access_mask = match access {
-                reg_virt::RegAccess::Read | reg_virt::RegAccess::Enum => {
-                    rules::RULE_ACCESS_READ
-                }
-                reg_virt::RegAccess::Write => rules::RULE_ACCESS_WRITE,
-                reg_virt::RegAccess::Delete => rules::RULE_ACCESS_DELETE,
-            };
-            let pid = unsafe { super::current_process_id() };
             for rule in rule_set.iter() {
                 if !rules::rule_matches(
                     u32::from(rule.enabled),
@@ -700,6 +710,7 @@ unsafe fn reg_pre_create_open(argument2: PVOID, is_create: bool) -> NTSTATUS {
                                 access_mask,
                                 rule.index,
                             );
+                            audited = true;
                         }
                     }
                     rules::RULE_ACTION_ISOLATE => {
@@ -722,12 +733,26 @@ unsafe fn reg_pre_create_open(argument2: PVOID, is_create: bool) -> NTSTATUS {
                                 access_mask,
                                 rule.index,
                             );
+                            audited = true;
                         }
                     }
                     _ => {}
                 }
                 break;
             }
+        }
+    }
+    if !audited && audit_on {
+        if let Some(result) = audit::registry_route_audit_result(route) {
+            super::record_audit(
+                &policy.box_id,
+                pid,
+                &process_name,
+                &host_dos,
+                result,
+                access_mask,
+                u32::MAX,
+            );
         }
     }
     if !info.Transaction.is_null()
