@@ -94,6 +94,9 @@ if ($Mode -eq 'Test') {
         if ($null -eq $signature.SignerCertificate) {
             throw "Signature missing after signing: $file"
         }
+        if ($signature.Status -in @('HashMismatch', 'NotSigned', 'NotSupportedFileFormat')) {
+            throw "Signature verification failed for $file ($($signature.Status))"
+        }
         if ($signature.SignerCertificate.Thumbprint -ne $certificate.Thumbprint) {
             throw "Signed with unexpected certificate for $file"
         }

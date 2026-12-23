@@ -1,6 +1,6 @@
 # isobox-fs-rs (Rust 内核 minifilter)
 
-随主程序强制安装的内核驱动（按评审结论；当前尚未发布正式签名产物），使用 `windows-drivers-rs` 的 WDM 模式实现，不在根 Cargo workspace 中构建；由独立 `.github/workflows/driver-ci.yml` 在 windows-latest 上使用 WDK 10.0.26100/LLVM 17.0.6/nightly 构建、测试并按 `docs/driver-ci-signing.md` 执行测试签名与 tag 签名发布。共享的 `no_std` 纯逻辑位于 `../isobox-driver-core/`。
+随主程序强制安装的内核驱动（按评审结论；当前尚未发布正式签名产物），使用 `windows-drivers-rs` 的 WDM 模式实现，不在根 Cargo workspace 中构建；由独立 `.github/workflows/driver-ci.yml` 在 windows-latest 上使用 WDK 10.0.26100/LLVM 17.0.6/nightly 构建、测试并用动态生成的自签名测试证书签名上传 artifact（见 `docs/driver-ci-signing.md`；正式发布暂未启用）。共享的 `no_std` 纯逻辑位于 `../isobox-driver-core/`。
 
 ## 已实现
 
@@ -131,6 +131,6 @@ sc.exe delete isobox-fs
 - P2 剩余硬化：OWNER/GROUP/SACL 审计保真（需 `SeRestorePrivilege`/`SeSecurityPrivilege`；DACL 已复制并注入沙盒 ACE）、更长时/大规模 fuzz 压力。
 - P4 注册表虚拟化扩展：完整事务提交/回滚语义（当前按设计 fail-closed 返回 `STATUS_NOT_SUPPORTED`）、更长时多用户注册表并发压力。
 - P5 ICMP callout 加固：入站 ICMP 过滤（Windows ICMP echo responder 属内核/System，无沙盒 SID 归属，当前不承诺）。
-- 文件虚拟化：正式 EV/WHQL/Attestation 签名与发布安装器待完成；CI 构建、测试签名与 tag 签名发布已接入（`v*` 正式通道要求通过 `signtool verify /kp`，详见 `docs/driver-ci-signing.md`）。
+- 文件虚拟化：正式 EV/WHQL/Attestation 签名与发布安装器待完成；CI 构建与自签名测试 artifact 已接入（见 `docs/driver-ci-signing.md`），正式发布流程暂未启用。
 
 旧 C 原型保留在 `../isobox-fs/` 作为参考，待 Rust 驱动功能对齐后再决定移除。

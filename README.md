@@ -22,7 +22,7 @@ isobox 是一个 UI 无关的 Windows 高隔离沙盒库，面向需要把不可
 | `drivers/isobox-fs/` | 旧 C 原型，仅作参考 |
 | `docs/` | 设计共识与 v2 内核隔离评审文档 |
 | `.github/workflows/ci.yml` | 宿主机格式、Clippy 与单元测试 CI |
-| `.github/workflows/driver-ci.yml` | 驱动 CI：WDK/LLVM 构建、测试、测试签名与 tag 签名发布（见 `docs/driver-ci-signing.md`） |
+| `.github/workflows/driver-ci.yml` | 驱动 CI：WDK/LLVM 构建、测试与自签名测试 artifact（见 `docs/driver-ci-signing.md`） |
 
 ## 环境要求
 
@@ -68,7 +68,7 @@ pwsh -NoProfile -File drivers/isobox-fs-rs/build.ps1 -Configuration Release
 
 构建产物为 `drivers\isobox-fs-rs\build\isobox-fs.sys`。脚本会查找 `C:\Program Files (x86)\Windows Kits\10\Include` 下最新包含 `km\fltKernel.h` 的 WDK 版本，在 `target\wdk-compat` 下建立兼容头文件/库目录并设置 `WDKContentRoot`，随后在该驱动目录运行 `cargo build --release`，再把生成的 `isobox_fs.dll` 复制为 `build\isobox-fs.sys`。加 `-Configuration Debug` 可构建 Debug 版本，输出位置不变。
 
-驱动使用独立的 nightly 工具链且不纳入根 workspace；`.github/workflows/driver-ci.yml` 在 `windows-latest` 上使用 LLVM 17.0.6、WDK 10.0.26100 与 nightly Rust 构建驱动并运行共享核心测试，支持测试签名 artifact 与 tag 签名发布（详见 `docs/driver-ci-signing.md`）。本地共享的纯逻辑核心测试在宿主机运行：
+驱动使用独立的 nightly 工具链且不纳入根 workspace；`.github/workflows/driver-ci.yml` 在 `windows-latest` 上使用 LLVM 17.0.6、WDK 10.0.26100 与 nightly Rust 构建驱动并运行共享核心测试，使用每次动态生成的自签名测试证书签名并上传测试 artifact（详见 `docs/driver-ci-signing.md`；正式发布流程暂未启用）。本地共享的纯逻辑核心测试在宿主机运行：
 
 ```powershell
 Push-Location drivers/isobox-fs-rs
@@ -78,7 +78,7 @@ Pop-Location
 
 ### 签名
 
-生产环境必须使用受 Windows 信任的内核代码签名证书签名；当前仓库不包含正式签名证书、签名后的驱动二进制或安装器。CI 中通过 `.github/workflows/driver-ci.yml` 使用 GitHub Secrets 中的 PFX 自动完成测试签名 artifact 与 tag 发布（`v*-test` 测试签名 prerelease、`v*` 正式发布需通过 `signtool verify /kp`）；密钥配置、流程与 Microsoft Attestation/WHQL 限制见 `docs/driver-ci-signing.md`。测试签名仅用于隔离的测试 VM：
+生产环境必须使用受 Windows 信任的内核代码签名证书签名；当前仓库不包含正式签名证书、签名后的驱动二进制或安装器。`.github/workflows/driver-ci.yml` 目前使用每次运行动态生成的自签名测试证书签名并上传 `driver-test-signed` artifact（无需 Secrets，不创建 GitHub Release）；流程与限制见 `docs/driver-ci-signing.md`。测试签名仅用于隔离的测试 VM：
 
 1. 在测试 VM 中开启测试签名并重启（Hyper-V Gen2 需先关闭 Secure Boot）：
 
