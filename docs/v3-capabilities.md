@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、暂停写入式在线快照基础、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、暂停写入式在线快照基础、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-05 盒归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -72,7 +72,12 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 归档格式 `ISOBXSNP` magic + `version=1` + 清单长度 + JSON 清单（`snapshot_name`、`snapshot_kind`、`created_at_ms`、每条 `layer`/`path`/`size_bytes`）+ 顺序文件数据；新增 `SnapshotArchiveInfo`、`SNAPSHOT_ARCHIVE_VERSION` 与 `SnapshotError::InvalidArchive`；
   - `Isobox::export_snapshot_archive(id, name, dest)` 读取快照 profile 与虚拟层文件，拒绝 reparse point 与非法相对路径，按层/路径稳定排序后写入临时文件并原子重命名；保留快照 `kind`/`created_at_ms` 与元数据时间；目标已存在返回 `AlreadyExists`；
   - `Isobox::import_snapshot_archive(id, archive, name)` 在独占 BoxLock 下解析并校验 magic/版本/清单长度/条目上限/总文件长度、拒绝 `..`、绝对路径、反斜杠、冒号、控制字符、Windows 非法字符、尾随点/空格与大小写不敏感重复路径；校验通过后先解压到暂存目录，再重命名到目标快照（失败回滚），恢复清单中的 `kind`/`created_at_ms`，写入注入的快照元数据存储并发布 `SnapshotCreated`；删除盒仍清理快照；
-  - 尚未实现：归档压缩/加密、数字签名与完整性哈希、跨版本迁移/分卷、归档内盒 ID/策略校验、盒级归档（V3-05，含账户凭据/ACL 导入）以及真实快照恢复联动运行验证。
+  - 尚未实现：归档压缩/加密、数字签名与完整性哈希、跨版本迁移/分卷、归档内盒 ID/策略校验、盒级归档（已实现基础见 V3-05）以及真实快照恢复联动运行验证。
+- **V3-05（基础，盒归档导出/导入）**：已实现跨盒迁移配置、规则与文件的单文件盒归档：
+  - 新增 `BOX_ARCHIVE_VERSION=1`、`BoxArchiveInfo`、`BoxArchiveError`；归档使用 `ISOBXBOX` magic + 版本 + 清单长度 + JSON 清单 + 顺序文件数据，清单包含 display name、原创建时间、完整 `Policy`、`BoxMetadata`、文件/注册表/进程/入站/注册表值级/ICMP 规则、网络规则、DNS/代理/清理/快照策略以及 profile/虚拟层条目；
+  - `Isobox::export_box_archive(id, dest)` 在独占 BoxLock 下读取所有注入存储与存储路径，收集 profile 与虚拟层文件（拒绝 reparse point、非 UTF-8/非法路径），按层/路径排序写入临时文件并原子重命名；不包含账户 DPAPI 凭据、ACL 授权、审计令牌、grants 或快照；
+  - `Isobox::import_box_archive(archive, display_name)` 先完整校验归档头/版本/清单/路径安全/重复路径/总长度与各配置合法性（策略、规则 expanded、网络/DNS/代理/快照策略校验），再通过 `create_box` 生成新 BoxId、新随机密码与账户配置，解压 profile/虚拟层到新盒目录并写回所有注入存储；任一步失败时尽力调用 `delete_box` 回滚；支持覆盖显示名，凭据永不复用原盒；
+  - 尚未实现：归档压缩/加密/签名与完整性校验、归档内模板内容或账户/ACL 迁移、原 BoxId/原创建时间恢复、快照一并导出（使用 V3-21）、跨版本迁移、导入时目标存储部分成功后的强事务回滚以及真实账户/ACL/VM 下导入启动验证。
   - 新增 `DiffLayer`（`profile`/`virtual`）、`DiffChange`（`added`/`modified`/`removed`）、`DiffEntry`、`DiffSummary`、`SnapshotDiff`、`RestorePlan`；
   - 新增 `snapshot::diff_snapshot_to_current`、`snapshot::diff_snapshots`、`snapshot::plan_restore` 及 `Isobox::diff_snapshot_to_current`、`diff_snapshots`、`preview_restore`；
   - 文件差异按内容（流式字节比较）和大小识别新增/修改/删除，覆盖 profile 与虚拟层；恢复计划以 `current -> snapshot` 方向给出待恢复/删除文件、计数、字节与预计释放空间；
@@ -298,7 +303,7 @@ v3 不引入 UI 框架、HTTP 服务、Tauri 命令、ChakraUI 或本地化资�
    - 自动清理、长任务、配额、差异层枚举、规则网络条件与连接遥测（V3-03、V3-10、V3-13、V3-14、V3-31、V3-33）。
 3. **波次 3（P2，高成本/安全敏感能力）**
    - 强制代理与 DNS 管控（V3-32）、Ask broker（V3-34）、签名校验（V3-35）；
-   - 每盒存储/归档导入导出（V3-04、V3-05）、系统调用/驱动细粒度规则（V3-36，先评审）；
+   - 每盒存储/归档导入导出（V3-04 待做；V3-05 盒归档基础已实现）、系统调用/驱动细粒度规则（V3-36，先评审）；
    - C ABI/JSON parity（V3-39，按 UI 宿主选型推进）。
 
 ### 明确不放进库的内容

@@ -14,6 +14,7 @@ use crate::audit_log::{
     AuditSyncOutcome, AuditTimelineBucket, FileAuditLogStore, AUDIT_LOG_MAX_LIMIT,
     AUDIT_SYNC_MAX_BATCHES,
 };
+use crate::box_archive::{BoxArchiveError, BoxArchiveInfo, BoxArchiveManifest};
 use crate::driver::DriverClient;
 use crate::box_lock::{BoxLock, BoxLockError};
 use crate::cleanup::{CleanupPolicy, CleanupPolicyStore, FileCleanupPolicyStore};
@@ -1385,6 +1386,130 @@ impl Isobox {
         Ok(rec)
     }
 
+    /// Export a box's policy, rules, metadata, profile and virtual layer to a
+    /// single portable archive (never credentials or host ACL grants).
+    pub fn export_box_archive(
+        &self,
+        id: &BoxId,
+        dest: &Path,
+    ) -> Result<BoxArchiveInfo, IsoboxError> {
+        let rec = self.store.get(id)?;
+        let layout = self.store.layout();
+        let _lock = acquire_exclusive(layout, id)?;
+        let manifest = BoxArchiveManifest::new(
+            rec.display_name.clone(),
+            rec.created_at_ms,
+            rec.policy.clone(),
+            self.box_meta_store.get(id)?.unwrap_or_default(),
+            self.rule_store.get(id)?.unwrap_or_default(),
+            self.rule_store.get_registry(id)?.unwrap_or_default(),
+            self.rule_store.get_process(id)?.unwrap_or_default(),
+            self.rule_store.get_inbound(id)?.unwrap_or_default(),
+            self.rule_store.get_registry_values(id)?.unwrap_or_default(),
+            self.rule_store.get_icmp_rules(id)?.unwrap_or_default(),
+            self.network_rule_store.get(id)?.unwrap_or_default(),
+            self.dns_policy_store.get(id)?.unwrap_or_default(),
+            self.proxy_policy_store.get(id)?.unwrap_or_default(),
+            self.cleanup_policy_store.get(id)?.unwrap_or_default(),
+            self.snapshot_policy_store.get(id)?.unwrap_or_default(),
+        );
+        Ok(crate::box_archive::export(layout, id, dest, manifest)?)
+    }
+
+    /// Import a box archive as a new box with a newly provisioned account and
+    /// fresh credential; profile/virtual files and configuration are restored.
+    pub fn import_box_archive(
+        &self,
+        archive: &Path,
+        display_name: Option<&str>,
+    ) -> Result<BoxRecord, IsoboxError> {
+        let mut opened = crate::box_archive::open(archive)?;
+        let manifest = opened.manifest.clone();
+        let rules = manifest.rules.expanded().map_err(IsoboxError::Rules)?;
+        let registry_rules = manifest
+            .registry_rules
+            .expanded()
+            .map_err(IsoboxError::RegistryRules)?;
+        let process_rules = manifest
+            .process_rules
+            .expanded()
+            .map_err(IsoboxError::ProcessRules)?;
+        manifest
+            .inbound_rules
+            .validate()
+            .map_err(IsoboxError::InboundRules)?;
+        let registry_value_rules = manifest
+            .registry_value_rules
+            .expanded()
+            .map_err(IsoboxError::RegistryValueRules)?;
+        manifest.icmp_rules.validate().map_err(IsoboxError::IcmpRules)?;
+        manifest
+            .network_rules
+            .validate()
+            .map_err(IsoboxError::NetworkRules)?;
+        manifest.dns_policy.validate().map_err(IsoboxError::DnsPolicy)?;
+        manifest
+            .proxy_policy
+            .validate()
+            .map_err(IsoboxError::ProxyPolicy)?;
+        manifest.snapshot_policy.validate()?;
+        manifest
+            .policy
+            .validate()
+            .map_err(|e| IsoboxError::Store(StoreError::InvalidPolicy(e)))?;
+        let name = display_name.unwrap_or(&manifest.display_name).to_string();
+        let rec = self.create_box(&name, &manifest.policy)?;
+        let result = (|| -> Result<(), IsoboxError> {
+            crate::box_archive::extract(&mut opened, self.store.layout(), &rec.id)?;
+            if manifest.box_metadata != BoxMetadata::default() {
+                self.box_meta_store.put(&rec.id, &manifest.box_metadata)?;
+            }
+            if !rules.is_empty() {
+                self.rule_store.put(&rec.id, &rules)?;
+            }
+            if !registry_rules.is_empty() {
+                self.rule_store.put_registry(&rec.id, &registry_rules)?;
+            }
+            if !process_rules.is_empty() {
+                self.rule_store.put_process(&rec.id, &process_rules)?;
+            }
+            if !manifest.inbound_rules.is_empty() {
+                self.rule_store.put_inbound(&rec.id, &manifest.inbound_rules)?;
+            }
+            if !registry_value_rules.is_empty() {
+                self.rule_store
+                    .put_registry_values(&rec.id, &registry_value_rules)?;
+            }
+            if !manifest.icmp_rules.is_empty() {
+                self.rule_store.put_icmp_rules(&rec.id, &manifest.icmp_rules)?;
+            }
+            if !manifest.network_rules.is_empty() {
+                self.network_rule_store
+                    .put(&rec.id, &manifest.network_rules)?;
+            }
+            if !manifest.dns_policy.is_empty() {
+                self.dns_policy_store.put(&rec.id, &manifest.dns_policy)?;
+            }
+            if !manifest.proxy_policy.is_empty() {
+                self.proxy_policy_store.put(&rec.id, &manifest.proxy_policy)?;
+            }
+            if !manifest.cleanup_policy.is_empty() {
+                self.cleanup_policy_store
+                    .put(&rec.id, &manifest.cleanup_policy)?;
+            }
+            if !manifest.snapshot_policy.is_empty() {
+                self.snapshot_policy_store
+                    .put(&rec.id, &manifest.snapshot_policy)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = self.delete_box(&rec.id);
+            return Err(e);
+        }
+        Ok(rec)
+    }
+
     pub fn delete_box(&self, id: &BoxId) -> Result<(), IsoboxError> {
         let rec = self.store.get(id)?;
         let layout = self.store.layout();
@@ -2470,6 +2595,7 @@ fn process_info_from_details(details: crate::platform::process::ProcessDetails) 
 pub enum IsoboxError {
     Store(StoreError),
     Snapshot(SnapshotError),
+    BoxArchive(BoxArchiveError),
     Lock(BoxLockError),
     Helper(HelperError),
     Platform(PlatformError),
@@ -2507,6 +2633,7 @@ impl fmt::Display for IsoboxError {
         match self {
             IsoboxError::Store(e) => write!(f, "{e}"),
             IsoboxError::Snapshot(e) => write!(f, "{e}"),
+            IsoboxError::BoxArchive(e) => write!(f, "{e}"),
             IsoboxError::Lock(e) => write!(f, "{e}"),
             IsoboxError::Helper(e) => write!(f, "{e}"),
             IsoboxError::Platform(e) => write!(f, "{e}"),
@@ -2571,6 +2698,12 @@ impl From<StoreError> for IsoboxError {
 impl From<SnapshotError> for IsoboxError {
     fn from(e: SnapshotError) -> Self {
         IsoboxError::Snapshot(e)
+    }
+}
+
+impl From<BoxArchiveError> for IsoboxError {
+    fn from(e: BoxArchiveError) -> Self {
+        IsoboxError::BoxArchive(e)
     }
 }
 

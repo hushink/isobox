@@ -3,6 +3,7 @@
 pub mod api;
 pub mod audit;
 pub mod audit_log;
+pub mod box_archive;
 pub mod box_lock;
 pub mod c_abi;
 pub mod cleanup;
@@ -46,6 +47,7 @@ pub use audit_log::{
     AuditLogError, AuditLogPage, AuditLogQuery, AuditLogRecord, AuditLogStore, AuditSummary,
     AuditSyncOutcome, AuditTimelineBucket, FileAuditLogStore,
 };
+pub use box_archive::{BOX_ARCHIVE_VERSION, BoxArchiveError, BoxArchiveInfo};
 pub use cleanup::{CleanupPolicy, CleanupPolicyStore, FileCleanupPolicyStore};
 pub use connection::{ConnectionInfo, ConnectionProtocol, TcpConnectionState};
 pub use dns_policy::{
