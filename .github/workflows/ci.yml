@@ -16,4 +16,32 @@ jobs:
       # Compile all targets including admin-gated os-tests with clippy.
       - run: cargo clippy -p isobox --all-targets --features os-tests -- -D warnings
       # Admin-gated os-tests are not run here; they create real local accounts.
-      - run: cargo test -p isobox
+      # windows-latest is elevated, but one spec checks the helper's refusal when
+      # non-elevated, so run the suite under a restricted standard-user token.
+      - name: Run unit tests as a non-elevated process
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'isobox-test.log'
+          $exit = Join-Path $env:RUNNER_TEMP 'isobox-test-exit.txt'
+          $script = Join-Path $env:RUNNER_TEMP 'isobox-test.cmd'
+          Remove-Item $log, $exit, $script -ErrorAction SilentlyContinue
+          @'
+          @echo off
+          cd /d "%GITHUB_WORKSPACE%"
+          cargo test -p isobox > "%RUNNER_TEMP%\isobox-test.log" 2>&1
+          set EXIT_CODE=%ERRORLEVEL%
+          echo %EXIT_CODE% > "%RUNNER_TEMP%\isobox-test-exit.txt"
+          '@ | Set-Content -Path $script -Encoding ascii
+          & runas.exe /trustlevel:0x20000 "cmd.exe /c `"$script`""
+          if ($LASTEXITCODE -ne 0) { throw "runas failed with exit code $LASTEXITCODE" }
+          $deadline = (Get-Date).AddMinutes(30)
+          while (-not (Test-Path $exit)) {
+            if ((Get-Date) -gt $deadline) {
+              if (Test-Path $log) { Get-Content $log }
+              throw 'non-elevated cargo test timed out'
+            }
+            Start-Sleep -Seconds 2
+          }
+          if (Test-Path $log) { Get-Content $log }
+          $code = [int](Get-Content $exit -Raw).Trim()
+          if ($code -ne 0) { exit $code }
