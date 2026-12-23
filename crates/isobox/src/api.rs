@@ -773,20 +773,36 @@ impl Isobox {
             return Ok(None);
         };
         let layout = self.store.layout();
-        let _lock = acquire_exclusive(layout, id)?;
         let now = crate::runtime::now_ms();
-        let newest_auto = self
-            .snapshot_store
-            .list(id)?
-            .into_iter()
-            .filter(|info| info.kind == SnapshotKind::Auto)
-            .map(|info| info.created_at_ms)
-            .max();
-        if let Some(last) = newest_auto {
-            if now.saturating_sub(last) < interval_secs.saturating_mul(1000) {
-                return Ok(None);
+        let due = {
+            let newest_auto = self
+                .snapshot_store
+                .list(id)?
+                .into_iter()
+                .filter(|info| info.kind == SnapshotKind::Auto)
+                .map(|info| info.created_at_ms)
+                .max();
+            match newest_auto {
+                Some(last) => now.saturating_sub(last) >= interval_secs.saturating_mul(1000),
+                None => true,
             }
+        };
+        if !due {
+            return Ok(None);
         }
+        if self.sessions.get(id).is_some() {
+            let name = unique_snapshot_name(layout, id, &format!("auto-{now}"))?;
+            let info = self.create_snapshot_online_with_kind(id, &name, SnapshotKind::Auto)?;
+            apply_snapshot_retention_locked(
+                &self.hub,
+                layout,
+                id,
+                &self.snapshot_store,
+                &policy,
+            )?;
+            return Ok(Some(info));
+        }
+        let _lock = acquire_exclusive(layout, id)?;
         let name = unique_snapshot_name(layout, id, &format!("auto-{now}"))?;
         let info = create_snapshot_recorded(
             &self.hub,
@@ -1702,6 +1718,15 @@ impl Isobox {
         id: &BoxId,
         name: &str,
     ) -> Result<SnapshotInfo, IsoboxError> {
+        self.create_snapshot_online_with_kind(id, name, SnapshotKind::Manual)
+    }
+
+    fn create_snapshot_online_with_kind(
+        &self,
+        id: &BoxId,
+        name: &str,
+        kind: SnapshotKind,
+    ) -> Result<SnapshotInfo, IsoboxError> {
         self.store.get(id)?;
         let layout = self.store.layout();
         let dest = layout.snapshot_dir(id, name)?;
@@ -1725,8 +1750,7 @@ impl Isobox {
         } else {
             false
         };
-        let create_result =
-            self.create_snapshot_locked(layout, id, name, SnapshotKind::Manual);
+        let create_result = self.create_snapshot_locked(layout, id, name, kind);
         let resume_result = if changed {
             self.resume_session_for_online_snapshot(id)
         } else {
@@ -3495,6 +3519,31 @@ mod online_snapshot_tests {
             Err(IsoboxError::Snapshot(SnapshotError::AlreadyExists(_)))
         ));
         assert_eq!(helper.list_actions.lock().unwrap().len(), 3);
+
+        api.unfreeze_box(&rec.id).unwrap();
+        let actions_before_schedule = helper.list_actions.lock().unwrap().len();
+        api.set_box_snapshot_policy(
+            &rec.id,
+            &SnapshotPolicy {
+                auto_snapshot_interval_secs: Some(3600),
+                max_auto_snapshots: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let scheduled = api.run_snapshot_policy(&rec.id).unwrap().unwrap();
+        assert_eq!(scheduled.kind, SnapshotKind::Auto);
+        assert!(scheduled.name.starts_with("auto-"));
+        assert_eq!(api.get_session(&rec.id).unwrap().state, SessionState::Running);
+        let actions = helper.list_actions.lock().unwrap().clone();
+        assert_eq!(actions.len(), actions_before_schedule + 2);
+        assert_eq!(actions[actions.len() - 2].2, ProcessAction::Suspend);
+        assert_eq!(actions[actions.len() - 1].2, ProcessAction::Resume);
+        assert!(api.run_snapshot_policy(&rec.id).unwrap().is_none());
+        assert_eq!(
+            helper.list_actions.lock().unwrap().len(),
+            actions_before_schedule + 2
+        );
 
         let _ = child.kill();
         let _ = child.wait();
