@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、暂停写入式在线快照基础、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-05 盒归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-26 规则包导出/导入基础、V3-24 纯函数规则模拟器、V3-25 模板库基础与 V3-37 能力协商/结构化错误码基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-30 审计日志过滤导出与按时间清理基础、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、暂停写入式在线快照基础、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-05 盒归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-26 规则包导出/导入基础、V3-24 纯函数规则模拟器、V3-25 模板库基础、V3-37 能力协商/结构化错误码与 V3-38 事件分类订阅过滤基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-30 审计日志过滤导出与按时间清理基础、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -115,6 +115,10 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `SimulationRequest`（`file`/`registry`/`registry-value`/`process`/`network`/`inbound`/`icmp` 标签枚举）、`SimulationDecision { action, category, matched_rule_index, matched_rule_id, reason }`、`SimulationAction::{Allow,Block,Isolate,Unmatched}`、`SimulationCategory`、`SimulationError` 与 `simulate_rules(&RulePack, &SimulationRequest)`；`Isobox::simulate_rules(id, request)` 读取该盒当前持久化规则并模拟，未修改任何状态；
   - 匹配语义与内核/宿主规则保持一致：文件/注册表/注册表值级规则按 `enabled`、访问掩码、进程 glob、路径 glob 与值名 `(Default)`/glob 顺序匹配并返回规则索引及文件/注册表稳定 `rule_id`；进程规则按短映像名 glob；网络规则按协议/端口/CIDR/精确域名匹配，`AllowList` 模式无命中返回默认阻断、`Extend` 返回未命中；入站规则按协议/本地端口闭区间/远端 CIDR；ICMP 规则按类型/码/远端 CIDR；草稿包会先执行与导入相同的 `validate_and_expand()` 校验；
   - 尚未实现：基础 `NetworkPolicy`/`InboundPolicy`/基础 ICMP 策略与资源限制的完整组合模拟（当前只模拟规则包本身，未命中返回 `Unmatched` 由调用方解释默认策略）、域名解析后 IP 集合匹配、规则优先级冲突解释/可视化、剪贴板/`ask`/签名条件模拟以及多规则同时命中的候选列表。
+- **V3-38（基础，事件分类与订阅过滤）**：已实现事件分类与按类别订阅：
+  - 新增 `EventCategory::{Lifecycle,Snapshot,Session,Process,Policy}` 与 `EventKind::category()` 稳定映射（盒创建/删除/元数据变更→lifecycle；快照创建/删除/恢复→snapshot；会话开始/结束→session；进程创建/退出→process；策略变更/告警→policy）；
+  - `EventHub::subscribe_categories(&[EventCategory])` 与 `Isobox::subscribe_categories(...)` 按位掩码过滤订阅，保留原有 `subscribe()`（接收全部事件）与 `std::sync::mpsc` 兼容；空类别列表不接收事件；断开订阅自动清理；
+  - 尚未实现：各列表查询接口统一过滤器/排序键/游标/总量约定（目前各自独立查询模型）、事件分类中的审计/权限请求/操作进度/驱动状态类别（相关事件源尚未实现）、事件重放/持久化与跨进程订阅通道。
 - **V3-37（基础，能力协商与结构化错误码）**：已实现库/helper/驱动协议能力报告与稳定错误码：
   - 新增 `Capabilities`（`library_version`、`helper_protocol`、`driver_protocol`、`icmp_protocol`、`driver: Option<DriverStatus>`、`driver_error`、`features`）与 `LIBRARY_FEATURES` 特性名列表；`Isobox::capabilities()` 查询驱动状态但不因驱动不可用而失败（驱动不可用时 `driver=None`、`driver_error` 给出原因），`Capabilities::compatible_with_driver(status)` 输出协议兼容性；
   - 新增 `ErrorDetail { code, message }` 与 `IsoboxError::error_code()` / `IsoboxError::detail()`：覆盖盒/快照/归档/锁/helper/映射/各规则/模拟/模板/代理/签名/审计/会话/平台等稳定 machine-readable 错误码（如 `box.not_found`、`session.invalid_start`、`template.not_assigned`、`audit.not_configured`），供 UI 本地化与结构化展示；`Capabilities`/`ErrorDetail` 均实现 serde JSON 契约；

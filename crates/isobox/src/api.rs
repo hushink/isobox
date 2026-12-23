@@ -1220,6 +1220,14 @@ impl Isobox {
         self.hub.subscribe()
     }
 
+    /// Subscribe to events in selected [`crate::event::EventCategory`] groups.
+    pub fn subscribe_categories(
+        &self,
+        categories: &[crate::event::EventCategory],
+    ) -> Receiver<Event> {
+        self.hub.subscribe_categories(categories)
+    }
+
     /// Currently active sessions started by this library instance.
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
         self.sessions.list()

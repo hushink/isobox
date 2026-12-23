@@ -16,6 +16,17 @@ pub struct Event {
     pub kind: EventKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum EventCategory {
+    Lifecycle,
+    Snapshot,
+    Session,
+    Process,
+    Policy,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum EventKind {
@@ -72,6 +83,38 @@ pub enum EventKind {
     },
 }
 
+impl EventKind {
+    pub fn category(&self) -> EventCategory {
+        match self {
+            EventKind::BoxCreated { .. }
+            | EventKind::BoxDeleted { .. }
+            | EventKind::BoxMetadataChanged { .. } => EventCategory::Lifecycle,
+            EventKind::SnapshotCreated { .. }
+            | EventKind::SnapshotDeleted { .. }
+            | EventKind::BoxRestored { .. } => EventCategory::Snapshot,
+            EventKind::SessionStarted { .. } | EventKind::SessionEnded { .. } => {
+                EventCategory::Session
+            }
+            EventKind::ProcessSpawned { .. } | EventKind::ProcessExited { .. } => {
+                EventCategory::Process
+            }
+            EventKind::PolicyChanged { .. } | EventKind::PolicyWarning { .. } => {
+                EventCategory::Policy
+            }
+        }
+    }
+}
+
+fn category_bit(category: EventCategory) -> u32 {
+    match category {
+        EventCategory::Lifecycle => 1 << 0,
+        EventCategory::Snapshot => 1 << 1,
+        EventCategory::Session => 1 << 2,
+        EventCategory::Process => 1 << 3,
+        EventCategory::Policy => 1 << 4,
+    }
+}
+
 /// In-memory, multi-subscriber event stream (not persisted).
 pub struct EventHub {
     inner: Mutex<HubInner>,
@@ -79,7 +122,7 @@ pub struct EventHub {
 
 struct HubInner {
     seq: u64,
-    subscribers: Vec<Sender<Event>>,
+    subscribers: Vec<(Sender<Event>, u32)>,
 }
 
 impl EventHub {
@@ -93,18 +136,30 @@ impl EventHub {
     }
 
     pub fn subscribe(&self) -> Receiver<Event> {
+        self.subscribe_mask(u32::MAX)
+    }
+
+    pub fn subscribe_categories(&self, categories: &[EventCategory]) -> Receiver<Event> {
+        let mask = categories
+            .iter()
+            .fold(0u32, |mask, category| mask | category_bit(*category));
+        self.subscribe_mask(mask)
+    }
+
+    fn subscribe_mask(&self, mask: u32) -> Receiver<Event> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .subscribers
-            .push(tx);
+            .push((tx, mask));
         rx
     }
 
     pub fn publish(&self, kind: EventKind) -> Event {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.seq += 1;
+        let bit = category_bit(kind.category());
         let event = Event {
             seq: inner.seq,
             timestamp_ms: now_ms(),
@@ -113,7 +168,7 @@ impl EventHub {
         // Drop disconnected subscribers; never fail the publisher.
         inner
             .subscribers
-            .retain(|tx| tx.send(event.clone()).is_ok());
+            .retain(|(tx, mask)| *mask & bit == 0 || tx.send(event.clone()).is_ok());
         event
     }
 }

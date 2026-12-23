@@ -58,7 +58,7 @@ pub use connection::{ConnectionInfo, ConnectionProtocol, TcpConnectionState};
 pub use dns_policy::{
     DnsPolicy, DnsPolicyError, DnsPolicyMode, DnsPolicyStore, FileDnsPolicyStore,
 };
-pub use event::{Event, EventHub, EventKind};
+pub use event::{Event, EventCategory, EventHub, EventKind};
 pub use id::{BoxId, IdError};
 pub use icmp_rules::{IcmpRule, IcmpRuleError, IcmpRuleSet};
 pub use inbound_rules::{InboundRule, InboundRuleError, InboundRuleSet};
