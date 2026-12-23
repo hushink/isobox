@@ -32,6 +32,7 @@ pub mod registry_value_rules;
 pub mod rules;
 pub mod runtime;
 pub mod rule_pack;
+pub mod rule_sim;
 pub mod signature;
 pub mod snapshot;
 pub mod snapshot_archive;
@@ -90,6 +91,10 @@ pub use rules::{FileRule, FileRuleStore, RuleAccess, RuleAction, RuleError, Rule
 pub use rule_pack::{
     RULE_PACK_VERSION, RulePack, RulePackError, RulePackImportMode, RulePackImportOutcome,
     RulePackInfo,
+};
+pub use rule_sim::{
+    SimulationAction, SimulationCategory, SimulationDecision, SimulationError, SimulationRequest,
+    simulate_rules,
 };
 pub use runtime::{BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionState};
 pub use signature::{

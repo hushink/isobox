@@ -53,6 +53,7 @@ use crate::rule_pack::{
     RulePack, RulePackError, RulePackImportMode, RulePackImportOutcome, RulePackInfo,
     RULE_PACK_VERSION,
 };
+use crate::rule_sim::{SimulationDecision, SimulationError, SimulationRequest};
 use crate::snapshot_policy::{
     FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
     SnapshotPolicyStore,
@@ -1048,6 +1049,29 @@ impl Isobox {
             imported_rules,
             total_rules: final_pack.total_rules(),
         })
+    }
+
+    /// Simulate a synthetic operation against the box's effective saved rules
+    /// without modifying any state.
+    pub fn simulate_rules(
+        &self,
+        id: &BoxId,
+        request: &SimulationRequest,
+    ) -> Result<SimulationDecision, IsoboxError> {
+        let rec = self.store.get(id)?;
+        let pack = RulePack {
+            version: RULE_PACK_VERSION,
+            name: Some(rec.display_name),
+            exported_at_ms: 0,
+            rules: self.rule_store.get(id)?.unwrap_or_default(),
+            registry_rules: self.rule_store.get_registry(id)?.unwrap_or_default(),
+            process_rules: self.rule_store.get_process(id)?.unwrap_or_default(),
+            inbound_rules: self.rule_store.get_inbound(id)?.unwrap_or_default(),
+            registry_value_rules: self.rule_store.get_registry_values(id)?.unwrap_or_default(),
+            icmp_rules: self.rule_store.get_icmp_rules(id)?.unwrap_or_default(),
+            network_rules: self.network_rule_store.get(id)?.unwrap_or_default(),
+        };
+        Ok(crate::rule_sim::simulate_rules(&pack, request)?)
     }
 
     pub fn subscribe(&self) -> Receiver<Event> {
@@ -2854,6 +2878,7 @@ pub enum IsoboxError {
     Mapping(crate::mapping::MappingError),
     Rules(RuleError),
     RulePack(RulePackError),
+    Simulation(SimulationError),
     RegistryRules(RegistryRuleError),
     RegistryValueRules(RegistryValueRuleError),
     ProcessRules(ProcessRuleError),
@@ -2893,6 +2918,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Mapping(e) => write!(f, "{e}"),
             IsoboxError::Rules(e) => write!(f, "{e}"),
             IsoboxError::RulePack(e) => write!(f, "{e}"),
+            IsoboxError::Simulation(e) => write!(f, "{e}"),
             IsoboxError::RegistryRules(e) => write!(f, "{e}"),
             IsoboxError::RegistryValueRules(e) => write!(f, "{e}"),
             IsoboxError::ProcessRules(e) => write!(f, "{e}"),
@@ -3006,6 +3032,12 @@ impl From<RuleError> for IsoboxError {
 impl From<RulePackError> for IsoboxError {
     fn from(e: RulePackError) -> Self {
         IsoboxError::RulePack(e)
+    }
+}
+
+impl From<SimulationError> for IsoboxError {
+    fn from(e: SimulationError) -> Self {
+        IsoboxError::Simulation(e)
     }
 }
 
