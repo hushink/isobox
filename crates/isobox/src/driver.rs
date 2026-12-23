@@ -15,14 +15,19 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::core::PCWSTR;
 
+use serde::{Deserialize, Serialize};
+
 use crate::id::BoxId;
 use crate::policy::{Mapping, MappingAccess, RegistryMapping, VirtualizationPolicy, WriteStrategy};
 
 pub const DRIVER_PROTOCOL_VERSION: u32 = 2;
 pub const DRIVER_DEVICE_PATH: &str = r"\\.\IsoboxControl";
+pub const DRIVER_STATUS_DEVICE_PATH: &str = r"\\.\IsoboxStatus";
+pub const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
 
 const FILE_DEVICE_UNKNOWN: u32 = 0x22;
 const FILE_WRITE_DATA_ACCESS: u32 = 0x2;
+const FILE_READ_DATA_ACCESS: u32 = 0x1;
 const METHOD_BUFFERED: u32 = 0;
 
 const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
@@ -52,6 +57,12 @@ pub const IOCTL_ISOBOX_QUERY_DRIVER_VERSION: u32 = ctl_code(
     0x804,
     METHOD_BUFFERED,
     FILE_WRITE_DATA_ACCESS,
+);
+pub const IOCTL_ISOBOX_QUERY_STATUS: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x805,
+    METHOD_BUFFERED,
+    FILE_READ_DATA_ACCESS,
 );
 pub const DRIVER_ICMP_PROTOCOL_VERSION: u32 = 1;
 const MAX_ICMP_CIDRS: usize = 4096;
@@ -100,12 +111,46 @@ pub trait DriverClient {
             "driver version query not supported by driver client".to_string(),
         ))
     }
+
+    fn query_status(&self) -> Result<DriverStatus, DriverError> {
+        Err(DriverError::Unavailable(
+            "driver status query not supported by driver client".to_string(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverVersion {
     pub protocol: u32,
     pub icmp_protocol: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverStatus {
+    pub protocol: u32,
+    pub icmp_protocol: u32,
+    pub capabilities: u32,
+}
+
+impl DriverStatus {
+    pub fn compatible(&self) -> bool {
+        self.protocol == DRIVER_PROTOCOL_VERSION
+            && self.icmp_protocol == DRIVER_ICMP_PROTOCOL_VERSION
+    }
+}
+
+pub fn decode_driver_status(bytes: &[u8]) -> Result<DriverStatus, DriverError> {
+    if bytes.len() != 12 {
+        return Err(DriverError::Protocol(format!(
+            "unexpected driver status reply length {}",
+            bytes.len()
+        )));
+    }
+    Ok(DriverStatus {
+        protocol: u32::from_le_bytes(bytes[..4].try_into().expect("four bytes")),
+        icmp_protocol: u32::from_le_bytes(bytes[4..8].try_into().expect("four bytes")),
+        capabilities: u32::from_le_bytes(bytes[8..12].try_into().expect("four bytes")),
+    })
 }
 
 pub fn decode_driver_version(bytes: &[u8]) -> Result<DriverVersion, DriverError> {
@@ -139,6 +184,10 @@ pub fn driver_version_compatible(version: DriverVersion) -> Result<(), String> {
 
 pub fn query_driver_version(client: &dyn DriverClient) -> Result<DriverVersion, DriverError> {
     client.query_version()
+}
+
+pub fn query_driver_status(client: &dyn DriverClient) -> Result<DriverStatus, DriverError> {
+    client.query_status()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -644,4 +693,61 @@ impl DriverClient for KernelDriverClient {
         }
         decode_driver_version(&output)
     }
+
+    fn query_status(&self) -> Result<DriverStatus, DriverError> {
+        let handle = open_status_device()?;
+        let input = [0u8; 4];
+        let mut output = [0u8; 12];
+        let mut returned = 0u32;
+        unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_ISOBOX_QUERY_STATUS,
+                Some(input.as_ptr() as *const c_void),
+                input.len() as u32,
+                Some(output.as_mut_ptr() as *mut c_void),
+                output.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .map_err(|e| {
+            DriverError::Rejected(format!(
+                "DeviceIoControl(0x{IOCTL_ISOBOX_QUERY_STATUS:08x}): {e}"
+            ))
+        })?;
+        if returned as usize != output.len() {
+            return Err(DriverError::Protocol(format!(
+                "unexpected driver status reply length {returned}"
+            )));
+        }
+        decode_driver_status(&output)
+    }
+}
+
+fn open_status_device() -> Result<DriverHandle, DriverError> {
+    let wide: Vec<u16> = DRIVER_STATUS_DEVICE_PATH
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| {
+        let code = win32_code(&e);
+        if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 {
+            DriverError::Unavailable(format!("{DRIVER_STATUS_DEVICE_PATH} not found"))
+        } else {
+            DriverError::Rejected(format!("open {DRIVER_STATUS_DEVICE_PATH}: {e}"))
+        }
+    })?;
+    Ok(DriverHandle(handle))
 }

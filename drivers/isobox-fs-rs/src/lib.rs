@@ -52,6 +52,8 @@ const IOCTL_SET_BOX_POLICY: u32 = 0x0022_A004;
 const IOCTL_REMOVE_BOX: u32 = 0x0022_A008;
 const IOCTL_SET_ICMP_POLICY: u32 = 0x0022_A00C;
 const IOCTL_QUERY_DRIVER_VERSION: u32 = 0x0022_A010;
+const IOCTL_QUERY_STATUS: u32 = 0x0022_6014;
+const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
 const FLT_FILE_NAME_OPENED: u32 = 0x0000_0002;
 const FLT_FILE_NAME_QUERY_DEFAULT: u32 = 0x0000_0100;
@@ -105,6 +107,7 @@ const _: () = assert!(IOCTL_SET_BOX_POLICY == ctl_code(0x22, 0x801, 0, 2));
 const _: () = assert!(IOCTL_REMOVE_BOX == ctl_code(0x22, 0x802, 0, 2));
 const _: () = assert!(IOCTL_SET_ICMP_POLICY == ctl_code(0x22, 0x803, 0, 2));
 const _: () = assert!(IOCTL_QUERY_DRIVER_VERSION == ctl_code(0x22, 0x804, 0, 2));
+const _: () = assert!(IOCTL_QUERY_STATUS == ctl_code(0x22, 0x805, 0, 1));
 
 const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -120,6 +123,9 @@ const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
 static DEVICE_NAME: [u16; 21] = wide_ascii(r"\Device\IsoboxControl");
 static SYMLINK_NAME: [u16; 25] = wide_ascii(r"\DosDevices\IsoboxControl");
 static SDDL: [u16; 27] = wide_ascii(r"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+static STATUS_DEVICE_NAME: [u16; 20] = wide_ascii(r"\Device\IsoboxStatus");
+static STATUS_SYMLINK_NAME: [u16; 24] = wide_ascii(r"\DosDevices\IsoboxStatus");
+static STATUS_SDDL: [u16; 39] = wide_ascii(r"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)");
 
 const ISOBOX_DEVICE_CLASS_GUID: flt::GUID = flt::GUID {
     Data1: 0x7c3e_2f10,
@@ -134,6 +140,7 @@ unsafe extern "C" {
 
 static FILTER: AtomicPtr<flt::_FLT_FILTER> = AtomicPtr::new(null_mut());
 static CONTROL_DEVICE: AtomicPtr<flt::_DEVICE_OBJECT> = AtomicPtr::new(null_mut());
+static STATUS_DEVICE: AtomicPtr<flt::_DEVICE_OBJECT> = AtomicPtr::new(null_mut());
 
 struct VolumeMap {
     nt_name: Vec<u16>,
@@ -3994,6 +4001,7 @@ unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt:
         PENDING_DISPOSITIONS.clear();
         let policies = POLICIES.clear();
         drop(policies);
+        delete_status_device();
     }
     STATUS_SUCCESS
 }
@@ -4011,6 +4019,18 @@ unsafe fn delete_control_device() {
         return;
     }
     let mut symlink_name = wdk_unicode(&SYMLINK_NAME);
+    unsafe {
+        let _ = IoDeleteSymbolicLink(&mut symlink_name);
+        IoDeleteDevice(device as *mut wdk_sys::_DEVICE_OBJECT);
+    }
+}
+
+unsafe fn delete_status_device() {
+    let device = STATUS_DEVICE.swap(null_mut(), Ordering::AcqRel);
+    if device.is_null() {
+        return;
+    }
+    let mut symlink_name = wdk_unicode(&STATUS_SYMLINK_NAME);
     unsafe {
         let _ = IoDeleteSymbolicLink(&mut symlink_name);
         IoDeleteDevice(device as *mut wdk_sys::_DEVICE_OBJECT);
@@ -4055,6 +4075,44 @@ unsafe fn create_control_device(driver: *mut DRIVER_OBJECT) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
+unsafe fn create_status_device(driver: *mut DRIVER_OBJECT) -> NTSTATUS {
+    let mut device_name = flt_unicode(&STATUS_DEVICE_NAME);
+    let sddl = flt_unicode(&STATUS_SDDL);
+    let mut device: flt::PDEVICE_OBJECT = null_mut();
+    let status = unsafe {
+        flt::WdmlibIoCreateDeviceSecure(
+            driver as *mut flt::_DRIVER_OBJECT,
+            0,
+            &mut device_name,
+            wdk_sys::FILE_DEVICE_UNKNOWN,
+            wdk_sys::FILE_DEVICE_SECURE_OPEN,
+            0,
+            &sddl,
+            &ISOBOX_DEVICE_CLASS_GUID,
+            &mut device,
+        )
+    };
+    if status < 0 {
+        return status;
+    }
+    if device.is_null() {
+        return STATUS_UNSUCCESSFUL;
+    }
+    unsafe { (*device).Flags |= wdk_sys::DO_BUFFERED_IO };
+
+    let mut symlink_name = wdk_unicode(&STATUS_SYMLINK_NAME);
+    let mut target_name = wdk_unicode(&STATUS_DEVICE_NAME);
+    let status = unsafe { IoCreateSymbolicLink(&mut symlink_name, &mut target_name) };
+    if status < 0 {
+        unsafe {
+            IoDeleteDevice(device as *mut wdk_sys::_DEVICE_OBJECT);
+        }
+        return status;
+    }
+    STATUS_DEVICE.store(device, Ordering::Release);
+    STATUS_SUCCESS
+}
+
 unsafe extern "C" fn dispatch_pass_through(
     _device: *mut wdk_sys::_DEVICE_OBJECT,
     irp: PIRP,
@@ -4089,14 +4147,36 @@ unsafe fn handle_query_driver_version(
     STATUS_SUCCESS
 }
 
+unsafe fn handle_query_driver_status(
+    buffer: *mut u8,
+    input_len: u32,
+    output_len: u32,
+) -> NTSTATUS {
+    if buffer.is_null() || input_len < 4 || output_len < 12 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    unsafe {
+        core::ptr::write_unaligned(buffer as *mut u32, wire::WIRE_VERSION);
+        core::ptr::write_unaligned(buffer.add(4) as *mut u32, icmp::ICMP_WIRE_VERSION);
+        core::ptr::write_unaligned(
+            buffer.add(8) as *mut u32,
+            DRIVER_CAPABILITY_STATUS_QUERY,
+        );
+    }
+    STATUS_SUCCESS
+}
+
 unsafe extern "C" fn dispatch_device_control(
-    _device: *mut wdk_sys::_DEVICE_OBJECT,
+    device: *mut wdk_sys::_DEVICE_OBJECT,
     irp: PIRP,
 ) -> NTSTATUS {
     if irp.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
     let mut information = 0u64;
+    let status_device = STATUS_DEVICE.load(Ordering::Acquire);
+    let is_status_device =
+        !status_device.is_null() && device == status_device as *mut wdk_sys::_DEVICE_OBJECT;
     let status = unsafe {
         let stack = current_stack_location(irp);
         let buffer = (*irp).AssociatedIrp.SystemBuffer as *const u8;
@@ -4106,7 +4186,18 @@ unsafe extern "C" fn dispatch_device_control(
             let ioctl = (*stack).Parameters.DeviceIoControl.IoControlCode;
             let input_len = (*stack).Parameters.DeviceIoControl.InputBufferLength;
             let output_len = (*stack).Parameters.DeviceIoControl.OutputBufferLength;
-            if ioctl == IOCTL_QUERY_DRIVER_VERSION {
+            if is_status_device {
+                if ioctl == IOCTL_QUERY_STATUS {
+                    let status =
+                        handle_query_driver_status(buffer as *mut u8, input_len, output_len);
+                    if status == STATUS_SUCCESS {
+                        information = 12;
+                    }
+                    status
+                } else {
+                    STATUS_ACCESS_DENIED
+                }
+            } else if ioctl == IOCTL_QUERY_DRIVER_VERSION {
                 let status = handle_query_driver_version(buffer as *mut u8, input_len, output_len);
                 if status == STATUS_SUCCESS {
                     information = 8;
@@ -4169,14 +4260,22 @@ pub unsafe extern "system" fn driver_entry(
             unregister_filter();
             return status;
         }
+        let status = create_status_device(driver);
+        if status < 0 {
+            delete_control_device();
+            unregister_filter();
+            return status;
+        }
         let status = flt::FltStartFiltering(filter);
         if status < 0 {
+            delete_status_device();
             delete_control_device();
             unregister_filter();
             return status;
         }
         let status = registry::register(driver);
         if status < 0 {
+            delete_status_device();
             unregister_filter();
             delete_control_device();
             return status;
@@ -4185,6 +4284,7 @@ pub unsafe extern "system" fn driver_entry(
         let status = wfp::register(control);
         if status < 0 {
             registry::unregister();
+            delete_status_device();
             unregister_filter();
             delete_control_device();
             return status;

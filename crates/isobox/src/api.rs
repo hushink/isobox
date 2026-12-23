@@ -301,6 +301,12 @@ impl Isobox {
         Ok(())
     }
 
+    /// Query the driver's read-only status device without triggering UAC.
+    /// Returns `DriverError::Unavailable` when the driver is not loaded.
+    pub fn driver_status(&self) -> Result<crate::driver::DriverStatus, crate::driver::DriverError> {
+        crate::driver::query_driver_status(&crate::driver::KernelDriverClient)
+    }
+
     pub fn create_box(
         &self,
         display_name: &str,
