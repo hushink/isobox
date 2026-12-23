@@ -11,6 +11,7 @@ use core::ptr::{null, null_mut, write};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use isobox_driver_core::icmp::{self, Cidr, IcmpPolicy};
+use isobox_driver_core::icmp_rules;
 use isobox_driver_core::process_rules;
 use isobox_driver_core::{audit, rules, sid};
 use wdk_sys::ntddk::{
@@ -116,6 +117,7 @@ const _: [(); 80] = [(); core::mem::offset_of!(SystemProcessInfoHead, unique_pro
 const FIELD_IP_PROTOCOL: usize = 0;
 const FIELD_IP_REMOTE_ADDRESS: usize = 3;
 const FIELD_ICMP_TYPE: usize = 4;
+const FIELD_ICMP_CODE: usize = 5;
 const ICMP_PROTOCOL_V4: u8 = 1;
 const ICMP_PROTOCOL_V6: u8 = 58;
 
@@ -217,6 +219,123 @@ impl IcmpPolicyTable {
 }
 
 static ICMP_POLICIES: IcmpPolicyTable = IcmpPolicyTable::new();
+
+struct CompiledIcmpRule {
+    enabled: bool,
+    action: u32,
+    icmp_type: Option<u8>,
+    icmp_code: Option<u8>,
+    cidr: Option<Cidr>,
+}
+
+struct BoxIcmpRules {
+    box_id: [u8; 32],
+    sid: [u8; SID_MAX_BYTES],
+    sid_size: usize,
+    rules: Vec<CompiledIcmpRule>,
+}
+
+struct IcmpRuleTable {
+    lock: UnsafeCell<KSPIN_LOCK>,
+    items: UnsafeCell<Vec<Arc<BoxIcmpRules>>>,
+}
+
+// SAFETY: `lock` and `items` are only accessed while holding the spinlock.
+unsafe impl Sync for IcmpRuleTable {}
+
+impl IcmpRuleTable {
+    const fn new() -> Self {
+        Self {
+            lock: UnsafeCell::new(0),
+            items: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    unsafe fn init(&self) {
+        unsafe { KeInitializeSpinLock(self.lock.get()) };
+    }
+
+    fn locked<R>(&self, f: impl FnOnce(&mut Vec<Arc<BoxIcmpRules>>) -> R) -> R {
+        unsafe {
+            let irql = KeAcquireSpinLockRaiseToDpc(self.lock.get());
+            let result = f(&mut *self.items.get());
+            KeReleaseSpinLock(self.lock.get(), irql);
+            result
+        }
+    }
+
+    fn insert_or_replace(&self, rules: Arc<BoxIcmpRules>) -> Option<Arc<BoxIcmpRules>> {
+        self.locked(|items| {
+            let existing = items.iter().position(|p| p.box_id == rules.box_id);
+            let old = existing.map(|i| items.remove(i));
+            items.push(rules);
+            old
+        })
+    }
+
+    fn remove_box(&self, box_id: &[u8]) -> Option<Arc<BoxIcmpRules>> {
+        self.locked(|items| {
+            items
+                .iter()
+                .position(|p| p.box_id.as_slice() == box_id)
+                .map(|i| items.remove(i))
+        })
+    }
+
+    fn lookup_for_sid(&self, sid: &[u8]) -> Option<Arc<BoxIcmpRules>> {
+        self.locked(|items| {
+            items
+                .iter()
+                .find(|p| p.sid_size == sid.len() && &p.sid[..p.sid_size] == sid)
+                .cloned()
+        })
+    }
+
+    fn clear(&self) -> Vec<Arc<BoxIcmpRules>> {
+        self.locked(|items| core::mem::take(items))
+    }
+}
+
+static ICMP_RULES: IcmpRuleTable = IcmpRuleTable::new();
+
+pub unsafe fn set_icmp_rules_from_wire(buf: &[u8]) -> NTSTATUS {
+    let Some(view) = icmp_rules::parse_box_icmp_rules(buf) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if view.box_id.len() != 32 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some((sid_bytes, sid_size)) = sid::parse_sid_utf16(view.sid) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let mut box_id = [0u8; 32];
+    box_id.copy_from_slice(view.box_id);
+    let mut rules = Vec::with_capacity(view.rule_count as usize);
+    let mut cursor = view.rules;
+    for _ in 0..view.rule_count {
+        let Some(rule) = icmp_rules::next_icmp_rule(&mut cursor) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        rules.push(CompiledIcmpRule {
+            enabled: rule.enabled == 1,
+            action: rule.action,
+            icmp_type: rule.icmp_type,
+            icmp_code: rule.icmp_code,
+            cidr: rule.cidr,
+        });
+    }
+    if !cursor.is_empty() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let old = ICMP_RULES.insert_or_replace(Arc::new(BoxIcmpRules {
+        box_id,
+        sid: sid_bytes,
+        sid_size,
+        rules,
+    }));
+    drop(old);
+    STATUS_SUCCESS
+}
 
 struct CompiledProcessRule {
     enabled: bool,
@@ -691,6 +810,8 @@ pub unsafe fn set_policy_from_wire(buf: &[u8]) -> NTSTATUS {
 pub fn remove_box_policy(box_id: &[u8]) {
     let old = ICMP_POLICIES.remove_box(box_id);
     drop(old);
+    let old = ICMP_RULES.remove_box(box_id);
+    drop(old);
     let old = PROCESS_RULES.remove_box(box_id);
     drop(old);
 }
@@ -796,14 +917,7 @@ unsafe fn classify_common(
     let Some(icmp_type) = value_small(icmp_type_val) else {
         return;
     };
-    let subject = if is_v6 {
-        icmp::is_policy_icmp_v6(icmp_type)
-    } else {
-        icmp::is_policy_icmp_v4(icmp_type)
-    };
-    if !subject {
-        return;
-    }
+    let icmp_code = (unsafe { fixed_value(fixed, FIELD_ICMP_CODE) }).and_then(value_small);
     let Some(addr_val) = (unsafe { fixed_value(fixed, FIELD_IP_REMOTE_ADDRESS) }) else {
         return;
     };
@@ -815,6 +929,35 @@ unsafe fn classify_common(
     let Some(sid_len) = (unsafe { PROCESSES.lookup(current_pid, &mut sid_buf) }) else {
         return;
     };
+    if let Some(rule_set) = ICMP_RULES.lookup_for_sid(&sid_buf[..sid_len]) {
+        if !rule_set.rules.is_empty() {
+            for rule in &rule_set.rules {
+                if icmp_rules::icmp_rule_matches(
+                    u32::from(rule.enabled),
+                    rule.icmp_type,
+                    rule.icmp_code,
+                    rule.cidr.as_ref(),
+                    icmp_type,
+                    icmp_code,
+                    &remote[..remote_len],
+                ) {
+                    if rule.action == icmp_rules::ICMP_RULE_ACTION_BLOCK {
+                        out.actionType = FWP_ACTION_BLOCK;
+                        out.rights &= !FWPS_RIGHT_ACTION_WRITE;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    let subject = if is_v6 {
+        icmp::is_policy_icmp_v6(icmp_type)
+    } else {
+        icmp::is_policy_icmp_v4(icmp_type)
+    };
+    if !subject {
+        return;
+    }
     let permit = ICMP_POLICIES.permit_for_sid(&sid_buf[..sid_len], &remote[..remote_len]);
     if !permit {
         out.actionType = FWP_ACTION_BLOCK;
@@ -999,6 +1142,7 @@ unsafe fn unregister_process_notify() {
 pub unsafe fn register(device: *mut c_void) -> NTSTATUS {
     unsafe {
         ICMP_POLICIES.init();
+        ICMP_RULES.init();
         PROCESS_RULES.init();
         PROCESSES.init();
     }
@@ -1032,6 +1176,8 @@ pub unsafe fn unregister() {
         PROCESSES.clear();
         let policies = ICMP_POLICIES.clear();
         drop(policies);
+        let icmp_rules = ICMP_RULES.clear();
+        drop(icmp_rules);
         let process_rules = PROCESS_RULES.clear();
         drop(process_rules);
     }

@@ -651,6 +651,14 @@ pub fn execute_with_warning(command: &HelperCommand) -> Result<Option<String>, S
                     &registry_value_rules,
                 )
                 .map_err(|e| format!("apply registry value rules: {e}"))?;
+                let icmp_rules = crate::icmp_rules::read_materialized_icmp_rules(box_dir)?;
+                crate::driver::apply_box_icmp_rules(
+                    &crate::driver::KernelDriverClient,
+                    box_id,
+                    &sid,
+                    &icmp_rules,
+                )
+                .map_err(|e| format!("apply ICMP rules: {e}"))?;
             }
             let audit_token = crate::audit::read_materialized_token(box_dir)?;
             crate::driver::apply_box_audit(

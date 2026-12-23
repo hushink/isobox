@@ -62,6 +62,7 @@ const IOCTL_SET_BOX_AUDIT: u32 = 0x0022_A020;
 const IOCTL_SET_BOX_REGISTRY_RULES: u32 = 0x0022_A024;
 const IOCTL_SET_BOX_PROCESS_RULES: u32 = 0x0022_A028;
 const IOCTL_SET_BOX_REGISTRY_VALUE_RULES: u32 = 0x0022_A02C;
+const IOCTL_SET_ICMP_RULES: u32 = 0x0022_A030;
 const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
 const DRIVER_CAPABILITY_AUDIT_QUERY: u32 = 2;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
@@ -124,6 +125,7 @@ const _: () = assert!(IOCTL_SET_BOX_AUDIT == ctl_code(0x22, 0x808, 0, 2));
 const _: () = assert!(IOCTL_SET_BOX_REGISTRY_RULES == ctl_code(0x22, 0x809, 0, 2));
 const _: () = assert!(IOCTL_SET_BOX_PROCESS_RULES == ctl_code(0x22, 0x80A, 0, 2));
 const _: () = assert!(IOCTL_SET_BOX_REGISTRY_VALUE_RULES == ctl_code(0x22, 0x80B, 0, 2));
+const _: () = assert!(IOCTL_SET_ICMP_RULES == ctl_code(0x22, 0x80C, 0, 2));
 
 const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -5053,6 +5055,7 @@ unsafe extern "C" fn dispatch_device_control(
                     IOCTL_SET_BOX_REGISTRY_RULES => handle_set_box_registry_rules(input),
                     IOCTL_SET_BOX_PROCESS_RULES => wfp::set_process_rules_from_wire(input),
                     IOCTL_SET_BOX_REGISTRY_VALUE_RULES => handle_set_box_registry_value_rules(input),
+                    IOCTL_SET_ICMP_RULES => wfp::set_icmp_rules_from_wire(input),
                     IOCTL_SET_BOX_AUDIT => handle_set_box_audit(input),
                     IOCTL_SET_ICMP_POLICY => handle_set_icmp_policy(input),
                     IOCTL_REMOVE_BOX => handle_remove_box(input),

@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod audit;
 pub mod dir_enum;
 pub mod icmp;
+pub mod icmp_rules;
 pub mod precreate;
 pub mod process_rules;
 pub mod reg_value_rules;

@@ -18,7 +18,9 @@ use windows::core::PCWSTR;
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditBatch, AuditRecord, AuditResult};
+use crate::icmp_rules::IcmpRuleSet;
 use crate::id::BoxId;
+use crate::net_rules::NetworkRuleAction;
 use crate::policy::{Mapping, MappingAccess, RegistryMapping, VirtualizationPolicy, WriteStrategy};
 use crate::process_rules::{ProcessRuleAction, ProcessRuleSet};
 use crate::registry_rules::RegistryRuleSet;
@@ -94,6 +96,12 @@ pub const IOCTL_ISOBOX_SET_BOX_REGISTRY_VALUE_RULES: u32 = ctl_code(
     METHOD_BUFFERED,
     FILE_WRITE_DATA_ACCESS,
 );
+pub const IOCTL_ISOBOX_SET_ICMP_RULES: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x80C,
+    METHOD_BUFFERED,
+    FILE_WRITE_DATA_ACCESS,
+);
 pub const IOCTL_ISOBOX_QUERY_AUDIT: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x807,
@@ -107,6 +115,7 @@ pub const IOCTL_ISOBOX_SET_BOX_AUDIT: u32 = ctl_code(
     FILE_WRITE_DATA_ACCESS,
 );
 pub const DRIVER_ICMP_PROTOCOL_VERSION: u32 = 1;
+pub const DRIVER_ICMP_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_REGISTRY_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_PROCESS_RULE_PROTOCOL_VERSION: u32 = 1;
@@ -200,6 +209,17 @@ pub trait DriverClient {
     ) -> Result<(), DriverError> {
         Err(DriverError::Unavailable(
             "registry value rules not supported by driver client".to_string(),
+        ))
+    }
+
+    fn set_icmp_rules(
+        &self,
+        _box_id: &BoxId,
+        _sid: &str,
+        _rules: &IcmpRuleSet,
+    ) -> Result<(), DriverError> {
+        Err(DriverError::Unavailable(
+            "ICMP rules not supported by driver client".to_string(),
         ))
     }
 
@@ -468,6 +488,71 @@ pub fn apply_box_registry_value_rules(
     rules: &RegistryValueRuleSet,
 ) -> Result<(), DriverError> {
     client.set_box_registry_value_rules(box_id, rules)
+}
+
+pub fn apply_box_icmp_rules(
+    client: &dyn DriverClient,
+    box_id: &BoxId,
+    sid: &str,
+    rules: &IcmpRuleSet,
+) -> Result<(), DriverError> {
+    client.set_icmp_rules(box_id, sid, rules)
+}
+
+pub fn encode_box_icmp_rules(
+    box_id: &BoxId,
+    sid: &str,
+    rules: &IcmpRuleSet,
+) -> Result<Vec<u8>, DriverError> {
+    if !valid_sid_string(sid) {
+        return Err(DriverError::Protocol(format!("invalid sid {sid:?}")));
+    }
+    if rules.rules.len() > 256 {
+        return Err(DriverError::Protocol(
+            "too many ICMP rules for driver".to_string(),
+        ));
+    }
+    let mut buf = Vec::new();
+    write_u32(&mut buf, DRIVER_ICMP_RULE_PROTOCOL_VERSION);
+    write_utf16_string(&mut buf, box_id.as_str());
+    write_utf16_string(&mut buf, sid);
+    write_u32(&mut buf, rules.rules.len() as u32);
+    for rule in &rules.rules {
+        write_u32(&mut buf, u32::from(rule.enabled));
+        write_u32(
+            &mut buf,
+            match rule.action {
+                NetworkRuleAction::Block => 0,
+                NetworkRuleAction::Allow => 1,
+            },
+        );
+        write_u32(&mut buf, rule.icmp_type.map(u32::from).unwrap_or(u32::MAX));
+        write_u32(&mut buf, rule.icmp_code.map(u32::from).unwrap_or(u32::MAX));
+        match &rule.cidr {
+            None => {
+                write_u32(&mut buf, 0);
+                write_u32(&mut buf, 0);
+                buf.extend_from_slice(&[0u8; 16]);
+            }
+            Some(cidr) => {
+                let mut addr = [0u8; 16];
+                let family = match cidr.addr() {
+                    std::net::IpAddr::V4(ip) => {
+                        addr[..4].copy_from_slice(&ip.octets());
+                        4u32
+                    }
+                    std::net::IpAddr::V6(ip) => {
+                        addr = ip.octets();
+                        6u32
+                    }
+                };
+                write_u32(&mut buf, family);
+                write_u32(&mut buf, u32::from(cidr.prefix()));
+                buf.extend_from_slice(&addr);
+            }
+        }
+    }
+    Ok(buf)
 }
 
 pub fn encode_box_registry_value_rules(
@@ -1195,6 +1280,16 @@ impl DriverClient for KernelDriverClient {
     ) -> Result<(), DriverError> {
         let payload = encode_box_registry_value_rules(box_id, rules)?;
         send_ioctl(IOCTL_ISOBOX_SET_BOX_REGISTRY_VALUE_RULES, &payload)
+    }
+
+    fn set_icmp_rules(
+        &self,
+        box_id: &BoxId,
+        sid: &str,
+        rules: &IcmpRuleSet,
+    ) -> Result<(), DriverError> {
+        let payload = encode_box_icmp_rules(box_id, sid, rules)?;
+        send_ioctl(IOCTL_ISOBOX_SET_ICMP_RULES, &payload)
     }
 
     fn set_box_audit(&self, box_id: &BoxId, token: Option<&[u8; 32]>) -> Result<(), DriverError> {

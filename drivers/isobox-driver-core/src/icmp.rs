@@ -90,7 +90,7 @@ pub fn parse_icmp_policy(buf: &[u8]) -> Option<IcmpPolicyView<'_>> {
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cidr {
     /// 4 bytes for IPv4, 16 bytes for IPv6.
     pub addr: [u8; 16],

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::icmp_rules::{IcmpRuleSet, write_rules_json as write_icmp_rules_json};
 use crate::id::BoxId;
 use crate::inbound_rules::{InboundRuleSet, write_rules_json as write_inbound_rules_json};
 use crate::layout::Layout;
@@ -293,6 +294,20 @@ pub trait RuleStore: Send + Sync {
             "registry value rules are not supported by this rule store".to_string(),
         ))
     }
+
+    fn get_icmp_rules(&self, _box_id: &BoxId) -> Result<Option<IcmpRuleSet>, MetadataStoreError> {
+        Ok(None)
+    }
+
+    fn put_icmp_rules(
+        &self,
+        _box_id: &BoxId,
+        _rules: &IcmpRuleSet,
+    ) -> Result<(), MetadataStoreError> {
+        Err(MetadataStoreError::Backend(
+            "ICMP rules are not supported by this rule store".to_string(),
+        ))
+    }
 }
 
 /// Default standalone store writing `<box_dir>/rules.json` and
@@ -336,6 +351,12 @@ impl FileRuleStore {
             .box_dir(id)
             .join("registry_value_rules.json")
     }
+
+    fn icmp_rules_path(&self, id: &BoxId) -> PathBuf {
+        Layout::new(self.root.clone())
+            .box_dir(id)
+            .join("icmp_rules.json")
+    }
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<(), MetadataStoreError> {
@@ -369,7 +390,8 @@ impl RuleStore for FileRuleStore {
         remove_file_if_exists(&self.registry_path(box_id))?;
         remove_file_if_exists(&self.process_path(box_id))?;
         remove_file_if_exists(&self.inbound_path(box_id))?;
-        remove_file_if_exists(&self.registry_values_path(box_id))
+        remove_file_if_exists(&self.registry_values_path(box_id))?;
+        remove_file_if_exists(&self.icmp_rules_path(box_id))
     }
 
     fn get_registry(
@@ -465,6 +487,27 @@ impl RuleStore for FileRuleStore {
             return remove_file_if_exists(&path);
         }
         write_registry_value_rules_json(&path, rules)?;
+        Ok(())
+    }
+
+    fn get_icmp_rules(&self, box_id: &BoxId) -> Result<Option<IcmpRuleSet>, MetadataStoreError> {
+        match fs::read_to_string(self.icmp_rules_path(box_id)) {
+            Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn put_icmp_rules(
+        &self,
+        box_id: &BoxId,
+        rules: &IcmpRuleSet,
+    ) -> Result<(), MetadataStoreError> {
+        let path = self.icmp_rules_path(box_id);
+        if rules.is_empty() {
+            return remove_file_if_exists(&path);
+        }
+        write_icmp_rules_json(&path, rules)?;
         Ok(())
     }
 }

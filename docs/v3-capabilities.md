@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络出站/入站规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -92,12 +92,17 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 权重语义：基础 `NetworkPolicy` block=1、permit=10；`AllowList` 模式默认出站阻断=15、规则允许=20、规则显式阻断=30，因此显式阻断优先于规则允许和基础允许，规则允许可覆盖基础阻断；`Extend` 模式不添加默认阻断，仅叠加显式规则；
   - 新增 `NetworkRuleStore` 抽象、默认 `FileNetworkRuleStore`（`<box_dir>/network_rules.json`）以及 `Isobox::with_network_rule_store` / `with_rule_and_network_stores`、`box_network_rules` / `set_box_network_rules`；规则在 `start_session` 冻结，并在基础网络策略下发后通过 helper 独立 `--network-rules` 模式（`NetworkRulesRequest`）应用到 WFP；基础 `ApplyNetworkPolicy` 与 `DeleteBox` 会同步清理该盒的显式规则过滤器（独立 display name `<box_id>#network-rules`）；
   - `netplan::plan_network_rule_filters` 将端口/协议/CIDR/解析后的域名 IP 编译为 WFP 条件（协议、远端端口、地址掩码、账户 SID）；helper 在提权下解析精确域名并写入过滤器，失败时回滚本次新增并返回错误；
-  - 尚未实现：出站端口范围、通配域名、进程作用域、Inbound 高级规则（显式入站规则基础见下）、ICMP 高级规则、透明强制代理（本地 SOCKS5 与 fail-closed 直连阻断基础见 V3-32）、DNS 防泄漏（端口/IP 级基础见 V3-32）、连接/吞吐遥测、网络规则审计事件与真实提权 WFP/VM 运行验证；域名在应用规则时静态解析为 IP，DNS 变化需重新启动会话应用。
+  - 尚未实现：出站端口范围、通配域名、进程作用域、Inbound 高级规则（显式入站规则基础见下）、ICMP 高级规则（显式类型/码/远端规则基础见下）、透明强制代理（本地 SOCKS5 与 fail-closed 直连阻断基础见 V3-32）、DNS 防泄漏（端口/IP 级基础见 V3-32）、连接/吞吐遥测、网络规则审计事件与真实提权 WFP/VM 运行验证；域名在应用规则时静态解析为 IP，DNS 变化需重新启动会话应用。
 - **V3-31（基础，显式入站网络规则与端口范围）**：已实现显式入站规则、协议条件与本地端口闭区间：
   - 新增 `InboundRuleSet` / `InboundRule`（`enabled`、`action` 复用 `NetworkRuleAction`、`protocol` 复用 `NetworkProtocol`、`port`/`port_end` 表示本地监听端口或闭区间、可选远端 `cidr`）；最多 128 条，校验端口非 0、范围端点合法且 `port_end` 依赖 `port`；
   - `netplan::plan_inbound_rule_filters` 生成 ALE_AUTH_RECV_ACCEPT 过滤规则；显式允许权重 20 覆盖基础入站阻断（1），显式阻断权重 30 覆盖基础入站允许（10）与显式允许；`FilterRule` 新增 `local_port_range`，helper `add_wfp_filter` 支持 `FWPM_CONDITION_IP_LOCAL_PORT` 等值及 `FWP_MATCH_RANGE` 闭区间条件；
   - `RuleStore` 增加默认 `get_inbound`/`put_inbound`（兼容现有存储），`FileRuleStore` 持久化 `<box_dir>/inbound_rules.json`；新增 `Isobox::box_inbound_rules` / `set_box_inbound_rules`；helper 新增独立 `--inbound-rules` 模式与 `InboundRulesRequest`，`start_session` 冻结并下发，基础策略/`DeleteBox` 清理 `<box_id>#inbound-rules` 过滤器，失败回滚本次新增；
   - 尚未实现：入站进程作用域与域名、多段/非连续端口集合、ICMP 入站类型码规则以及真实提权 WFP/VM 运行验证；出站 `NetworkRule` 因兼容性约束仍仅支持单端口。
+- **V3-31（基础，显式 ICMP 类型/码/远端规则）**：已实现按盒显式 ICMP/ICMPv6 类型、码与远端 CIDR 规则：
+  - 新增 `IcmpRuleSet` / `IcmpRule`（`enabled`、`action` 复用 `NetworkRuleAction`、可选 `icmp_type` / `icmp_code`、可选远端 `cidr`）与 serde JSON 契约；`icmp_code` 需要 `icmp_type`，最多 256 条；`RuleStore` 增加默认 `get_icmp_rules`/`put_icmp_rules`（兼容现有存储），`FileRuleStore` 持久化 `<box_dir>/icmp_rules.json`，新增 `Isobox::box_icmp_rules` / `set_box_icmp_rules`；
+  - 会话启动要求 `virtualization.files = true` + `virtualize`，物化 `icmp_rules.json`；helper 在 `ApplyVirtualizationPolicy` 中通过新 IOCTL `0x0022A030` 下发（wire version 1：box_id、SID、规则数及每条 enabled/action/type or `u32::MAX`/code or `u32::MAX`/family/prefix/16 字节地址），无效 SID、规则超限或编码非法时拒绝；
+  - 驱动 WFP callout 维护按 SID 的显式规则表，在外发 Transport V4/V6 分类中按规则顺序匹配类型（字段 4）、码（字段 5）、远端地址与启用状态；命中 allow 放行、命中 block 阻断，未命中或无显式规则时回退既有基础 `ICMP_POLICIES`（含既有 echo 主题判定）；`REMOVE_BOX` 与卸载清理规则表；
+  - 尚未实现：ICMP 入站规则、类型段/码段范围、规则命中审计与持久化、驱动能力位宣告以及真实提权 WFP/VM 运行验证；显式规则下发依赖 helper 应用文件虚拟化策略。
 - **V3-32（基础，DNS 管控）**：已实现按盒 DNS 出站管控（明文 DNS 与可选 DoT）：
   - 新增 `DnsPolicy` / `DnsPolicyMode`（`allow-all`/`deny-all`/`allow-list`）、`servers`（最多 32 个，拒绝未指定/多播/广播地址）、`block_dot` 与校验/serde JSON；新增 `DnsPolicyStore` 抽象、默认 `FileDnsPolicyStore`（`<box_dir>/dns_policy.json`），`Isobox::with_dns_policy_store` 可注入存储，`box_dns_policy` / `set_box_dns_policy` 读写策略；
   - `netplan::plan_dns_policy_filters` 生成 WFP 过滤规则：`allow-list`/`deny-all` 阻断 TCP/UDP 53，`block_dot` 时阻断 TCP 853；`allow-list` 按服务器 IP 放行 TCP/UDP 53 及可选 TCP 853。权重位于普通网络规则允许之上、显式网络规则阻断之下，保证 DNS 锁定生效且显式阻断仍优先；

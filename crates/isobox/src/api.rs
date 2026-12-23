@@ -14,6 +14,7 @@ use crate::cleanup::{CleanupPolicy, CleanupPolicyStore, FileCleanupPolicyStore};
 use crate::dns_policy::{DnsPolicy, DnsPolicyError, DnsPolicyStore, FileDnsPolicyStore};
 use crate::event::{Event, EventHub, EventKind};
 use crate::helper::{HelperClient, HelperCommand, HelperError, ProcessAction};
+use crate::icmp_rules::{IcmpRuleError, IcmpRuleSet};
 use crate::id::BoxId;
 use crate::inbound_rules::{InboundRuleError, InboundRuleSet};
 use crate::layout::Layout;
@@ -548,6 +549,18 @@ impl Isobox {
         self.store.get(id)?;
         rules.validate().map_err(IsoboxError::NetworkRules)?;
         self.network_rule_store.put(id, rules)?;
+        Ok(())
+    }
+
+    pub fn box_icmp_rules(&self, id: &BoxId) -> Result<IcmpRuleSet, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.rule_store.get_icmp_rules(id)?.unwrap_or_default())
+    }
+
+    pub fn set_box_icmp_rules(&self, id: &BoxId, rules: &IcmpRuleSet) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        rules.validate().map_err(IsoboxError::IcmpRules)?;
+        self.rule_store.put_icmp_rules(id, rules)?;
         Ok(())
     }
 
@@ -1283,6 +1296,17 @@ impl Isobox {
                 RegistryValueRuleError::UnsupportedPolicy,
             ));
         }
+        let icmp_rules = self
+            .rule_store
+            .get_icmp_rules(id)?
+            .unwrap_or_default();
+        icmp_rules.validate().map_err(IsoboxError::IcmpRules)?;
+        if !icmp_rules.is_empty()
+            && (!policy.virtualization.files
+                || policy.virtualization.strategy != WriteStrategy::Virtualize)
+        {
+            return Err(IsoboxError::IcmpRules(IcmpRuleError::UnsupportedPolicy));
+        }
         if !process_rules.is_empty()
             && (!policy.virtualization.files
                 || policy.virtualization.strategy != WriteStrategy::Virtualize)
@@ -1310,6 +1334,8 @@ impl Isobox {
             .map_err(IsoboxError::ProcessRules)?;
         crate::registry_value_rules::materialize_for_helper(&layout.box_dir(id), &registry_value_rules)
             .map_err(IsoboxError::RegistryValueRules)?;
+        crate::icmp_rules::materialize_for_helper(&layout.box_dir(id), &icmp_rules)
+            .map_err(IsoboxError::IcmpRules)?;
         crate::audit::materialize_for_helper(&layout.box_dir(id))?;
 
         let blob = self
@@ -1669,6 +1695,7 @@ pub enum IsoboxError {
     ProcessRules(ProcessRuleError),
     NetworkRules(NetworkRuleError),
     InboundRules(InboundRuleError),
+    IcmpRules(IcmpRuleError),
     DnsPolicy(DnsPolicyError),
     ProxyPolicy(ProxyPolicyError),
     Proxy(ProxyError),
@@ -1701,6 +1728,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::ProcessRules(e) => write!(f, "{e}"),
             IsoboxError::NetworkRules(e) => write!(f, "{e}"),
             IsoboxError::InboundRules(e) => write!(f, "{e}"),
+            IsoboxError::IcmpRules(e) => write!(f, "{e}"),
             IsoboxError::DnsPolicy(e) => write!(f, "{e}"),
             IsoboxError::ProxyPolicy(e) => write!(f, "{e}"),
             IsoboxError::Proxy(e) => write!(f, "{e}"),
@@ -1804,6 +1832,12 @@ impl From<NetworkRuleError> for IsoboxError {
 impl From<InboundRuleError> for IsoboxError {
     fn from(e: InboundRuleError) -> Self {
         IsoboxError::InboundRules(e)
+    }
+}
+
+impl From<IcmpRuleError> for IsoboxError {
+    fn from(e: IcmpRuleError) -> Self {
+        IsoboxError::IcmpRules(e)
     }
 }
 

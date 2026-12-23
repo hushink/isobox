@@ -12,6 +12,7 @@ pub mod elevated_helper;
 pub mod event;
 pub mod helper;
 pub mod helper_ops;
+pub mod icmp_rules;
 pub mod id;
 pub mod inbound_rules;
 pub mod layout;
@@ -41,6 +42,7 @@ pub use dns_policy::{
 };
 pub use event::{Event, EventHub, EventKind};
 pub use id::{BoxId, IdError};
+pub use icmp_rules::{IcmpRule, IcmpRuleError, IcmpRuleSet};
 pub use inbound_rules::{InboundRule, InboundRuleError, InboundRuleSet};
 pub use layout::{Layout, SnapshotNameError};
 pub use mapping::{MappingError, effective_mappings, validate_host_path, validate_mappings};
