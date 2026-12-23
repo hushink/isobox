@@ -90,6 +90,43 @@ pub fn parse_box_value_rules(buf: &[u8]) -> Option<BoxValueRulesView<'_>> {
     })
 }
 
+pub const DEFAULT_VALUE_NAME: &str = "(Default)";
+
+fn fold(unit: u16) -> u16 {
+    if (b'a' as u16..=b'z' as u16).contains(&unit) {
+        unit - (b'a' as u16) + (b'A' as u16)
+    } else {
+        unit
+    }
+}
+
+fn is_default_pattern(pattern: &[u16]) -> bool {
+    const LIT: &[u8] = b"(Default)";
+    pattern.len() == LIT.len()
+        && pattern
+            .iter()
+            .zip(LIT)
+            .all(|(&unit, &byte)| fold(unit) == fold(u16::from(byte)))
+}
+
+pub fn value_name_matches(pattern: &[u16], value: &[u16]) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if is_default_pattern(pattern) {
+        return value.is_empty();
+    }
+    glob_match(pattern, value)
+}
+
+pub fn value_hidden_from_enum(action: u32, is_virtual: bool) -> bool {
+    match action {
+        VALUE_RULE_ACTION_BLOCK => true,
+        VALUE_RULE_ACTION_ISOLATE => !is_virtual,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn value_rule_matches(
     enabled: u32,
@@ -112,6 +149,5 @@ pub fn value_rule_matches(
         path,
         process_name,
         access_mask,
-    ) && !value_pattern.is_empty()
-        && glob_match(value_pattern, value)
+    ) && value_name_matches(value_pattern, value)
 }

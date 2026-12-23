@@ -1170,10 +1170,14 @@ unsafe fn ensure_value_tombstone(path: &[u16], name: &[u16]) -> Result<(), NTSTA
 }
 
 fn value_audit_path(key: &[u16], value: &[u16]) -> Vec<u16> {
-    let mut path = Vec::with_capacity(key.len() + 1 + value.len());
+    let mut path = Vec::with_capacity(key.len() + 1 + value.len().max(9));
     path.extend_from_slice(key);
     path.push(b'\\' as u16);
-    path.extend_from_slice(value);
+    if value.is_empty() {
+        path.extend("(Default)".encode_utf16());
+    } else {
+        path.extend_from_slice(value);
+    }
     path
 }
 
@@ -1218,6 +1222,33 @@ fn evaluate_value_rule(
         }
     }
     None
+}
+
+fn value_hidden_by_rules(ctx: &RegObjectCtx, value_name: &[u16], is_virtual: bool) -> bool {
+    let Some(rule_set) = REG_VALUE_RULES.lookup(&ctx.box_id) else {
+        return false;
+    };
+    if rule_set.is_empty() {
+        return false;
+    }
+    let process = unsafe { super::current_process_image_name() };
+    for rule in rule_set.iter() {
+        if reg_value_rules::value_rule_matches(
+            u32::from(rule.enabled),
+            rule.action,
+            rule.access,
+            &rule.process,
+            &rule.path,
+            &rule.value,
+            &ctx.host_dos,
+            value_name,
+            &process,
+            rules::RULE_ACCESS_READ,
+        ) {
+            return reg_value_rules::value_hidden_from_enum(rule.action, is_virtual);
+        }
+    }
+    false
 }
 
 fn record_value_rule_hit(ctx: &RegObjectCtx, hit: &ValueRuleHit, result: u32, access_mask: u32) {
@@ -1358,6 +1389,7 @@ unsafe fn reg_pre_enumerate_value(argument2: PVOID) -> NTSTATUS {
             }
         }
     }
+    merged.retain(|(is_virtual, name)| !value_hidden_by_rules(ctx, name, *is_virtual));
     let index = info.Index as usize;
     let Some((is_virtual, name)) = merged.get(index) else {
         return STATUS_NO_MORE_ENTRIES;

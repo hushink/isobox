@@ -138,6 +138,9 @@ fn normalize_value(raw: &str) -> Result<String, RegistryValueRuleError> {
         ));
     }
     let value = raw.trim();
+    if value.eq_ignore_ascii_case("(default)") {
+        return Ok("(Default)".to_string());
+    }
     if value.is_empty()
         || value.chars().count() > MAX_VALUE_CHARS
         || value == "."
