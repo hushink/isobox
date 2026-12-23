@@ -9,6 +9,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audit::AuditError;
+use crate::audit_log::{
+    AuditLogError, AuditLogPage, AuditLogQuery, AuditLogRecord, AuditLogStore, AuditSummary,
+    AuditSyncOutcome, AuditTimelineBucket, FileAuditLogStore, AUDIT_LOG_MAX_LIMIT,
+    AUDIT_SYNC_MAX_BATCHES,
+};
+use crate::driver::DriverClient;
 use crate::box_lock::{BoxLock, BoxLockError};
 use crate::cleanup::{CleanupPolicy, CleanupPolicyStore, FileCleanupPolicyStore};
 use crate::dns_policy::{DnsPolicy, DnsPolicyError, DnsPolicyStore, FileDnsPolicyStore};
@@ -140,6 +146,8 @@ pub struct Isobox {
     proxy_policy_store: Arc<dyn ProxyPolicyStore>,
     cleanup_policy_store: Arc<dyn CleanupPolicyStore>,
     snapshot_policy_store: Arc<dyn SnapshotPolicyStore>,
+    audit_log_store: Arc<dyn AuditLogStore>,
+    driver: Arc<dyn DriverClient + Send + Sync>,
     session_control: Mutex<()>,
     next_session_id: AtomicU64,
 }
@@ -420,6 +428,7 @@ impl Isobox {
         cleanup_policy_store: Arc<dyn CleanupPolicyStore>,
         snapshot_policy_store: Arc<dyn SnapshotPolicyStore>,
     ) -> Self {
+        let audit_log_store = Arc::new(FileAuditLogStore::new(root.clone()));
         Isobox {
             store: Store::new(root),
             hub: Arc::new(EventHub::new()),
@@ -433,9 +442,24 @@ impl Isobox {
             proxy_policy_store,
             cleanup_policy_store,
             snapshot_policy_store,
+            audit_log_store,
+            driver: Arc::new(crate::driver::KernelDriverClient),
             session_control: Mutex::new(()),
             next_session_id: AtomicU64::new(0),
         }
+    }
+
+    /// Override the kernel driver client used for audit/status queries (tests
+    /// and custom transports).
+    pub fn with_driver_client(mut self, driver: Arc<dyn DriverClient + Send + Sync>) -> Self {
+        self.driver = driver;
+        self
+    }
+
+    /// Override durable audit log persistence.
+    pub fn with_audit_log_store(mut self, audit_log_store: Arc<dyn AuditLogStore>) -> Self {
+        self.audit_log_store = audit_log_store;
+        self
     }
 
     pub fn store(&self) -> &Store {
@@ -1037,7 +1061,7 @@ impl Isobox {
     /// Query the driver's read-only status device without triggering UAC.
     /// Returns `DriverError::Unavailable` when the driver is not loaded.
     pub fn driver_status(&self) -> Result<crate::driver::DriverStatus, crate::driver::DriverError> {
-        crate::driver::query_driver_status(&crate::driver::KernelDriverClient)
+        crate::driver::query_driver_status(self.driver.as_ref())
     }
 
     /// Query file-rule audit records collected by the kernel driver after
@@ -1054,7 +1078,7 @@ impl Isobox {
         let token = crate::audit::read_token(&box_dir)?
             .ok_or_else(|| AuditError::NotConfigured(id.clone()))?;
         Ok(crate::driver::query_box_audit(
-            &crate::driver::KernelDriverClient,
+            self.driver.as_ref(),
             id,
             &token,
             after_seq,
@@ -1073,11 +1097,198 @@ impl Isobox {
         let token = crate::audit::read_token(&box_dir)?
             .ok_or_else(|| AuditError::NotConfigured(id.clone()))?;
         Ok(crate::driver::query_box_audit_details(
-            &crate::driver::KernelDriverClient,
+            self.driver.as_ref(),
             id,
             &token,
             after_seq,
         )?)
+    }
+
+    /// Pull new kernel audit detail records into the durable audit log store
+    /// and advance its cursor. Covers at most `AUDIT_SYNC_MAX_BATCHES` batches
+    /// per call; check `has_more` to continue.
+    pub fn sync_audit(&self, id: &BoxId) -> Result<AuditSyncOutcome, IsoboxError> {
+        self.store.get(id)?;
+        let box_dir = self.store.layout().box_dir(id);
+        let token = crate::audit::read_token(&box_dir)?
+            .ok_or_else(|| AuditError::NotConfigured(id.clone()))?;
+        let mut cursor = self.audit_log_store.last_seq(id)?;
+        let mut outcome = AuditSyncOutcome {
+            fetched: 0,
+            stored: 0,
+            last_seq: cursor,
+            batches: 0,
+            has_more: false,
+        };
+        for _ in 0..AUDIT_SYNC_MAX_BATCHES {
+            let batch = self.driver.query_audit_details(
+                id,
+                &token,
+                cursor,
+                crate::audit::AUDIT_QUERY_LIMIT,
+            )?;
+            outcome.batches = outcome.batches.saturating_add(1);
+            let crate::audit::AuditDetailBatch {
+                records: raw_records,
+                next_seq,
+                has_more,
+                ..
+            } = batch;
+            let records: Vec<AuditLogRecord> = raw_records
+                .into_iter()
+                .map(|record| AuditLogRecord {
+                    box_id: id.clone(),
+                    seq: record.seq,
+                    timestamp_ms: record.timestamp_ms,
+                    pid: record.pid,
+                    process: record.process,
+                    path: record.path,
+                    access: record.access,
+                    result: record.result,
+                    rule_index: record.rule_index,
+                    rule_id: record.rule_id,
+                    redirect: record.redirect,
+                })
+                .collect();
+            if !records.is_empty() {
+                self.audit_log_store.append(id, &records)?;
+                outcome.fetched = outcome.fetched.saturating_add(records.len() as u32);
+                outcome.stored = outcome.stored.saturating_add(records.len() as u32);
+            }
+            let max_record_seq = records.iter().map(|record| record.seq).max().unwrap_or(0);
+            let new_cursor = next_seq.max(max_record_seq).max(cursor);
+            if new_cursor > cursor {
+                cursor = new_cursor;
+                self.audit_log_store.set_last_seq(id, cursor)?;
+            }
+            outcome.last_seq = cursor;
+            if !has_more {
+                outcome.has_more = false;
+                return Ok(outcome);
+            }
+            outcome.has_more = true;
+        }
+        Ok(outcome)
+    }
+
+    pub fn query_audit_log(
+        &self,
+        id: &BoxId,
+        query: &AuditLogQuery,
+    ) -> Result<AuditLogPage, IsoboxError> {
+        self.store.get(id)?;
+        query.validate()?;
+        Ok(self.audit_log_store.query(id, query)?)
+    }
+
+    pub fn audit_summary(
+        &self,
+        id: &BoxId,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+    ) -> Result<AuditSummary, IsoboxError> {
+        self.store.get(id)?;
+        crate::audit_log::validate_range(from_ms, to_ms)?;
+        let records = self.collect_audit_records(id, from_ms, to_ms)?;
+        let mut summary = AuditSummary {
+            total: 0,
+            allowed: 0,
+            blocked: 0,
+            isolated: 0,
+            rule_hits: 0,
+        };
+        for record in &records {
+            summary.total = summary.total.saturating_add(1);
+            match record.result {
+                crate::audit::AuditResult::Allowed => {
+                    summary.allowed = summary.allowed.saturating_add(1)
+                }
+                crate::audit::AuditResult::Blocked => {
+                    summary.blocked = summary.blocked.saturating_add(1)
+                }
+                crate::audit::AuditResult::Isolated => {
+                    summary.isolated = summary.isolated.saturating_add(1)
+                }
+            }
+            if record.rule_index.is_some() {
+                summary.rule_hits = summary.rule_hits.saturating_add(1);
+            }
+        }
+        Ok(summary)
+    }
+
+    pub fn audit_timeline(
+        &self,
+        id: &BoxId,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+        bucket_ms: u64,
+    ) -> Result<Vec<AuditTimelineBucket>, IsoboxError> {
+        self.store.get(id)?;
+        crate::audit_log::validate_range(from_ms, to_ms)?;
+        if bucket_ms == 0 {
+            return Err(AuditLogError::InvalidQuery(
+                "bucket_ms must be >= 1".to_string(),
+            )
+            .into());
+        }
+        let records = self.collect_audit_records(id, from_ms, to_ms)?;
+        let mut buckets: std::collections::BTreeMap<u64, AuditTimelineBucket> =
+            std::collections::BTreeMap::new();
+        for record in &records {
+            let start_ms = (record.timestamp_ms / bucket_ms) * bucket_ms;
+            let bucket = buckets.entry(start_ms).or_insert(AuditTimelineBucket {
+                start_ms,
+                allowed: 0,
+                blocked: 0,
+                isolated: 0,
+            });
+            match record.result {
+                crate::audit::AuditResult::Allowed => {
+                    bucket.allowed = bucket.allowed.saturating_add(1)
+                }
+                crate::audit::AuditResult::Blocked => {
+                    bucket.blocked = bucket.blocked.saturating_add(1)
+                }
+                crate::audit::AuditResult::Isolated => {
+                    bucket.isolated = bucket.isolated.saturating_add(1)
+                }
+            }
+        }
+        Ok(buckets.into_values().collect())
+    }
+
+    fn collect_audit_records(
+        &self,
+        id: &BoxId,
+        from_ms: Option<u64>,
+        to_ms: Option<u64>,
+    ) -> Result<Vec<AuditLogRecord>, IsoboxError> {
+        let mut records = Vec::new();
+        let mut after_seq = None;
+        loop {
+            let query = AuditLogQuery {
+                after_seq,
+                from_ms,
+                to_ms,
+                limit: AUDIT_LOG_MAX_LIMIT,
+                ..Default::default()
+            };
+            let page = self.audit_log_store.query(id, &query)?;
+            let last_seq = page.records.last().map(|record| record.seq);
+            records.extend(page.records);
+            if !page.has_more {
+                break;
+            }
+            let Some(last_seq) = last_seq else {
+                break;
+            };
+            if Some(last_seq) == after_seq {
+                break;
+            }
+            after_seq = Some(last_seq);
+        }
+        Ok(records)
     }
 
     pub fn create_box(
@@ -1181,6 +1392,7 @@ impl Isobox {
         self.proxy_policy_store.remove_box(id)?;
         self.cleanup_policy_store.remove_box(id)?;
         self.snapshot_policy_store.remove_box(id)?;
+        self.audit_log_store.remove_box(id)?;
         self.hub
             .publish(EventKind::BoxDeleted { box_id: id.clone() });
         Ok(())
@@ -2108,6 +2320,7 @@ pub enum IsoboxError {
     Proxy(ProxyError),
     Signature(SignatureError),
     Audit(AuditError),
+    AuditLog(AuditLogError),
     SnapshotPolicy(SnapshotPolicyError),
     Storage(StorageError),
     Persistence(SnapshotMetaError),
@@ -2143,6 +2356,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Proxy(e) => write!(f, "{e}"),
             IsoboxError::Signature(e) => write!(f, "{e}"),
             IsoboxError::Audit(e) => write!(f, "{e}"),
+            IsoboxError::AuditLog(e) => write!(f, "{e}"),
             IsoboxError::SnapshotPolicy(e) => write!(f, "{e}"),
             IsoboxError::Storage(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
@@ -2291,6 +2505,12 @@ impl From<SignatureError> for IsoboxError {
 impl From<AuditError> for IsoboxError {
     fn from(e: AuditError) -> Self {
         IsoboxError::Audit(e)
+    }
+}
+
+impl From<AuditLogError> for IsoboxError {
+    fn from(e: AuditLogError) -> Self {
+        IsoboxError::AuditLog(e)
     }
 }
 
