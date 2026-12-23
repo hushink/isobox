@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络出站/入站规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络出站/入站规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -70,7 +70,11 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 内核在 pre-create 阶段对目标路径与进程映像名评估规则：`block` 拒绝访问，`isolate` 在盒目录/profile 外强制文件写入/删除进入虚拟层，`allow` 在盒目录/profile 外放行直接写宿主；盒目录内部与系统关键路径保护优先；文件重命名目标路径与硬链接目标路径也按写访问评估规则（`block` 拒绝并审计，`isolate` 强制虚拟目标，`allow` 记录审计），避免通过重命名/硬链接绕过 pre-create 规则；
   - 新增注册表规则：`RegistryRuleSet` / `RegistryRule`（复用 `RuleAction`/`RuleAccess`），路径根别名规范化为 `HKLM`/`HKCU`/`HKU`（`HKCR` 展开为 `HKLM\Software\Classes`），拒绝控制字符、空段与 `.`/`..`；`RuleStore` 增加默认 `get_registry`/`put_registry`（旧文件存储默认无注册表规则，`put_registry` 明确报错），`FileRuleStore` 持久化 `<box_dir>/registry_rules.json`；新增 `Isobox::box_registry_rules` / `set_box_registry_rules`，会话启动要求同样 `files=true` + `virtualize`，物化 `registry_rules.json` 缓存并通过新 IOCTL `0x0022A024` 下发；驱动维护独立 `REG_RULES` 表并在 `REMOVE_BOX`/卸载清理；
   - 驱动在注册表 key pre-create/open 阶段按顺序评估 `block`/`isolate`/`allow`：`block` 返回 `STATUS_ACCESS_DENIED`，`isolate` 对 HKLM/HKCR 写入/删除强制进入虚拟注册表，`allow` 对匹配键强制 Host 直通；HKCU 自有 hive 与根键/系统关键路由保护优先；注册表规则命中同样写入 V3-27 审计 ring（path 为规范化注册表路径）；
-  - 尚未实现：规则 ID/作用域/模板来源/规则包导入导出/模拟器、`ask` 动作、剪贴板规则类别、注册表值级细粒度规则与完整 VM 运行时验证（文件/注册表规则命中审计见 V3-27 基础，进程创建规则见 V3-23 进程规则执行）。
+  - 尚未实现：规则 ID/作用域/模板来源/规则包导入导出/模拟器、`ask` 动作、剪贴板规则类别与完整 VM 运行时验证（文件/注册表规则命中审计见 V3-27 基础，进程创建规则见 V3-23 进程规则执行，注册表值级规则见下）。
+- **V3-23（基础，注册表值级规则）**：已实现按盒注册表值级规则模型、存储、协议与驱动执行：
+  - 新增 `RegistryValueRuleSet` / `RegistryValueRule`（复用 `RuleAction`/`RuleAccess`，`path` 规范化根别名，`value` 为大小写不敏感值名 glob，可选 `process`）；最多 1024 条，拒绝控制字符、分隔符、冒号、空值与 `.`/`..`；`RuleStore` 增加默认 `get_registry_values`/`put_registry_values`，`FileRuleStore` 持久化 `<box_dir>/registry_value_rules.json`；新增 `Isobox::box_registry_value_rules` / `set_box_registry_value_rules`，会话启动要求文件虚拟化并物化缓存；
+  - helper 在 `ApplyVirtualizationPolicy` 中读取物化规则并通过新 IOCTL `0x0022A02C` 下发；驱动维护 `REG_VALUE_RULES` 表，在注册表回调的 query/set/delete/query-multiple value 阶段按 `key\value`、进程名、访问掩码顺序评估：`block` 返回 `STATUS_ACCESS_DENIED`，`isolate` 在读取时禁止宿主回退并维持虚拟写入/删除，`allow` 保持正常虚拟化语义；规则命中写入 V3-27 审计 ring（path 为 `key\value`，access 为 `read`/`write`/`delete`，`rule_index` 为规则索引）；`REMOVE_BOX` 与卸载清理规则表；
+  - 尚未实现：无 `RegObjectCtx` 的宿主直通/自有 hive 句柄上的值规则、默认值 `(Default)` 匹配、枚举值隐藏/过滤、完整 VM 下值规则运行验证；进程名沿用驱动短映像名匹配。
 - **V3-23（基础，进程规则执行）**：已实现按盒进程创建阻断/允许规则：
   - 新增 `ProcessRuleSet` / `ProcessRule` / `ProcessRuleAction`（`block`/`allow`）与 serde JSON 契约；规则按声明顺序匹配，`image` 为可执行文件名大小写不敏感 glob（`*`/`?`），最多 1024 条，拒绝路径分隔符、冒号、控制字符与空名称；`RuleStore` 增加默认 `get_process`/`put_process`（兼容现有存储），`FileRuleStore` 持久化 `<box_dir>/process_rules.json`，新增 `Isobox::box_process_rules` / `set_box_process_rules`；
   - 会话启动要求 `virtualization.files = true` + `virtualize`，物化 `process_rules.json`；helper 在 `ApplyVirtualizationPolicy` 中通过新 IOCTL `0x0022A028` 下发（wire 携带 box_id、SID 与规则）；驱动维护按 SID 的进程规则表，在 `PsSetCreateProcessNotifyRoutineEx` 创建回调中提取映像名并顺序评估：`block` 设置 `CreationStatus = STATUS_ACCESS_DENIED` 阻止创建，`allow` 放行并停止匹配，无命中默认放行；配置了规则但映像名不可获取时 fail-closed 拒绝；规则命中（允许或阻断）写入 V3-27 审计 ring（`access=any`、`rule_index` 为规则索引、`path` 为映像路径、`process` 为映像名）；`REMOVE_BOX` 与驱动卸载清理规则表；

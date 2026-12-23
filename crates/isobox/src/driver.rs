@@ -22,6 +22,7 @@ use crate::id::BoxId;
 use crate::policy::{Mapping, MappingAccess, RegistryMapping, VirtualizationPolicy, WriteStrategy};
 use crate::process_rules::{ProcessRuleAction, ProcessRuleSet};
 use crate::registry_rules::RegistryRuleSet;
+use crate::registry_value_rules::RegistryValueRuleSet;
 use crate::rules::{RuleAccess, RuleAction, RuleSet};
 
 pub const DRIVER_PROTOCOL_VERSION: u32 = 2;
@@ -87,6 +88,12 @@ pub const IOCTL_ISOBOX_SET_BOX_PROCESS_RULES: u32 = ctl_code(
     METHOD_BUFFERED,
     FILE_WRITE_DATA_ACCESS,
 );
+pub const IOCTL_ISOBOX_SET_BOX_REGISTRY_VALUE_RULES: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x80B,
+    METHOD_BUFFERED,
+    FILE_WRITE_DATA_ACCESS,
+);
 pub const IOCTL_ISOBOX_QUERY_AUDIT: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x807,
@@ -103,6 +110,7 @@ pub const DRIVER_ICMP_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_REGISTRY_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_PROCESS_RULE_PROTOCOL_VERSION: u32 = 1;
+pub const DRIVER_REGISTRY_VALUE_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_AUDIT_PROTOCOL_VERSION: u32 = 1;
 const AUDIT_MAX_RECORDS_PER_QUERY: u32 = 256;
 const MAX_ICMP_CIDRS: usize = 4096;
@@ -182,6 +190,16 @@ pub trait DriverClient {
     ) -> Result<(), DriverError> {
         Err(DriverError::Unavailable(
             "process rules not supported by driver client".to_string(),
+        ))
+    }
+
+    fn set_box_registry_value_rules(
+        &self,
+        _box_id: &BoxId,
+        _rules: &RegistryValueRuleSet,
+    ) -> Result<(), DriverError> {
+        Err(DriverError::Unavailable(
+            "registry value rules not supported by driver client".to_string(),
         ))
     }
 
@@ -442,6 +460,53 @@ pub fn apply_box_process_rules(
     rules: &ProcessRuleSet,
 ) -> Result<(), DriverError> {
     client.set_box_process_rules(box_id, sid, rules)
+}
+
+pub fn apply_box_registry_value_rules(
+    client: &dyn DriverClient,
+    box_id: &BoxId,
+    rules: &RegistryValueRuleSet,
+) -> Result<(), DriverError> {
+    client.set_box_registry_value_rules(box_id, rules)
+}
+
+pub fn encode_box_registry_value_rules(
+    box_id: &BoxId,
+    rules: &RegistryValueRuleSet,
+) -> Result<Vec<u8>, DriverError> {
+    if rules.rules.len() > 1024 {
+        return Err(DriverError::Protocol(
+            "too many registry value rules for driver".to_string(),
+        ));
+    }
+    let mut buf = Vec::new();
+    write_u32(&mut buf, DRIVER_REGISTRY_VALUE_RULE_PROTOCOL_VERSION);
+    write_utf16_string(&mut buf, box_id.as_str());
+    write_u32(&mut buf, rules.rules.len() as u32);
+    for rule in &rules.rules {
+        write_u32(&mut buf, u32::from(rule.enabled));
+        write_u32(
+            &mut buf,
+            match rule.action {
+                RuleAction::Block => 0,
+                RuleAction::Isolate => 1,
+                RuleAction::Allow => 2,
+            },
+        );
+        write_u32(
+            &mut buf,
+            match rule.access {
+                RuleAccess::Read => 1,
+                RuleAccess::Write => 2,
+                RuleAccess::Delete => 4,
+                RuleAccess::Any => 7,
+            },
+        );
+        write_utf16_string(&mut buf, rule.process.as_deref().unwrap_or("*"));
+        write_utf16_string(&mut buf, &rule.path);
+        write_utf16_string(&mut buf, &rule.value);
+    }
+    Ok(buf)
 }
 
 pub fn encode_box_process_rules(
@@ -1121,6 +1186,15 @@ impl DriverClient for KernelDriverClient {
     ) -> Result<(), DriverError> {
         let payload = encode_box_process_rules(box_id, sid, rules)?;
         send_ioctl(IOCTL_ISOBOX_SET_BOX_PROCESS_RULES, &payload)
+    }
+
+    fn set_box_registry_value_rules(
+        &self,
+        box_id: &BoxId,
+        rules: &RegistryValueRuleSet,
+    ) -> Result<(), DriverError> {
+        let payload = encode_box_registry_value_rules(box_id, rules)?;
+        send_ioctl(IOCTL_ISOBOX_SET_BOX_REGISTRY_VALUE_RULES, &payload)
     }
 
     fn set_box_audit(&self, box_id: &BoxId, token: Option<&[u8; 32]>) -> Result<(), DriverError> {

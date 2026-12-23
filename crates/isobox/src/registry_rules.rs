@@ -120,7 +120,7 @@ impl RegistryRuleSet {
     }
 }
 
-fn normalize_registry_path(raw: &str) -> Result<String, RegistryRuleError> {
+pub(crate) fn normalize_registry_path(raw: &str) -> Result<String, RegistryRuleError> {
     if raw.chars().any(|c| c.is_control()) {
         return Err(RegistryRuleError::InvalidRule(
             "registry path must not contain control characters".to_string(),

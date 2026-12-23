@@ -25,6 +25,7 @@ pub mod process_rules;
 pub mod proxy;
 pub mod registry;
 pub mod registry_rules;
+pub mod registry_value_rules;
 pub mod rules;
 pub mod runtime;
 pub mod signature;
@@ -66,6 +67,9 @@ pub use registry::{
     validate_registry_mappings,
 };
 pub use registry_rules::{RegistryRule, RegistryRuleError, RegistryRuleSet};
+pub use registry_value_rules::{
+    RegistryValueRule, RegistryValueRuleError, RegistryValueRuleSet,
+};
 pub use rules::{FileRule, FileRuleStore, RuleAccess, RuleAction, RuleError, RuleSet, RuleStore};
 pub use runtime::{BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionState};
 pub use signature::{

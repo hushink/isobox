@@ -39,6 +39,7 @@ use crate::proxy::{
 };
 use crate::registry::same_registry_key;
 use crate::registry_rules::{RegistryRuleError, RegistryRuleSet};
+use crate::registry_value_rules::{RegistryValueRuleError, RegistryValueRuleSet};
 use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
@@ -491,6 +492,27 @@ impl Isobox {
         self.store.get(id)?;
         let expanded = rules.expanded().map_err(IsoboxError::RegistryRules)?;
         self.rule_store.put_registry(id, &expanded)?;
+        Ok(())
+    }
+
+    pub fn box_registry_value_rules(
+        &self,
+        id: &BoxId,
+    ) -> Result<RegistryValueRuleSet, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.rule_store.get_registry_values(id)?.unwrap_or_default())
+    }
+
+    pub fn set_box_registry_value_rules(
+        &self,
+        id: &BoxId,
+        rules: &RegistryValueRuleSet,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        let expanded = rules
+            .expanded()
+            .map_err(IsoboxError::RegistryValueRules)?;
+        self.rule_store.put_registry_values(id, &expanded)?;
         Ok(())
     }
 
@@ -1234,6 +1256,20 @@ impl Isobox {
             .unwrap_or_default()
             .expanded()
             .map_err(IsoboxError::ProcessRules)?;
+        let registry_value_rules = self
+            .rule_store
+            .get_registry_values(id)?
+            .unwrap_or_default()
+            .expanded()
+            .map_err(IsoboxError::RegistryValueRules)?;
+        if !registry_value_rules.is_empty()
+            && (!policy.virtualization.files
+                || policy.virtualization.strategy != WriteStrategy::Virtualize)
+        {
+            return Err(IsoboxError::RegistryValueRules(
+                RegistryValueRuleError::UnsupportedPolicy,
+            ));
+        }
         if !process_rules.is_empty()
             && (!policy.virtualization.files
                 || policy.virtualization.strategy != WriteStrategy::Virtualize)
@@ -1259,6 +1295,8 @@ impl Isobox {
             .map_err(IsoboxError::RegistryRules)?;
         crate::process_rules::materialize_for_helper(&layout.box_dir(id), &process_rules)
             .map_err(IsoboxError::ProcessRules)?;
+        crate::registry_value_rules::materialize_for_helper(&layout.box_dir(id), &registry_value_rules)
+            .map_err(IsoboxError::RegistryValueRules)?;
         crate::audit::materialize_for_helper(&layout.box_dir(id))?;
 
         let blob = self
@@ -1614,6 +1652,7 @@ pub enum IsoboxError {
     Mapping(crate::mapping::MappingError),
     Rules(RuleError),
     RegistryRules(RegistryRuleError),
+    RegistryValueRules(RegistryValueRuleError),
     ProcessRules(ProcessRuleError),
     NetworkRules(NetworkRuleError),
     InboundRules(InboundRuleError),
@@ -1644,6 +1683,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Mapping(e) => write!(f, "{e}"),
             IsoboxError::Rules(e) => write!(f, "{e}"),
             IsoboxError::RegistryRules(e) => write!(f, "{e}"),
+            IsoboxError::RegistryValueRules(e) => write!(f, "{e}"),
             IsoboxError::ProcessRules(e) => write!(f, "{e}"),
             IsoboxError::NetworkRules(e) => write!(f, "{e}"),
             IsoboxError::InboundRules(e) => write!(f, "{e}"),
@@ -1725,6 +1765,12 @@ impl From<RuleError> for IsoboxError {
 impl From<RegistryRuleError> for IsoboxError {
     fn from(e: RegistryRuleError) -> Self {
         IsoboxError::RegistryRules(e)
+    }
+}
+
+impl From<RegistryValueRuleError> for IsoboxError {
+    fn from(e: RegistryValueRuleError) -> Self {
+        IsoboxError::RegistryValueRules(e)
     }
 }
 

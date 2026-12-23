@@ -14,7 +14,9 @@ use core::mem::size_of;
 use core::ptr::{addr_of, null_mut};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
-use isobox_driver_core::{audit, dir_enum, icmp, precreate, rules, sid, virt, wire};
+use isobox_driver_core::{
+    audit, dir_enum, icmp, precreate, reg_value_rules, rules, sid, virt, wire,
+};
 use wdk_alloc::WdkAllocator;
 use wdk_sys::ntddk::{
     ExFreePool, IoCreateSymbolicLink, IoDeleteDevice, IoDeleteSymbolicLink, IoGetCurrentProcess,
@@ -59,6 +61,7 @@ const IOCTL_QUERY_AUDIT: u32 = 0x0022_601C;
 const IOCTL_SET_BOX_AUDIT: u32 = 0x0022_A020;
 const IOCTL_SET_BOX_REGISTRY_RULES: u32 = 0x0022_A024;
 const IOCTL_SET_BOX_PROCESS_RULES: u32 = 0x0022_A028;
+const IOCTL_SET_BOX_REGISTRY_VALUE_RULES: u32 = 0x0022_A02C;
 const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
 const DRIVER_CAPABILITY_AUDIT_QUERY: u32 = 2;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
@@ -120,6 +123,7 @@ const _: () = assert!(IOCTL_QUERY_AUDIT == ctl_code(0x22, 0x807, 0, 1));
 const _: () = assert!(IOCTL_SET_BOX_AUDIT == ctl_code(0x22, 0x808, 0, 2));
 const _: () = assert!(IOCTL_SET_BOX_REGISTRY_RULES == ctl_code(0x22, 0x809, 0, 2));
 const _: () = assert!(IOCTL_SET_BOX_PROCESS_RULES == ctl_code(0x22, 0x80A, 0, 2));
+const _: () = assert!(IOCTL_SET_BOX_REGISTRY_VALUE_RULES == ctl_code(0x22, 0x80B, 0, 2));
 
 const fn wide_ascii<const N: usize>(s: &str) -> [u16; N] {
     let bytes = s.as_bytes();
@@ -341,6 +345,85 @@ impl RuleTable {
 
 static RULES: RuleTable = RuleTable::new();
 pub(crate) static REG_RULES: RuleTable = RuleTable::new();
+
+struct CompiledValueRule {
+    enabled: bool,
+    index: u32,
+    action: u32,
+    access: u32,
+    process: Vec<u16>,
+    path: Vec<u16>,
+    value: Vec<u16>,
+}
+
+struct ValueRuleTable {
+    lock: UnsafeCell<KSPIN_LOCK>,
+    items: UnsafeCell<Vec<([u8; 32], Arc<Vec<CompiledValueRule>>)>>,
+}
+
+// SAFETY: accesses to `lock` and `items` are serialized by the spinlock.
+unsafe impl Sync for ValueRuleTable {}
+
+impl ValueRuleTable {
+    const fn new() -> Self {
+        Self {
+            lock: UnsafeCell::new(0),
+            items: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    unsafe fn init(&self) {
+        unsafe { KeInitializeSpinLock(self.lock.get()) };
+    }
+
+    fn locked<R>(&self, f: impl FnOnce(&mut Vec<([u8; 32], Arc<Vec<CompiledValueRule>>)>) -> R) -> R {
+        unsafe {
+            let irql = KeAcquireSpinLockRaiseToDpc(self.lock.get());
+            let result = f(&mut *self.items.get());
+            KeReleaseSpinLock(self.lock.get(), irql);
+            result
+        }
+    }
+
+    fn lookup(&self, box_id: &[u8; 32]) -> Option<Arc<Vec<CompiledValueRule>>> {
+        self.locked(|items| {
+            items
+                .iter()
+                .find(|(id, _)| id == box_id)
+                .map(|(_, rules)| Arc::clone(rules))
+        })
+    }
+
+    fn insert_or_replace(
+        &self,
+        box_id: [u8; 32],
+        rules: Arc<Vec<CompiledValueRule>>,
+    ) -> Option<Arc<Vec<CompiledValueRule>>> {
+        self.locked(|items| {
+            if let Some(pos) = items.iter().position(|(id, _)| *id == box_id) {
+                Some(core::mem::replace(&mut items[pos].1, rules))
+            } else {
+                items.push((box_id, rules));
+                None
+            }
+        })
+    }
+
+    fn remove_by_box_id(&self, box_id: &[u8]) -> Option<Arc<Vec<CompiledValueRule>>> {
+        self.locked(|items| {
+            items
+                .iter()
+                .position(|(id, _)| id.as_slice() == box_id)
+                .map(|pos| items.remove(pos).1)
+        })
+    }
+
+    fn clear(&self) -> Vec<Arc<Vec<CompiledValueRule>>> {
+        self.locked(|items| core::mem::take(items).into_iter().map(|(_, rules)| rules).collect())
+    }
+}
+
+pub(crate) static REG_VALUE_RULES: ValueRuleTable = ValueRuleTable::new();
 
 const AUDIT_MAX_PROCESS_CHARS: usize = 64;
 const AUDIT_MAX_PATH_CHARS: usize = 512;
@@ -1074,6 +1157,59 @@ unsafe fn handle_set_box_registry_rules(buf: &[u8]) -> NTSTATUS {
     }
 }
 
+unsafe fn compile_box_value_rules(
+    buf: &[u8],
+) -> Result<([u8; 32], Vec<CompiledValueRule>), NTSTATUS> {
+    let Some(view) = reg_value_rules::parse_box_value_rules(buf) else {
+        return Err(STATUS_INVALID_PARAMETER);
+    };
+    if view.box_id.len() != 32 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut box_id = [0u8; 32];
+    box_id.copy_from_slice(view.box_id);
+    let mut compiled = Vec::with_capacity(view.rule_count as usize);
+    let mut cursor = view.rules;
+    for index in 0..view.rule_count {
+        let Some(rule) = reg_value_rules::next_value_rule(&mut cursor) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let Some(process) = wire_units(rule.process) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let Some(path) = wire_units(rule.path) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let Some(value) = wire_units(rule.value) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        compiled.push(CompiledValueRule {
+            enabled: rule.enabled == 1,
+            index,
+            action: rule.action,
+            access: rule.access,
+            process,
+            path,
+            value,
+        });
+    }
+    if !cursor.is_empty() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok((box_id, compiled))
+}
+
+unsafe fn handle_set_box_registry_value_rules(buf: &[u8]) -> NTSTATUS {
+    match unsafe { compile_box_value_rules(buf) } {
+        Ok((box_id, compiled)) => {
+            let old = REG_VALUE_RULES.insert_or_replace(box_id, Arc::new(compiled));
+            drop(old);
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    }
+}
+
 unsafe fn handle_set_box_audit(buf: &[u8]) -> NTSTATUS {
     let Some(view) = audit::parse_audit_config(buf) else {
         return STATUS_INVALID_PARAMETER;
@@ -1180,6 +1316,8 @@ unsafe fn handle_remove_box(buf: &[u8]) -> NTSTATUS {
     drop(old_rules);
     let old_reg_rules = REG_RULES.remove_by_box_id(box_id);
     drop(old_reg_rules);
+    let old_reg_value_rules = REG_VALUE_RULES.remove_by_box_id(box_id);
+    drop(old_reg_value_rules);
     let old_audit = AUDITS.remove_by_box_id(box_id);
     drop(old_audit);
     wfp::remove_box_policy(box_id);
@@ -4691,6 +4829,8 @@ unsafe extern "C" fn isobox_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> flt:
         drop(rule_sets);
         let registry_rule_sets = REG_RULES.clear();
         drop(registry_rule_sets);
+        let registry_value_rule_sets = REG_VALUE_RULES.clear();
+        drop(registry_value_rule_sets);
         let audits = AUDITS.clear();
         drop(audits);
         delete_status_device();
@@ -4912,6 +5052,7 @@ unsafe extern "C" fn dispatch_device_control(
                     IOCTL_SET_BOX_RULES => handle_set_box_rules(input),
                     IOCTL_SET_BOX_REGISTRY_RULES => handle_set_box_registry_rules(input),
                     IOCTL_SET_BOX_PROCESS_RULES => wfp::set_process_rules_from_wire(input),
+                    IOCTL_SET_BOX_REGISTRY_VALUE_RULES => handle_set_box_registry_value_rules(input),
                     IOCTL_SET_BOX_AUDIT => handle_set_box_audit(input),
                     IOCTL_SET_ICMP_POLICY => handle_set_icmp_policy(input),
                     IOCTL_REMOVE_BOX => handle_remove_box(input),
@@ -4940,6 +5081,7 @@ pub unsafe extern "system" fn driver_entry(
         POLICIES.init();
         RULES.init();
         REG_RULES.init();
+        REG_VALUE_RULES.init();
         AUDITS.init();
         DIR_STATES.init();
         DELETE_OPENS.init();

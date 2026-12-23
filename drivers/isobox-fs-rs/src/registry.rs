@@ -15,7 +15,7 @@ use core::mem::size_of;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use isobox_driver_core::{audit, reg_virt, rules, wire};
+use isobox_driver_core::{audit, reg_value_rules, reg_virt, rules, wire};
 use wdk_sys::ntddk::{
     CmCallbackGetKeyObjectIDEx, CmCallbackReleaseKeyObjectIDEx, CmRegisterCallbackEx,
     CmSetCallbackObjectContext, CmUnRegisterCallback, ExGetPreviousMode,
@@ -30,7 +30,7 @@ use wdk_sys::{
     STATUS_NOT_SUPPORTED, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, UNICODE_STRING,
 };
 
-use super::{current_process_sid, Policy, POLICIES, POLICY_COUNT, REG_RULES};
+use super::{current_process_sid, Policy, POLICIES, POLICY_COUNT, REG_RULES, REG_VALUE_RULES};
 
 const STATUS_CALLBACK_BYPASS: NTSTATUS = wdk_sys::STATUS_CALLBACK_BYPASS;
 const STATUS_KEY_HAS_CHILDREN: NTSTATUS = wdk_sys::STATUS_KEY_HAS_CHILDREN;
@@ -341,6 +341,8 @@ fn build_storage_path(policy: &Policy, host_dos: &[u16], kind: u8) -> Option<Vec
 }
 
 struct RegObjectCtx {
+    box_id: [u8; 32],
+    host_dos: Vec<u16>,
     host_native: Vec<u16>,
     virtual_native: Vec<u16>,
     tombstone_native: Vec<u16>,
@@ -349,6 +351,8 @@ struct RegObjectCtx {
 
 unsafe fn attach_context_paths(
     object: PVOID,
+    box_id: [u8; 32],
+    host_dos: Vec<u16>,
     host_native: Vec<u16>,
     virtual_native: Vec<u16>,
     tombstone_native: Vec<u16>,
@@ -358,6 +362,8 @@ unsafe fn attach_context_paths(
         return Err(STATUS_INVALID_PARAMETER);
     }
     let ctx_ptr = Box::into_raw(Box::new(RegObjectCtx {
+        box_id,
+        host_dos,
         host_native,
         virtual_native,
         tombstone_native,
@@ -401,6 +407,8 @@ unsafe fn attach_context(
     unsafe {
         attach_context_paths(
             object,
+            policy.box_id,
+            host_dos.to_vec(),
             host_native,
             virtual_native,
             tombstone_native,
@@ -1153,6 +1161,69 @@ unsafe fn ensure_value_tombstone(path: &[u16], name: &[u16]) -> Result<(), NTSTA
     if status < 0 { Err(status) } else { Ok(()) }
 }
 
+fn value_audit_path(key: &[u16], value: &[u16]) -> Vec<u16> {
+    let mut path = Vec::with_capacity(key.len() + 1 + value.len());
+    path.extend_from_slice(key);
+    path.push(b'\\' as u16);
+    path.extend_from_slice(value);
+    path
+}
+
+struct ValueRuleHit {
+    action: u32,
+    index: u32,
+    process: Vec<u16>,
+    pid: u32,
+    audit_path: Vec<u16>,
+}
+
+fn evaluate_value_rule(
+    ctx: &RegObjectCtx,
+    value_name: &[u16],
+    access_mask: u32,
+) -> Option<ValueRuleHit> {
+    let rule_set = REG_VALUE_RULES.lookup(&ctx.box_id)?;
+    if rule_set.is_empty() {
+        return None;
+    }
+    let process = unsafe { super::current_process_image_name() };
+    for rule in rule_set.iter() {
+        if reg_value_rules::value_rule_matches(
+            u32::from(rule.enabled),
+            rule.action,
+            rule.access,
+            &rule.process,
+            &rule.path,
+            &rule.value,
+            &ctx.host_dos,
+            value_name,
+            &process,
+            access_mask,
+        ) {
+            return Some(ValueRuleHit {
+                action: rule.action,
+                index: rule.index,
+                process,
+                pid: unsafe { super::current_process_id() },
+                audit_path: value_audit_path(&ctx.host_dos, value_name),
+            });
+        }
+    }
+    None
+}
+
+fn record_value_rule_hit(ctx: &RegObjectCtx, hit: &ValueRuleHit, result: u32, access_mask: u32) {
+    super::record_audit(
+        &ctx.box_id,
+        hit.pid,
+        &hit.process,
+        &hit.audit_path,
+        result,
+        access_mask,
+        hit.index,
+    );
+}
+
 unsafe fn reg_pre_query_value(argument2: PVOID) -> NTSTATUS {
     let info = argument2 as *mut wdk_sys::REG_QUERY_VALUE_KEY_INFORMATION;
     if info.is_null() {
@@ -1168,6 +1239,41 @@ unsafe fn reg_pre_query_value(argument2: PVOID) -> NTSTATUS {
         return wdk_sys::STATUS_INVALID_PARAMETER;
     };
     let class = info.KeyValueInformationClass;
+    let value_rule = evaluate_value_rule(ctx, &name, rules::RULE_ACCESS_READ);
+    let isolate_value = if let Some(hit) = &value_rule {
+        match hit.action {
+            rules::RULE_ACTION_BLOCK => {
+                record_value_rule_hit(
+                    ctx,
+                    hit,
+                    audit::AUDIT_RESULT_BLOCKED,
+                    rules::RULE_ACCESS_READ,
+                );
+                return STATUS_ACCESS_DENIED;
+            }
+            rules::RULE_ACTION_ISOLATE => {
+                record_value_rule_hit(
+                    ctx,
+                    hit,
+                    audit::AUDIT_RESULT_ISOLATED,
+                    rules::RULE_ACCESS_READ,
+                );
+                true
+            }
+            rules::RULE_ACTION_ALLOW => {
+                record_value_rule_hit(
+                    ctx,
+                    hit,
+                    audit::AUDIT_RESULT_ALLOWED,
+                    rules::RULE_ACCESS_READ,
+                );
+                false
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
     if let Ok(vh) = unsafe { reg_open_path(&ctx.virtual_native, KEY_QUERY_VALUE) } {
         let res = unsafe { query_value_kernel(vh, &name, class) };
         unsafe { close_handle(vh) };
@@ -1187,6 +1293,9 @@ unsafe fn reg_pre_query_value(argument2: PVOID) -> NTSTATUS {
                     || st == STATUS_OBJECT_PATH_NOT_FOUND => {}
             Err(st) => return st,
         }
+    }
+    if isolate_value {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     if value_tombstoned(&ctx.value_tomb_native, &name) || key_tombstoned(&ctx.tombstone_native) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -1585,6 +1694,42 @@ unsafe fn reg_pre_query_multiple_value(argument2: PVOID) -> NTSTATUS {
         };
         names.push(name);
     }
+    let mut isolated_flags = Vec::with_capacity(names.len());
+    for name in &names {
+        let mut isolated = false;
+        if let Some(hit) = evaluate_value_rule(ctx, name, rules::RULE_ACCESS_READ) {
+            match hit.action {
+                rules::RULE_ACTION_BLOCK => {
+                    record_value_rule_hit(
+                        ctx,
+                        &hit,
+                        audit::AUDIT_RESULT_BLOCKED,
+                        rules::RULE_ACCESS_READ,
+                    );
+                    return STATUS_ACCESS_DENIED;
+                }
+                rules::RULE_ACTION_ISOLATE => {
+                    record_value_rule_hit(
+                        ctx,
+                        &hit,
+                        audit::AUDIT_RESULT_ISOLATED,
+                        rules::RULE_ACCESS_READ,
+                    );
+                    isolated = true;
+                }
+                rules::RULE_ACTION_ALLOW => {
+                    record_value_rule_hit(
+                        ctx,
+                        &hit,
+                        audit::AUDIT_RESULT_ALLOWED,
+                        rules::RULE_ACCESS_READ,
+                    );
+                }
+                _ => {}
+            }
+        }
+        isolated_flags.push(isolated);
+    }
     let capacity = match unsafe { read_u32_pointer(info.BufferLength) } {
         Ok(v) => v,
         Err(_) if info.BufferLength.is_null() => 0,
@@ -1592,14 +1737,17 @@ unsafe fn reg_pre_query_multiple_value(argument2: PVOID) -> NTSTATUS {
     };
     let host_hidden = key_tombstoned(&ctx.tombstone_native);
     let mut resolved: Vec<(u32, Vec<u8>)> = Vec::with_capacity(count);
-    for name in &names {
+    for (index, name) in names.iter().enumerate() {
         let virtual_found = value_exists_in(&ctx.virtual_native, name);
         let found = if virtual_found {
             match unsafe { query_full_value(&ctx.virtual_native, name) } {
                 Ok(v) => Ok(v),
                 Err(status) => Err(status),
             }
-        } else if value_tombstoned(&ctx.value_tomb_native, name) || host_hidden {
+        } else if isolated_flags[index]
+            || value_tombstoned(&ctx.value_tomb_native, name)
+            || host_hidden
+        {
             return STATUS_OBJECT_NAME_NOT_FOUND;
         } else {
             unsafe { query_full_value(&ctx.host_native, name) }
@@ -1841,6 +1989,9 @@ unsafe fn reg_pre_rename_key(argument2: PVOID) -> NTSTATUS {
     if !key_tombstoned(&new_tombstone) && key_exists_path(&new_host) {
         return STATUS_OBJECT_NAME_COLLISION;
     }
+    let Some(new_host_dos) = replace_last_component(&ctx.host_dos, &new_name) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     if key_exists_path(&ctx.host_native) {
         if !key_tombstoned(&ctx.tombstone_native) {
             let mut nodes = 0usize;
@@ -1871,6 +2022,8 @@ unsafe fn reg_pre_rename_key(argument2: PVOID) -> NTSTATUS {
     if let Err(status) = unsafe {
         attach_context_paths(
             info.Object,
+            ctx.box_id,
+            new_host_dos,
             new_host,
             new_virtual,
             new_tombstone,
@@ -1894,6 +2047,32 @@ unsafe fn reg_pre_set_value(argument2: PVOID) -> NTSTATUS {
     }
     let ctx = unsafe { &*ctx_ptr };
     if let Some(name) = unsafe { read_unicode_name(info.ValueName) } {
+        if let Some(hit) = evaluate_value_rule(ctx, &name, rules::RULE_ACCESS_WRITE) {
+            match hit.action {
+                rules::RULE_ACTION_BLOCK => {
+                    record_value_rule_hit(
+                        ctx,
+                        &hit,
+                        audit::AUDIT_RESULT_BLOCKED,
+                        rules::RULE_ACCESS_WRITE,
+                    );
+                    return STATUS_ACCESS_DENIED;
+                }
+                rules::RULE_ACTION_ISOLATE => record_value_rule_hit(
+                    ctx,
+                    &hit,
+                    audit::AUDIT_RESULT_ISOLATED,
+                    rules::RULE_ACCESS_WRITE,
+                ),
+                rules::RULE_ACTION_ALLOW => record_value_rule_hit(
+                    ctx,
+                    &hit,
+                    audit::AUDIT_RESULT_ALLOWED,
+                    rules::RULE_ACCESS_WRITE,
+                ),
+                _ => {}
+            }
+        }
         if let Ok(handle) = unsafe { reg_open_path(&ctx.value_tomb_native, KEY_SET_VALUE) } {
             let mut us = k_unicode(&name);
             let _ = unsafe {
@@ -1919,6 +2098,32 @@ unsafe fn reg_pre_delete_value(argument2: PVOID) -> NTSTATUS {
     let Some(name) = (unsafe { read_unicode_name(info.ValueName) }) else {
         return wdk_sys::STATUS_INVALID_PARAMETER;
     };
+    if let Some(hit) = evaluate_value_rule(ctx, &name, rules::RULE_ACCESS_DELETE) {
+        match hit.action {
+            rules::RULE_ACTION_BLOCK => {
+                record_value_rule_hit(
+                    ctx,
+                    &hit,
+                    audit::AUDIT_RESULT_BLOCKED,
+                    rules::RULE_ACCESS_DELETE,
+                );
+                return STATUS_ACCESS_DENIED;
+            }
+            rules::RULE_ACTION_ISOLATE => record_value_rule_hit(
+                ctx,
+                &hit,
+                audit::AUDIT_RESULT_ISOLATED,
+                rules::RULE_ACCESS_DELETE,
+            ),
+            rules::RULE_ACTION_ALLOW => record_value_rule_hit(
+                ctx,
+                &hit,
+                audit::AUDIT_RESULT_ALLOWED,
+                rules::RULE_ACCESS_DELETE,
+            ),
+            _ => {}
+        }
+    }
     let v_exists = value_exists_in(&ctx.virtual_native, &name);
     let h_exists = value_exists_in(&ctx.host_native, &name);
     if !v_exists && !h_exists {

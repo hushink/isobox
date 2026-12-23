@@ -15,6 +15,9 @@ use crate::process_rules::{
     ProcessRuleError, ProcessRuleSet, write_rules_json as write_process_rules_json,
 };
 pub use crate::registry_rules::RegistryRuleSet;
+use crate::registry_value_rules::{
+    RegistryValueRuleSet, write_rules_json as write_registry_value_rules_json,
+};
 use crate::registry_rules::write_rules_json as write_registry_rules_json;
 
 const MAX_RULES: usize = 1024;
@@ -273,6 +276,23 @@ pub trait RuleStore: Send + Sync {
             "inbound rules are not supported by this rule store".to_string(),
         ))
     }
+
+    fn get_registry_values(
+        &self,
+        _box_id: &BoxId,
+    ) -> Result<Option<RegistryValueRuleSet>, MetadataStoreError> {
+        Ok(None)
+    }
+
+    fn put_registry_values(
+        &self,
+        _box_id: &BoxId,
+        _rules: &RegistryValueRuleSet,
+    ) -> Result<(), MetadataStoreError> {
+        Err(MetadataStoreError::Backend(
+            "registry value rules are not supported by this rule store".to_string(),
+        ))
+    }
 }
 
 /// Default standalone store writing `<box_dir>/rules.json` and
@@ -310,6 +330,12 @@ impl FileRuleStore {
             .box_dir(id)
             .join("inbound_rules.json")
     }
+
+    fn registry_values_path(&self, id: &BoxId) -> PathBuf {
+        Layout::new(self.root.clone())
+            .box_dir(id)
+            .join("registry_value_rules.json")
+    }
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<(), MetadataStoreError> {
@@ -342,7 +368,8 @@ impl RuleStore for FileRuleStore {
         remove_file_if_exists(&self.path(box_id))?;
         remove_file_if_exists(&self.registry_path(box_id))?;
         remove_file_if_exists(&self.process_path(box_id))?;
-        remove_file_if_exists(&self.inbound_path(box_id))
+        remove_file_if_exists(&self.inbound_path(box_id))?;
+        remove_file_if_exists(&self.registry_values_path(box_id))
     }
 
     fn get_registry(
@@ -414,6 +441,30 @@ impl RuleStore for FileRuleStore {
             return remove_file_if_exists(&path);
         }
         write_inbound_rules_json(&path, rules)?;
+        Ok(())
+    }
+
+    fn get_registry_values(
+        &self,
+        box_id: &BoxId,
+    ) -> Result<Option<RegistryValueRuleSet>, MetadataStoreError> {
+        match fs::read_to_string(self.registry_values_path(box_id)) {
+            Ok(text) => Ok(Some(serde_json::from_str(&text)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn put_registry_values(
+        &self,
+        box_id: &BoxId,
+        rules: &RegistryValueRuleSet,
+    ) -> Result<(), MetadataStoreError> {
+        let path = self.registry_values_path(box_id);
+        if rules.is_empty() {
+            return remove_file_if_exists(&path);
+        }
+        write_registry_value_rules_json(&path, rules)?;
         Ok(())
     }
 }
