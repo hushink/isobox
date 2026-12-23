@@ -4,6 +4,7 @@ pub mod api;
 pub mod audit;
 pub mod box_lock;
 pub mod c_abi;
+pub mod cleanup;
 pub mod connection;
 pub mod dns_policy;
 pub mod driver;
@@ -32,6 +33,7 @@ pub mod store;
 
 pub use api::{Isobox, IsoboxError, SessionHandle, StartSpec};
 pub use audit::{AuditBatch, AuditError, AuditRecord, AuditResult};
+pub use cleanup::{CleanupPolicy, CleanupPolicyStore, FileCleanupPolicyStore};
 pub use connection::{ConnectionInfo, ConnectionProtocol, TcpConnectionState};
 pub use dns_policy::{
     DnsPolicy, DnsPolicyError, DnsPolicyMode, DnsPolicyStore, FileDnsPolicyStore,

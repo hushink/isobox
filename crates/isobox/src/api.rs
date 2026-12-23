@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::audit::AuditError;
 use crate::box_lock::{BoxLock, BoxLockError};
+use crate::cleanup::{CleanupPolicy, CleanupPolicyStore, FileCleanupPolicyStore};
 use crate::dns_policy::{DnsPolicy, DnsPolicyError, DnsPolicyStore, FileDnsPolicyStore};
 use crate::event::{Event, EventHub, EventKind};
 use crate::helper::{HelperClient, HelperCommand, HelperError, ProcessAction};
@@ -129,6 +130,7 @@ pub struct Isobox {
     network_rule_store: Arc<dyn NetworkRuleStore>,
     dns_policy_store: Arc<dyn DnsPolicyStore>,
     proxy_policy_store: Arc<dyn ProxyPolicyStore>,
+    cleanup_policy_store: Arc<dyn CleanupPolicyStore>,
     session_control: Mutex<()>,
     next_session_id: AtomicU64,
 }
@@ -186,6 +188,7 @@ impl Isobox {
         let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
         let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
         let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
+        let cleanup_policy_store = Arc::new(FileCleanupPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -194,6 +197,7 @@ impl Isobox {
             network_rule_store,
             dns_policy_store,
             proxy_policy_store,
+            cleanup_policy_store,
         )
     }
 
@@ -209,6 +213,7 @@ impl Isobox {
         let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
         let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
         let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
+        let cleanup_policy_store = Arc::new(FileCleanupPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -217,6 +222,7 @@ impl Isobox {
             network_rule_store,
             dns_policy_store,
             proxy_policy_store,
+            cleanup_policy_store,
         )
     }
 
@@ -232,6 +238,7 @@ impl Isobox {
         let rule_store = Arc::new(FileRuleStore::new(root.clone()));
         let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
         let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
+        let cleanup_policy_store = Arc::new(FileCleanupPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -240,6 +247,7 @@ impl Isobox {
             network_rule_store,
             dns_policy_store,
             proxy_policy_store,
+            cleanup_policy_store,
         )
     }
 
@@ -254,6 +262,7 @@ impl Isobox {
         let stores = IsoboxStores::file_backed(root.clone());
         let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
         let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
+        let cleanup_policy_store = Arc::new(FileCleanupPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -262,6 +271,7 @@ impl Isobox {
             network_rule_store,
             dns_policy_store,
             proxy_policy_store,
+            cleanup_policy_store,
         )
     }
 
@@ -277,6 +287,7 @@ impl Isobox {
         let rule_store = Arc::new(FileRuleStore::new(root.clone()));
         let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
         let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
+        let cleanup_policy_store = Arc::new(FileCleanupPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -285,6 +296,7 @@ impl Isobox {
             network_rule_store,
             dns_policy_store,
             proxy_policy_store,
+            cleanup_policy_store,
         )
     }
 
@@ -300,6 +312,7 @@ impl Isobox {
         let rule_store = Arc::new(FileRuleStore::new(root.clone()));
         let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
         let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        let cleanup_policy_store = Arc::new(FileCleanupPolicyStore::new(root.clone()));
         Self::with_all_stores(
             root,
             helper,
@@ -308,6 +321,31 @@ impl Isobox {
             network_rule_store,
             dns_policy_store,
             proxy_policy_store,
+            cleanup_policy_store,
+        )
+    }
+
+    /// Construct with an application-provided session-end cleanup policy store.
+    pub fn with_cleanup_policy_store(
+        root: impl Into<PathBuf>,
+        helper: Arc<dyn HelperClient>,
+        cleanup_policy_store: Arc<dyn CleanupPolicyStore>,
+    ) -> Self {
+        let root = root.into();
+        let stores = IsoboxStores::file_backed(root.clone());
+        let rule_store = Arc::new(FileRuleStore::new(root.clone()));
+        let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
+        let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        let proxy_policy_store = Arc::new(FileProxyPolicyStore::new(root.clone()));
+        Self::with_all_stores(
+            root,
+            helper,
+            stores,
+            rule_store,
+            network_rule_store,
+            dns_policy_store,
+            proxy_policy_store,
+            cleanup_policy_store,
         )
     }
 
@@ -319,6 +357,7 @@ impl Isobox {
         network_rule_store: Arc<dyn NetworkRuleStore>,
         dns_policy_store: Arc<dyn DnsPolicyStore>,
         proxy_policy_store: Arc<dyn ProxyPolicyStore>,
+        cleanup_policy_store: Arc<dyn CleanupPolicyStore>,
     ) -> Self {
         Isobox {
             store: Store::new(root),
@@ -331,6 +370,7 @@ impl Isobox {
             network_rule_store,
             dns_policy_store,
             proxy_policy_store,
+            cleanup_policy_store,
             session_control: Mutex::new(()),
             next_session_id: AtomicU64::new(0),
         }
@@ -546,6 +586,23 @@ impl Isobox {
     pub fn proxy_status(&self, id: &BoxId) -> Result<Option<ProxyInfo>, IsoboxError> {
         self.store.get(id)?;
         Ok(self.sessions.proxy_info(id))
+    }
+
+    pub fn box_cleanup_policy(&self, id: &BoxId) -> Result<CleanupPolicy, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.cleanup_policy_store.get(id)?.unwrap_or_default())
+    }
+
+    /// Persist the session-end cleanup policy; it is frozen at the next
+    /// session start and runs after the process tree exits.
+    pub fn set_box_cleanup_policy(
+        &self,
+        id: &BoxId,
+        policy: &CleanupPolicy,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        self.cleanup_policy_store.put(id, policy)?;
+        Ok(())
     }
 
     pub fn subscribe(&self) -> Receiver<Event> {
@@ -860,6 +917,7 @@ impl Isobox {
         self.network_rule_store.remove_box(id)?;
         self.dns_policy_store.remove_box(id)?;
         self.proxy_policy_store.remove_box(id)?;
+        self.cleanup_policy_store.remove_box(id)?;
         self.hub
             .publish(EventKind::BoxDeleted { box_id: id.clone() });
         Ok(())
@@ -1192,6 +1250,7 @@ impl Isobox {
         dns_policy.validate().map_err(IsoboxError::DnsPolicy)?;
         let proxy_policy = self.proxy_policy_store.get(id)?.unwrap_or_default();
         proxy_policy.validate().map_err(IsoboxError::ProxyPolicy)?;
+        let cleanup_policy = self.cleanup_policy_store.get(id)?.unwrap_or_default();
         let layout = self.store.layout();
         let lock = acquire_exclusive(layout, id)?;
         crate::rules::materialize_for_helper(&layout.box_dir(id), &rules)
@@ -1405,9 +1464,11 @@ impl Isobox {
         let sessions = Arc::clone(&self.sessions);
         let job_thread = Arc::clone(&job);
         let box_id = id.clone();
+        let monitor_layout = layout.clone();
+        let monitor_cleanup = cleanup_policy;
         let monitor = std::thread::spawn(move || {
             // The box lock stays held until the whole process tree is gone.
-            let _lock = lock;
+            let lock = lock;
             let mut children: HashMap<u32, Option<windows::Win32::Foundation::HANDLE>> =
                 HashMap::new();
             loop {
@@ -1456,8 +1517,15 @@ impl Isobox {
                 pid,
                 exit_code,
             });
-            sessions.unregister(&box_id, session_id);
-            hub.publish(EventKind::SessionEnded { box_id, session_id });
+            finish_session_monitor(
+                &hub,
+                &sessions,
+                lock,
+                &monitor_layout,
+                &box_id,
+                session_id,
+                &monitor_cleanup,
+            );
         });
 
         Ok(SessionHandle {
@@ -1485,6 +1553,31 @@ impl Isobox {
                 .map_err(IsoboxError::from),
         }
     }
+}
+
+fn finish_session_monitor(
+    hub: &EventHub,
+    sessions: &SessionRegistry,
+    lock: BoxLock,
+    layout: &Layout,
+    box_id: &BoxId,
+    session_id: u64,
+    cleanup_policy: &CleanupPolicy,
+) {
+    if let Err(message) = crate::cleanup::apply_session_end_cleanup(layout, box_id, cleanup_policy) {
+        hub.publish(EventKind::PolicyWarning {
+            box_id: box_id.clone(),
+            message: format!("session-end cleanup failed: {message}"),
+        });
+    }
+    sessions.unregister(box_id, session_id);
+    // Release the box lock before publishing SessionEnded so event handlers
+    // can immediately start a session or mutate box data.
+    drop(lock);
+    hub.publish(EventKind::SessionEnded {
+        box_id: box_id.clone(),
+        session_id,
+    });
 }
 
 fn acquire_exclusive(layout: &Layout, id: &BoxId) -> Result<BoxLock, IsoboxError> {
@@ -1998,6 +2091,86 @@ mod restore_plan_tests {
         );
         let _ = child.wait();
         api.sessions.unregister(&rec.id, 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod session_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn session_end_cleanup_runs_before_event_and_releases_lock_first() {
+        let root = std::env::temp_dir().join(format!("isobox-cleanup-api-{}", BoxId::generate()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root);
+        let rec = store.create("A", &Policy::default()).unwrap();
+        let layout = Layout::new(&root);
+        let virtual_dir = layout.virtual_dir(&rec.id);
+        std::fs::create_dir_all(virtual_dir.join("C")).unwrap();
+        std::fs::write(virtual_dir.join("C").join("x.txt"), "v").unwrap();
+        let temp_dir = layout
+            .profile_dir(&rec.id)
+            .join("AppData")
+            .join("Local")
+            .join("Temp");
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let temp_file = temp_dir.join("t.tmp");
+        std::fs::write(&temp_file, "t").unwrap();
+
+        let lock = BoxLock::acquire(&layout, &rec.id).unwrap();
+        let hub = EventHub::new();
+        let events = hub.subscribe();
+        let sessions = SessionRegistry::new();
+        let policy = CleanupPolicy {
+            clear_virtual_layer: true,
+            clear_temp_files: true,
+        };
+        finish_session_monitor(&hub, &sessions, lock, &layout, &rec.id, 9, &policy);
+
+        assert!(!virtual_dir.exists());
+        assert!(!temp_file.exists());
+        assert!(temp_dir.is_dir());
+        let ev = events.try_recv().unwrap();
+        assert!(
+            matches!(ev.kind, EventKind::SessionEnded { session_id: 9, .. }),
+            "{ev:?}"
+        );
+        // The lock must already be released when SessionEnded is observed.
+        let relock = BoxLock::acquire(&layout, &rec.id).unwrap();
+        drop(relock);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_cleanup_publishes_warning_before_session_end() {
+        let root =
+            std::env::temp_dir().join(format!("isobox-cleanup-warn-{}", BoxId::generate()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&root);
+        let rec = store.create("A", &Policy::default()).unwrap();
+        let layout = Layout::new(&root);
+        std::fs::write(layout.virtual_dir(&rec.id), "not a directory").unwrap();
+        let lock = BoxLock::acquire(&layout, &rec.id).unwrap();
+        let hub = EventHub::new();
+        let events = hub.subscribe();
+        let sessions = SessionRegistry::new();
+        let policy = CleanupPolicy {
+            clear_virtual_layer: true,
+            clear_temp_files: false,
+        };
+        finish_session_monitor(&hub, &sessions, lock, &layout, &rec.id, 10, &policy);
+        let first = events.try_recv().unwrap();
+        assert!(
+            matches!(first.kind, EventKind::PolicyWarning { .. }),
+            "{first:?}"
+        );
+        let second = events.try_recv().unwrap();
+        assert!(
+            matches!(second.kind, EventKind::SessionEnded { session_id: 10, .. }),
+            "{second:?}"
+        );
+        drop(BoxLock::acquire(&layout, &rec.id).unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

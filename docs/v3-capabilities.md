@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络出站/入站规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础与进程规则执行基础、V3-27 规则审计基础、V3-31 显式网络出站/入站规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -24,6 +24,10 @@ v2 的关键事实需要在 v3 中先修正/扩展：
 
 ## 当前实现进度
 
+- **V3-03（基础，会话结束自动清理）**：已实现可注入的每盒会话结束清理策略：
+  - 新增 `CleanupPolicy`（`clear_virtual_layer`、`clear_temp_files`）、`CleanupPolicyStore` 与默认 `FileCleanupPolicyStore`（`<box_dir>/cleanup_policy.json`）；新增 `Isobox::with_cleanup_policy_store`、`box_cleanup_policy` / `set_box_cleanup_policy`，策略在 `start_session` 冻结并随会话 monitor 使用；
+  - 进程树结束后，库在仍持有 BoxLock 时清理虚拟层（reparse 安全）与 `<profile>/AppData/Local/Temp` 内容；清理失败发布 `PolicyWarning`；随后注销会话、释放 BoxLock、最后发布 `SessionEnded`，修复了事件先于锁释放导致应用在事件回调中立即 reset/start 收到 `SessionActive` 的竞态；
+  - 尚未实现：按年龄/大小/快照保留策略清理、非会话结束触发的清理调度以及清理结果结构化审计记录。
 - **V3-06（基础）/ V3-07（基础）**：已实现 `Isobox::list_sessions()`、`Isobox::get_session()`、`Isobox::list_processes()`、`SessionHandle::session_id()` 以及 `SessionInfo` / `SessionState` / `ProcessInfo`（`crates/isobox/src/runtime.rs`）。
   - 会话注册表仅保存在当前 `Isobox` 实例内存中，进程结束/宿主退出后自动清理，**不新增持久化存储**；
   - 进程详情通过 Win32 API 尽力获取：PID/PPID、进程名、映像路径、命令行、启动时间、线程数、句柄数、累计 CPU 毫秒、工作集与私有字节；跨账户/受保护进程部分字段可能为空；

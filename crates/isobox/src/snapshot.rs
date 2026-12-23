@@ -342,6 +342,37 @@ pub fn reset(layout: &Layout, id: &BoxId) -> Result<(), SnapshotError> {
     remove_entry(&layout.virtual_dir(id))
 }
 
+pub(crate) fn clear_virtual_layer(layout: &Layout, id: &BoxId) -> Result<(), SnapshotError> {
+    ensure_box(layout, id)?;
+    let path = layout.virtual_dir(id);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if is_reparse(&meta) => Err(SnapshotError::ReparsePointNotAllowed(path)),
+        Ok(meta) if meta.is_dir() => remove_entry(&path),
+        Ok(_) => Err(io_at(
+            &path,
+            io::Error::new(io::ErrorKind::InvalidInput, "virtual store is not a directory"),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_at(&path, e)),
+    }
+}
+
+pub(crate) fn clear_profile_temp(layout: &Layout, id: &BoxId) -> Result<(), SnapshotError> {
+    ensure_box(layout, id)?;
+    let path = layout
+        .profile_dir(id)
+        .join("AppData")
+        .join("Local")
+        .join("Temp");
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if is_reparse(&meta) => Err(SnapshotError::ReparsePointNotAllowed(path)),
+        Ok(meta) if meta.is_dir() => clear_dir(&path),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_at(&path, e)),
+    }
+}
+
 /// A reset or empty-snapshot restore leaves the profile directory without
 /// `NTUSER.DAT`; logging on in that state makes Windows discard the
 /// ProfileList entry and use a temporary profile. Seed the profile from
