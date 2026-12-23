@@ -41,7 +41,7 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 驱动新增 `\Device\IsoboxStatus` / `\\.\IsoboxStatus` 只读设备（独立于仅管理员可访问的 `\\.\IsoboxControl`），SDDL 仅授予 SYSTEM/Administrators 完全访问和交互用户 `GR`（通用读）；该设备只允许只读状态查询与带令牌认证的审计查询（见 V3-27），其他 IOCTL 一律 `STATUS_ACCESS_DENIED`，不会暴露写控制面；
   - 新 IOCTL `0x00226014` 返回 12 字节：协议版本、ICMP 协议版本、能力位（当前值 255：bit0 状态查询、bit1 审计查询、bit2 文件规则、bit3 注册表规则、bit4 进程规则、bit5 注册表值级规则、bit6 ICMP 规则、bit7 审计详情查询）；宿主 `DriverStatus::supports(capability)` 可按位探测；
   - 新增 `DriverStatus`（serde 可序列化）、`decode_driver_status`、`DriverStatus::compatible`、`query_driver_status`、`Isobox::driver_status()`，非提权宿主无需 UAC 即可查询驱动是否连接及协议/能力；
-  - 尚未实现驱动断开/重载事件推送、规则/询问能力位以及测试签名 VM 运行时验证；状态查询不包含敏感盒路径或策略内容。
+  - 尚未实现驱动断开/重载事件推送、询问能力位以及测试签名 VM 运行时验证（规则/审计详情能力位已宣告，当前返回 `0xFF`；近期新增内核路径的 VM 复验计划见 `docs/v3-kernel-special-review.md`）；状态查询不包含敏感盒路径或策略内容。
 - **V3-01 / V3-02（基础）**：已实现盒元数据、归档状态与对应持久化抽象：
   - 新增 `BoxMetadata`（`archived`、`archived_at_ms`、`template_id`、`template_version`）、`BoxMetaStore`、`MetadataStoreError`（现有 `SnapshotMetaError` 的别名）与默认 `FileBoxMetaStore`；
   - 新增 `IsoboxStores` 与 `Isobox::with_stores(...)`，应用可同时注入自己的快照元数据存储和盒元数据存储；`FileBoxMetaStore` 默认写入盒目录 `box-meta.json`；
@@ -102,7 +102,7 @@ v2 的关键事实需要在 v3 中先修正/扩展：
 - **V3-23（基础，进程规则执行）**：已实现按盒进程创建阻断/允许规则：
   - 新增 `ProcessRuleSet` / `ProcessRule` / `ProcessRuleAction`（`block`/`allow`）与 serde JSON 契约；规则按声明顺序匹配，`image` 为可执行文件名大小写不敏感 glob（`*`/`?`），最多 1024 条，拒绝路径分隔符、冒号、控制字符与空名称；`RuleStore` 增加默认 `get_process`/`put_process`（兼容现有存储），`FileRuleStore` 持久化 `<box_dir>/process_rules.json`，新增 `Isobox::box_process_rules` / `set_box_process_rules`；
   - 会话启动要求 `virtualization.files = true` + `virtualize`，物化 `process_rules.json`；helper 在 `ApplyVirtualizationPolicy` 中通过新 IOCTL `0x0022A028` 下发（wire 携带 box_id、SID 与规则）；驱动维护按 SID 的进程规则表，在 `PsSetCreateProcessNotifyRoutineEx` 创建回调中提取映像名并顺序评估：`block` 设置 `CreationStatus = STATUS_ACCESS_DENIED` 阻止创建，`allow` 放行并停止匹配，无命中默认放行；配置了规则但映像名不可获取时 fail-closed 拒绝；规则命中（允许或阻断）写入 V3-27 审计 ring（`access=any`、`rule_index` 为规则索引、`path` 为映像路径、`process` 为映像名）；`REMOVE_BOX` 与驱动卸载清理规则表；
-  - 尚未实现：按完整映像路径/父进程/签名匹配、剪贴板规则、驱动能力位宣告以及真实盒账户/VM 下阻断子进程创建验证；当前规则仅作用于开启文件虚拟化并成功下发驱动策略的会话。
+  - 尚未实现：按完整映像路径/父进程/签名匹配、剪贴板规则以及真实盒账户/VM 下阻断子进程创建验证；当前规则仅作用于开启文件虚拟化并成功下发驱动策略的会话。
 - **V3-26（基础，规则包导出/导入）**：已实现跨盒带版本号的 JSON 规则包：
   - 新增 `RulePack`（`version`、`name`、`exported_at_ms` 及文件/注册表/进程/入站/注册表值级/ICMP/网络七类规则集，`deny_unknown_fields`）、`RULE_PACK_VERSION=1`、`RulePackImportMode::{Replace,Merge}`、`RulePackInfo`、`RulePackImportOutcome` 与 `RulePackError`；`RulePack::validate_and_expand()` 校验版本并规范化/验证全部规则集（规则数上限、路径/值/域名校验等）；
   - `Isobox::export_rule_pack(id, dest)` 读取存储中的全部规则并校验后写入临时文件原子重命名（目标已存在报错）；`Isobox::import_rule_pack(id, source, mode)` 限制 8 MiB、先完整校验再写回所有注入存储；`Replace` 全量替换；`Merge` 在现有规则后追加（现有规则优先），网络规则模式为任一 AllowList 即 AllowList，并在合并后重新校验上限；返回导入与合并后规则总数；
@@ -358,7 +358,7 @@ v3 不引入 UI 框架、HTTP 服务、Tauri 命令、ChakraUI 或本地化资�
 - **文件/注册表/剪贴板/进程规则执行**：驱动已支持有序文件、注册表与进程创建规则执行（V3-23 基础）；剪贴板规则执行仍缺失，用户态 hook 或独立服务无法可靠约束不可信沙盒进程。
 - **拦截审计日志、规则命中和时间线**：文件/注册表规则命中及默认隔离/拒绝决策审计通道（V3-27 基础）已实现，审计详情 v2 已回传文件隔离重定向目标与文件/注册表规则稳定 ID，显式/基础 ICMP 决策也已写入审计 ring；可注入持久化审计日志、驱动增量同步、过滤分页查询、汇总与时间线基础（V3-28/V3-29）以及 JSONL 过滤导出与按时间清理（V3-30 基础）已实现；TCP/UDP 过滤规则网络决策、精确字节数、日志轮转/压缩加密与实时推送仍未实现，应用层无法自行补齐这些内核事实。
 - **端口规则、显式阻断优先、强制 SOCKS5 代理、DNS 防泄漏、连接/吞吐遥测**：显式出站端口/协议/CIDR/精确域名与阻断优先、显式入站协议/本地端口范围/CIDR 规则已实现（V3-31 基础），按 IP/端口的 DNS 锁定已实现（V3-32 基础），本地 SOCKS5 代理与 WFP fail-closed 直连阻断已实现（V3-32 基础），活动连接列表已实现（V3-33 基础）；出站端口范围、通配域名、进程作用域、透明 WFP connect redirect、上游代理/认证、DoH 识别、吞吐/阻断统计、历史桶与连接事件仍缺失，应用自建 WFP/代理会与库的策略和安全边界分离。
-- **Ask 权限询问、进程签名校验、系统调用规则**：进程签名（嵌入式 + catalog）验签基础（V3-35）已在库中实现；Ask 权限询问与系统调用规则仍需内核/驱动与用户态的同步决策通道，签名条件接入驱动/WFP 规则也需后续联动，应用层无法自行拦截并等待用户响应。
+- **Ask 权限询问、进程签名校验、系统调用规则**：进程签名（嵌入式 + catalog）验签基础（V3-35）已在库中实现；Ask 权限询问与系统调用规则仍需内核/驱动与用户态的同步决策通道，签名条件接入驱动/WFP 规则也需后续联动，应用层无法自行拦截并等待用户响应。架构与威胁模型评审（Ask broker 通道、WFP connect redirect、系统调用/驱动规则可行性、签名条件内核化、近期内核 VM 验证缺口）见 `docs/v3-kernel-special-review.md`。
 - **运行中会话冻结、整盒进程控制、非提权驱动状态查询**：单进程 `terminate_process`/`suspend_process`/`resume_process`、`freeze_box`/`unfreeze_box` 与只读 `driver_status` 已在库/helper 中实现；整棵 Job 树的原子挂起仍通过 helper 批量调用完成，Job 句柄本身不暴露，应用直接 `OpenProcess`/访问控制设备仍受权限限制并带来 PID 复用风险。
 - **运行中/自动快照、回滚时冻结/终止进程**：现有快照/恢复/重置要求无活动会话，且没有与驱动协同的一致点或 VSS/冻结机制；应用不能安全替换正在使用的 profile 和虚拟层。
 - **存储配额强制执行、自动清理策略的隔离语义**：应用可以统计和触发清理，但在线写入期间限制虚拟层/临时层增长必须由驱动或 helper 协同。
