@@ -15,6 +15,7 @@ use crate::audit_log::{
     AUDIT_LOG_MAX_LIMIT, AUDIT_SYNC_MAX_BATCHES,
 };
 use crate::box_archive::{BoxArchiveError, BoxArchiveInfo, BoxArchiveManifest};
+use crate::capabilities::{Capabilities, ErrorDetail, LIBRARY_FEATURES};
 use crate::driver::DriverClient;
 use crate::box_lock::{BoxLock, BoxLockError};
 use crate::cleanup::{CleanupPolicy, CleanupPolicyStore, FileCleanupPolicyStore};
@@ -485,6 +486,27 @@ impl Isobox {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Library/helper/driver protocol versions, live driver status when
+    /// available, and the static list of implemented library features.
+    pub fn capabilities(&self) -> Capabilities {
+        let (driver, driver_error) = match self.driver.query_status() {
+            Ok(status) => (Some(status), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        Capabilities {
+            library_version: env!("CARGO_PKG_VERSION").to_string(),
+            helper_protocol: crate::helper::HELPER_PROTOCOL_VERSION,
+            driver_protocol: crate::driver::DRIVER_PROTOCOL_VERSION,
+            icmp_protocol: crate::driver::DRIVER_ICMP_PROTOCOL_VERSION,
+            driver,
+            driver_error,
+            features: LIBRARY_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .collect(),
+        }
     }
 
     pub fn list_boxes(&self) -> Result<Vec<BoxRecord>, IsoboxError> {
@@ -3090,6 +3112,109 @@ impl fmt::Display for IsoboxError {
 }
 
 impl std::error::Error for IsoboxError {}
+
+impl IsoboxError {
+    /// Stable machine-readable error code for UI localization.
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            IsoboxError::Store(e) => match e {
+                StoreError::NotFound(_) => "box.not_found",
+                StoreError::InvalidName(_) => "box.invalid_name",
+                StoreError::InvalidPolicy(_) => "policy.invalid",
+                StoreError::Credential(_) => "box.credential",
+                _ => "store.error",
+            },
+            IsoboxError::Snapshot(e) => match e {
+                SnapshotError::NotFound(_) => "snapshot.not_found",
+                SnapshotError::AlreadyExists(_) => "snapshot.exists",
+                SnapshotError::InvalidName(_) => "snapshot.invalid_name",
+                SnapshotError::InvalidExportPath(_) => "snapshot.invalid_export_path",
+                SnapshotError::InvalidArchive(_) => "snapshot.invalid_archive",
+                SnapshotError::ReparsePointNotAllowed(_) => "snapshot.reparse_point",
+                _ => "snapshot.io",
+            },
+            IsoboxError::BoxArchive(e) => match e {
+                BoxArchiveError::InvalidArchive(_) => "box_archive.invalid",
+                BoxArchiveError::AlreadyExists(_) => "box_archive.exists",
+                _ => "box_archive.io",
+            },
+            IsoboxError::Lock(e) => match e {
+                BoxLockError::AlreadyLocked(_) => "box.locked",
+                BoxLockError::BoxNotFound(_) => "box.not_found",
+                _ => "lock.io",
+            },
+            IsoboxError::Helper(e) => match e {
+                HelperError::Rejected(_) => "helper.rejected",
+                HelperError::Protocol(_) => "helper.protocol",
+                HelperError::Path(_) | HelperError::UnsafePath(_) => "helper.path",
+                _ => "helper.platform",
+            },
+            IsoboxError::Platform(_) => "platform.error",
+            IsoboxError::Mapping(_) => "mapping.invalid",
+            IsoboxError::Rules(_) => "rules.invalid",
+            IsoboxError::RulePack(e) => match e {
+                RulePackError::InvalidPack(_) => "rule_pack.invalid",
+                RulePackError::UnsupportedVersion(_) => "rule_pack.unsupported_version",
+                RulePackError::AlreadyExists(_) => "rule_pack.exists",
+                _ => "rule_pack.io",
+            },
+            IsoboxError::Simulation(e) => match e {
+                SimulationError::InvalidRequest(_) => "simulation.invalid_request",
+                SimulationError::Rules(_) => "simulation.rules",
+            },
+            IsoboxError::Template(e) => match e {
+                TemplateError::InvalidTemplate(_) => "template.invalid",
+                TemplateError::NotFound(_) => "template.not_found",
+                TemplateError::NotAssigned(_) => "template.not_assigned",
+                _ => "template.io",
+            },
+            IsoboxError::RegistryRules(_) => "registry_rules.invalid",
+            IsoboxError::RegistryValueRules(_) => "registry_value_rules.invalid",
+            IsoboxError::ProcessRules(_) => "process_rules.invalid",
+            IsoboxError::NetworkRules(_) => "network_rules.invalid",
+            IsoboxError::InboundRules(_) => "inbound_rules.invalid",
+            IsoboxError::IcmpRules(_) => "icmp_rules.invalid",
+            IsoboxError::DnsPolicy(_) => "dns_policy.invalid",
+            IsoboxError::ProxyPolicy(_) => "proxy_policy.invalid",
+            IsoboxError::Proxy(_) => "proxy.error",
+            IsoboxError::Signature(_) => "signature.error",
+            IsoboxError::Audit(e) => match e {
+                AuditError::NotConfigured(_) => "audit.not_configured",
+                AuditError::InvalidToken(_) => "audit.invalid_token",
+                AuditError::Driver(_) => "driver.audit_error",
+                _ => "audit.io",
+            },
+            IsoboxError::AuditLog(e) => match e {
+                AuditLogError::InvalidQuery(_) => "audit_log.invalid_query",
+                AuditLogError::AlreadyExists(_) => "audit_log.exists",
+                _ => "audit_log.io",
+            },
+            IsoboxError::SnapshotPolicy(_) => "snapshot_policy.invalid",
+            IsoboxError::Storage(_) => "storage.error",
+            IsoboxError::VirtualLayer(e) => match e {
+                VirtualLayerError::InvalidQuery(_) => "virtual_layer.invalid_query",
+                _ => "virtual_layer.io",
+            },
+            IsoboxError::Persistence(_) => "persistence.error",
+            IsoboxError::SessionActive(_) => "session.active",
+            IsoboxError::SessionNotActive(_) => "session.not_active",
+            IsoboxError::ProcessNotInSession(_, _) => "session.process_not_in_session",
+            IsoboxError::SessionFrozen(_) => "session.frozen",
+            IsoboxError::ProcessControl(_, _) => "session.process_control",
+            IsoboxError::BoxArchived(_) => "box.archived",
+            IsoboxError::MissingCredential(_) => "box.missing_credential",
+            IsoboxError::InvalidStart(_) => "session.invalid_start",
+            IsoboxError::DefaultRootUnavailable => "platform.default_root_unavailable",
+        }
+    }
+
+    pub fn detail(&self) -> ErrorDetail {
+        ErrorDetail {
+            code: self.error_code().to_string(),
+            message: self.to_string(),
+        }
+    }
+}
 
 impl From<StoreError> for IsoboxError {
     fn from(e: StoreError) -> Self {

@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、暂停写入式在线快照基础、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-05 盒归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-26 规则包导出/导入基础、V3-24 纯函数规则模拟器与 V3-25 模板库基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-30 审计日志过滤导出与按时间清理基础、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、暂停写入式在线快照基础、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-05 盒归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-26 规则包导出/导入基础、V3-24 纯函数规则模拟器、V3-25 模板库基础与 V3-37 能力协商/结构化错误码基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-30 审计日志过滤导出与按时间清理基础、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -115,6 +115,10 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `SimulationRequest`（`file`/`registry`/`registry-value`/`process`/`network`/`inbound`/`icmp` 标签枚举）、`SimulationDecision { action, category, matched_rule_index, matched_rule_id, reason }`、`SimulationAction::{Allow,Block,Isolate,Unmatched}`、`SimulationCategory`、`SimulationError` 与 `simulate_rules(&RulePack, &SimulationRequest)`；`Isobox::simulate_rules(id, request)` 读取该盒当前持久化规则并模拟，未修改任何状态；
   - 匹配语义与内核/宿主规则保持一致：文件/注册表/注册表值级规则按 `enabled`、访问掩码、进程 glob、路径 glob 与值名 `(Default)`/glob 顺序匹配并返回规则索引及文件/注册表稳定 `rule_id`；进程规则按短映像名 glob；网络规则按协议/端口/CIDR/精确域名匹配，`AllowList` 模式无命中返回默认阻断、`Extend` 返回未命中；入站规则按协议/本地端口闭区间/远端 CIDR；ICMP 规则按类型/码/远端 CIDR；草稿包会先执行与导入相同的 `validate_and_expand()` 校验；
   - 尚未实现：基础 `NetworkPolicy`/`InboundPolicy`/基础 ICMP 策略与资源限制的完整组合模拟（当前只模拟规则包本身，未命中返回 `Unmatched` 由调用方解释默认策略）、域名解析后 IP 集合匹配、规则优先级冲突解释/可视化、剪贴板/`ask`/签名条件模拟以及多规则同时命中的候选列表。
+- **V3-37（基础，能力协商与结构化错误码）**：已实现库/helper/驱动协议能力报告与稳定错误码：
+  - 新增 `Capabilities`（`library_version`、`helper_protocol`、`driver_protocol`、`icmp_protocol`、`driver: Option<DriverStatus>`、`driver_error`、`features`）与 `LIBRARY_FEATURES` 特性名列表；`Isobox::capabilities()` 查询驱动状态但不因驱动不可用而失败（驱动不可用时 `driver=None`、`driver_error` 给出原因），`Capabilities::compatible_with_driver(status)` 输出协议兼容性；
+  - 新增 `ErrorDetail { code, message }` 与 `IsoboxError::error_code()` / `IsoboxError::detail()`：覆盖盒/快照/归档/锁/helper/映射/各规则/模拟/模板/代理/签名/审计/会话/平台等稳定 machine-readable 错误码（如 `box.not_found`、`session.invalid_start`、`template.not_assigned`、`audit.not_configured`），供 UI 本地化与结构化展示；`Capabilities`/`ErrorDetail` 均实现 serde JSON 契约；
+  - 尚未实现：所有公共模型的统一 schema 版本号/JSON Schema 导出、错误 details 的字段级扩展（例如具体参数名/规则索引）、helper 真实协议版本协商错误码细分、驱动能力位与各功能 API 的强制 fail-closed 联动校验（当前由调用方按 `driver.supports(...)` 判断）以及 C ABI 侧能力/错误码映射（V3-39）。
 - **V3-27（基础，规则与默认决策审计）**：已实现内核文件/注册表规则命中及默认隔离/拒绝决策审计与令牌认证只读查询通道：
   - 驱动在文件 pre-create 与注册表 key pre-create/open 阶段对实际生效的 `block`/`allow`/`isolate` 规则命中生成 `AuditRecord`（`seq`、时间戳、PID、进程映像名、目标 DOS/注册表路径、访问类型、结果、规则索引），按盒维护有界 256 条 ring 与 `dropped` 计数；规则索引对应保存的完整规则集顺序（含 disabled 规则）；
   - 未命中规则时也记录默认隔离/拒绝决策（`rule_index = None`）：文件路由 `VirtualWrite`/`VirtualDelete` 记为 `isolated`，`DenyReadOnly`/`DenyBoxInternal`/`DenySystemCritical`/`DenyUnmapped`/`Invalid` 记为 `blocked`；注册表路由 `VirtualWrite`/`VirtualDelete` 记为 `isolated`，`DenyReadOnly`/`DenySystem`/`DenyUnmapped`/`Invalid` 记为 `blocked`；普通读取/枚举/Host/OwnHive 不记录；只有已配置审计令牌的盒才产生记录；
