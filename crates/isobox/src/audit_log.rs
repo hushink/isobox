@@ -154,9 +154,17 @@ pub struct AuditSyncOutcome {
     pub has_more: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogExportInfo {
+    pub path: PathBuf,
+    pub records: u64,
+    pub bytes: u64,
+}
+
 #[derive(Debug)]
 pub enum AuditLogError {
     InvalidQuery(String),
+    AlreadyExists(PathBuf),
     Io(io::Error),
     Json(serde_json::Error),
 }
@@ -165,6 +173,9 @@ impl fmt::Display for AuditLogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AuditLogError::InvalidQuery(msg) => write!(f, "invalid audit log query: {msg}"),
+            AuditLogError::AlreadyExists(path) => {
+                write!(f, "audit log export already exists: {}", path.display())
+            }
             AuditLogError::Io(e) => write!(f, "audit log i/o: {e}"),
             AuditLogError::Json(e) => write!(f, "audit log json: {e}"),
         }
@@ -212,6 +223,13 @@ pub trait AuditLogStore: Send + Sync {
     fn last_seq(&self, box_id: &BoxId) -> Result<u64, MetadataStoreError>;
     fn set_last_seq(&self, box_id: &BoxId, seq: u64) -> Result<(), MetadataStoreError>;
     fn remove_box(&self, box_id: &BoxId) -> Result<(), MetadataStoreError>;
+
+    /// Delete persisted records older than `before_ms`; returns the count removed.
+    fn remove_before(&self, _box_id: &BoxId, _before_ms: u64) -> Result<u64, MetadataStoreError> {
+        Err(MetadataStoreError::Backend(
+            "audit log pruning is not supported by this audit log store".to_string(),
+        ))
+    }
 }
 
 /// Default standalone store writing `<box_dir>/audit_log.jsonl` and
@@ -340,6 +358,47 @@ impl AuditLogStore for FileAuditLogStore {
             }
         }
         Ok(())
+    }
+
+    fn remove_before(&self, box_id: &BoxId, before_ms: u64) -> Result<u64, MetadataStoreError> {
+        let path = self.log_path(box_id);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let mut kept = Vec::new();
+        let mut removed = 0u64;
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: AuditLogRecord = serde_json::from_str(line)
+                .map_err(|e| MetadataStoreError::Backend(format!("audit log parse: {e}")))?;
+            if record.timestamp_ms < before_ms {
+                removed = removed.saturating_add(1);
+            } else {
+                kept.push(line.to_string());
+            }
+        }
+        if removed == 0 {
+            return Ok(0);
+        }
+        let mut bytes = Vec::new();
+        for line in kept {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        let tmp = path.with_file_name(format!(
+            ".audit_log.tmp-{}",
+            BoxId::generate().as_str()
+        ));
+        fs::write(&tmp, &bytes)?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(removed)
     }
 }
 

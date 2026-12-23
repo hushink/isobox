@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::audit::AuditError;
 use crate::audit_log::{
-    AuditLogError, AuditLogPage, AuditLogQuery, AuditLogRecord, AuditLogStore, AuditSummary,
-    AuditSyncOutcome, AuditTimelineBucket, FileAuditLogStore, AUDIT_LOG_MAX_LIMIT,
-    AUDIT_SYNC_MAX_BATCHES,
+    AuditLogError, AuditLogExportInfo, AuditLogPage, AuditLogQuery, AuditLogRecord, AuditLogStore,
+    AuditSummary, AuditSyncOutcome, AuditTimelineBucket, FileAuditLogStore,
+    AUDIT_LOG_MAX_LIMIT, AUDIT_SYNC_MAX_BATCHES,
 };
 use crate::box_archive::{BoxArchiveError, BoxArchiveInfo, BoxArchiveManifest};
 use crate::driver::DriverClient;
@@ -1228,6 +1228,89 @@ impl Isobox {
         self.store.get(id)?;
         query.validate()?;
         Ok(self.audit_log_store.query(id, query)?)
+    }
+
+    /// Export all persisted audit log records matching `query` as JSON Lines.
+    pub fn export_audit_log(
+        &self,
+        id: &BoxId,
+        query: &AuditLogQuery,
+        dest: &Path,
+    ) -> Result<AuditLogExportInfo, IsoboxError> {
+        self.store.get(id)?;
+        query.validate()?;
+        if dest.exists() {
+            return Err(AuditLogError::AlreadyExists(dest.to_path_buf()).into());
+        }
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(AuditLogError::Io)?;
+        }
+        let tmp = dest.with_file_name(format!(
+            ".audit-export.tmp-{}",
+            BoxId::generate().as_str()
+        ));
+        let result = (|| -> Result<AuditLogExportInfo, IsoboxError> {
+            let mut out = std::fs::File::create(&tmp).map_err(AuditLogError::Io)?;
+            let mut records = 0u64;
+            let mut bytes = 0u64;
+            let mut after_seq = query.after_seq;
+            loop {
+                let page_query = AuditLogQuery {
+                    after_seq,
+                    from_ms: query.from_ms,
+                    to_ms: query.to_ms,
+                    result: query.result,
+                    access: query.access,
+                    process: query.process.clone(),
+                    path_contains: query.path_contains.clone(),
+                    rule_id: query.rule_id,
+                    limit: AUDIT_LOG_MAX_LIMIT,
+                };
+                let page = self.audit_log_store.query(id, &page_query)?;
+                let last_seq = page.records.last().map(|record| record.seq);
+                for record in &page.records {
+                    let line = serde_json::to_vec(record)
+                        .map_err(|e| AuditLogError::Json(e))?;
+                    std::io::Write::write_all(&mut out, &line).map_err(AuditLogError::Io)?;
+                    std::io::Write::write_all(&mut out, b"\n").map_err(AuditLogError::Io)?;
+                    records = records.saturating_add(1);
+                    bytes = bytes.saturating_add(line.len() as u64 + 1);
+                }
+                if !page.has_more {
+                    break;
+                }
+                let Some(last_seq) = last_seq else {
+                    break;
+                };
+                if Some(last_seq) == after_seq {
+                    break;
+                }
+                after_seq = Some(last_seq);
+            }
+            std::io::Write::flush(&mut out).map_err(AuditLogError::Io)?;
+            drop(out);
+            if dest.exists() {
+                return Err(AuditLogError::AlreadyExists(dest.to_path_buf()).into());
+            }
+            std::fs::rename(&tmp, dest).map_err(AuditLogError::Io)?;
+            Ok(AuditLogExportInfo {
+                path: dest.to_path_buf(),
+                records,
+                bytes,
+            })
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Delete persisted audit log records older than `before_ms`.
+    pub fn prune_audit_log(&self, id: &BoxId, before_ms: u64) -> Result<u64, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.audit_log_store.remove_before(id, before_ms)?)
     }
 
     pub fn audit_summary(
