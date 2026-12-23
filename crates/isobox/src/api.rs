@@ -53,6 +53,9 @@ use crate::snapshot_policy::{
     SnapshotPolicyStore,
 };
 use crate::storage::{BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport};
+use crate::virtual_layer::{
+    VirtualLayerError, VirtualLayerPage, VirtualLayerQuery,
+};
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
 };
@@ -856,6 +859,17 @@ impl Isobox {
             cleared_virtual_layer: options.clear_virtual_layer,
             deleted_snapshots,
         })
+    }
+
+    /// Enumerate files in the box's virtual difference layer (including
+    /// tombstoned deletions), with optional filters and pagination.
+    pub fn virtual_layer(
+        &self,
+        id: &BoxId,
+        query: &VirtualLayerQuery,
+    ) -> Result<VirtualLayerPage, IsoboxError> {
+        self.store.get(id)?;
+        Ok(crate::virtual_layer::list(self.store.layout(), id, query)?)
     }
 
     /// Delete oldest automatic snapshots until count/byte limits hold. Manual
@@ -2323,6 +2337,7 @@ pub enum IsoboxError {
     AuditLog(AuditLogError),
     SnapshotPolicy(SnapshotPolicyError),
     Storage(StorageError),
+    VirtualLayer(VirtualLayerError),
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
     SessionNotActive(BoxId),
@@ -2359,6 +2374,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::AuditLog(e) => write!(f, "{e}"),
             IsoboxError::SnapshotPolicy(e) => write!(f, "{e}"),
             IsoboxError::Storage(e) => write!(f, "{e}"),
+            IsoboxError::VirtualLayer(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
                 write!(f, "box has an active session: {id}")
@@ -2433,6 +2449,12 @@ impl From<SnapshotPolicyError> for IsoboxError {
 impl From<StorageError> for IsoboxError {
     fn from(e: StorageError) -> Self {
         IsoboxError::Storage(e)
+    }
+}
+
+impl From<VirtualLayerError> for IsoboxError {
+    fn from(e: VirtualLayerError) -> Self {
+        IsoboxError::VirtualLayer(e)
     }
 }
 

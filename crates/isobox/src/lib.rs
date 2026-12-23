@@ -35,6 +35,7 @@ pub mod snapshot;
 pub mod snapshot_policy;
 pub mod storage;
 pub mod store;
+pub mod virtual_layer;
 
 pub use api::{Isobox, IsoboxError, SessionHandle, StartSpec};
 pub use audit::{
@@ -96,5 +97,8 @@ pub use snapshot_policy::{
 };
 pub use storage::{
     BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport,
+};
+pub use virtual_layer::{
+    VirtualLayerError, VirtualLayerPage, VirtualLayerQuery, VirtualLayerRecord,
 };
 pub use store::{BoxRecord, Store, StoreError};

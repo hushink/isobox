@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、V3-12/V3-13 存储统计与安全回收、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -63,6 +63,10 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `BoxStorageInfo`（`box_id`、`profile_bytes`、`virtual_bytes`、`snapshot_bytes`、`temp_bytes`、`reclaimable_bytes`、`total_bytes`）、`StorageReport`（`root`、每盒统计、`total_bytes`、`volume_free_bytes`）、`StorageError` 与 serde JSON 契约；`Isobox::box_storage_report(id)` / `storage_report()` 遍历时不跟随 junction/symlink（reparse point 跳过），临时层统计 `<profile>/AppData/Local/Temp`，`reclaimable_bytes = temp + virtual`，卷剩余空间通过 `GetDiskFreeSpaceExW` 尽力获取；
   - 新增 `ReclaimOptions`（`clear_temp_files`、`clear_virtual_layer`、`apply_snapshot_retention`）与 `ReclaimOutcome`（`freed_bytes`、清理标志、`deleted_snapshots`）；`Isobox::reclaim_space(id, options)` 在独占 BoxLock 下执行（活动会话返回 `SessionActive`），复用 reparse 安全的 temp/virtual 清理与自动快照保留策略，按前后 `total_bytes` 差值报告释放空间并发布快照删除事件；
   - 尚未实现：配额限制与容量阈值事件、按年龄/大小的清理调度、路径分类配置（缓存/下载/临时分类明细）、`estimate_box_footprint`、快照合并/压缩以及跨卷/多存储池根配置（V3-04）。
+- **V3-14（基础，文件虚拟层枚举）**：已实现文件虚拟层与墓碑记录的 reparse-safe 枚举：
+  - 新增 `VirtualLayerRecord`（`host_path` 逻辑宿主 DOS 路径、`virtual_path` 虚拟层存储路径、`change` 复用 `DiffChange::{Added,Modified,Removed}`、`is_tombstone`、`size_bytes`）、`VirtualLayerQuery`（`change`、`path_contains`、`is_tombstone`、`offset`、`limit` 0 默认 500 / 最大 5000）、`VirtualLayerPage`（`entries`、`total`、`offset`、`has_more`）与 `VirtualLayerError`；`Isobox::virtual_layer(id, query)` 要求盒存在，虚拟层不存在时返回空页；
+  - 枚举 `<box_dir>/virtual/<Drive>/...` 普通文件并按宿主目标是否存在区分 `added` 与 `modified`，枚举 `<box_dir>/virtual/.tombstones/...` 文件为 `removed` 墓碑项（跳过 reparse point、ADS/标记名与无效盘符路径）；结果按宿主路径大小写不敏感稳定排序并支持过滤/分页；
+  - 尚未实现：虚拟目录项枚举与目录墓碑、注册表虚拟键值计数/枚举摘要（依赖加载沙盒用户 hive）、来源层标注、按大小/类型分类过滤以及 UI 差异层分页联动。
 - **V3-19 / V3-20（文件层基础）**：已实现文件层快照差异与恢复计划预览：
   - 新增 `DiffLayer`（`profile`/`virtual`）、`DiffChange`（`added`/`modified`/`removed`）、`DiffEntry`、`DiffSummary`、`SnapshotDiff`、`RestorePlan`；
   - 新增 `snapshot::diff_snapshot_to_current`、`snapshot::diff_snapshots`、`snapshot::plan_restore` 及 `Isobox::diff_snapshot_to_current`、`diff_snapshots`、`preview_restore`；
