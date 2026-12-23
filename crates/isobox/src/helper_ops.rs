@@ -64,12 +64,13 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{GUID, PCWSTR, PWSTR};
 
+use crate::dns_policy::DnsPolicy;
 use crate::helper::{HelperCommand, ProcessAction};
 use crate::id::BoxId;
 use crate::net_rules::NetworkRuleSet;
 use crate::netplan::{
-    FilterRule, IcmpPlan, RemoteAddr, plan_icmp_policy, plan_network_filters_resolved,
-    plan_network_rule_filters,
+    FilterRule, IcmpPlan, RemoteAddr, plan_dns_policy_filters, plan_icmp_policy,
+    plan_network_filters_resolved, plan_network_rule_filters,
 };
 use crate::platform::pipe::token_user_sid_string;
 use crate::platform::session::{SpawnSpec, spawn_with_logon};
@@ -2287,6 +2288,44 @@ fn wfp_rule_filter_name(box_id: &BoxId) -> String {
     format!("{}#network-rules", box_id.as_str())
 }
 
+/// Replaces the per-box DNS egress filters (plain DNS 53 and optional DoT
+/// 853) while leaving base network policy and explicit rule filters intact.
+pub fn apply_dns_policy(box_id: &BoxId, policy: &DnsPolicy) -> Result<(), String> {
+    policy
+        .validate()
+        .map_err(|e| format!("invalid DNS policy: {e}"))?;
+    let sid_str = lookup_account_sid(box_id.as_str())?;
+    let engine = WfpEngine::open()?;
+    ensure_wfp_provider(&engine)?;
+    let dns_name = wfp_dns_filter_name(box_id);
+    let mut name_w = to_wide(&dns_name);
+    let result = (|| -> Result<(), String> {
+        delete_wfp_filters_named(&engine, &dns_name)?;
+        let filters = plan_dns_policy_filters(policy);
+        if filters.is_empty() {
+            return Ok(());
+        }
+        let sid_sd = OwnedSd::for_sid(&sid_str)?;
+        let sd_size = unsafe { GetSecurityDescriptorLength(sid_sd.0) };
+        let mut sd_blob = FWP_BYTE_BLOB {
+            size: sd_size,
+            data: sid_sd.0.0 as *mut u8,
+        };
+        for filter in &filters {
+            add_wfp_filter(&engine, &mut name_w, filter, &mut sd_blob)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = delete_wfp_filters_named(&engine, &dns_name);
+    }
+    result
+}
+
+fn wfp_dns_filter_name(box_id: &BoxId) -> String {
+    format!("{}#dns-policy", box_id.as_str())
+}
+
 fn apply_driver_icmp_policy(
     box_id: &BoxId,
     sid: &str,
@@ -2420,7 +2459,8 @@ fn ensure_wfp_provider(engine: &WfpEngine) -> Result<(), String> {
 
 fn delete_wfp_filters_in_engine(engine: &WfpEngine, box_id: &BoxId) -> Result<(), String> {
     delete_wfp_filters_named(engine, box_id.as_str())?;
-    delete_wfp_filters_named(engine, &wfp_rule_filter_name(box_id))
+    delete_wfp_filters_named(engine, &wfp_rule_filter_name(box_id))?;
+    delete_wfp_filters_named(engine, &wfp_dns_filter_name(box_id))
 }
 
 fn delete_wfp_filters_named(engine: &WfpEngine, target_name: &str) -> Result<(), String> {

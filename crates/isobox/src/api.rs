@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::audit::AuditError;
 use crate::box_lock::{BoxLock, BoxLockError};
+use crate::dns_policy::{DnsPolicy, DnsPolicyError, DnsPolicyStore, FileDnsPolicyStore};
 use crate::event::{Event, EventHub, EventKind};
 use crate::helper::{HelperClient, HelperCommand, HelperError, ProcessAction};
 use crate::id::BoxId;
@@ -118,6 +119,7 @@ pub struct Isobox {
     box_meta_store: Arc<dyn BoxMetaStore>,
     rule_store: Arc<dyn RuleStore>,
     network_rule_store: Arc<dyn NetworkRuleStore>,
+    dns_policy_store: Arc<dyn DnsPolicyStore>,
     session_control: Mutex<()>,
     next_session_id: AtomicU64,
 }
@@ -173,7 +175,15 @@ impl Isobox {
         let root = root.into();
         let rule_store = Arc::new(FileRuleStore::new(root.clone()));
         let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
-        Self::with_all_stores(root, helper, stores, rule_store, network_rule_store)
+        let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        Self::with_all_stores(
+            root,
+            helper,
+            stores,
+            rule_store,
+            network_rule_store,
+            dns_policy_store,
+        )
     }
 
     /// Construct with an application-provided file rule store; snapshot and
@@ -186,7 +196,15 @@ impl Isobox {
         let root = root.into();
         let stores = IsoboxStores::file_backed(root.clone());
         let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
-        Self::with_all_stores(root, helper, stores, rule_store, network_rule_store)
+        let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        Self::with_all_stores(
+            root,
+            helper,
+            stores,
+            rule_store,
+            network_rule_store,
+            dns_policy_store,
+        )
     }
 
     /// Construct with an application-provided network rule store; other
@@ -199,7 +217,15 @@ impl Isobox {
         let root = root.into();
         let stores = IsoboxStores::file_backed(root.clone());
         let rule_store = Arc::new(FileRuleStore::new(root.clone()));
-        Self::with_all_stores(root, helper, stores, rule_store, network_rule_store)
+        let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        Self::with_all_stores(
+            root,
+            helper,
+            stores,
+            rule_store,
+            network_rule_store,
+            dns_policy_store,
+        )
     }
 
     /// Construct with application-provided file and network rule stores.
@@ -211,7 +237,36 @@ impl Isobox {
     ) -> Self {
         let root = root.into();
         let stores = IsoboxStores::file_backed(root.clone());
-        Self::with_all_stores(root, helper, stores, rule_store, network_rule_store)
+        let dns_policy_store = Arc::new(FileDnsPolicyStore::new(root.clone()));
+        Self::with_all_stores(
+            root,
+            helper,
+            stores,
+            rule_store,
+            network_rule_store,
+            dns_policy_store,
+        )
+    }
+
+    /// Construct with an application-provided DNS policy store; other
+    /// persistence uses the default file-backed implementations.
+    pub fn with_dns_policy_store(
+        root: impl Into<PathBuf>,
+        helper: Arc<dyn HelperClient>,
+        dns_policy_store: Arc<dyn DnsPolicyStore>,
+    ) -> Self {
+        let root = root.into();
+        let stores = IsoboxStores::file_backed(root.clone());
+        let rule_store = Arc::new(FileRuleStore::new(root.clone()));
+        let network_rule_store = Arc::new(FileNetworkRuleStore::new(root.clone()));
+        Self::with_all_stores(
+            root,
+            helper,
+            stores,
+            rule_store,
+            network_rule_store,
+            dns_policy_store,
+        )
     }
 
     fn with_all_stores(
@@ -220,6 +275,7 @@ impl Isobox {
         stores: IsoboxStores,
         rule_store: Arc<dyn RuleStore>,
         network_rule_store: Arc<dyn NetworkRuleStore>,
+        dns_policy_store: Arc<dyn DnsPolicyStore>,
     ) -> Self {
         Isobox {
             store: Store::new(root),
@@ -230,6 +286,7 @@ impl Isobox {
             box_meta_store: stores.box_meta,
             rule_store,
             network_rule_store,
+            dns_policy_store,
             session_control: Mutex::new(()),
             next_session_id: AtomicU64::new(0),
         }
@@ -368,6 +425,24 @@ impl Isobox {
         self.store.get(id)?;
         rules.validate().map_err(IsoboxError::NetworkRules)?;
         self.network_rule_store.put(id, rules)?;
+        Ok(())
+    }
+
+    pub fn box_dns_policy(&self, id: &BoxId) -> Result<DnsPolicy, IsoboxError> {
+        self.store.get(id)?;
+        Ok(self.dns_policy_store.get(id)?.unwrap_or_default())
+    }
+
+    /// Persist the box's DNS egress policy; it is applied to WFP on the next
+    /// session start (and cleared before re-applying base network policy).
+    pub fn set_box_dns_policy(
+        &self,
+        id: &BoxId,
+        policy: &DnsPolicy,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(id)?;
+        policy.validate().map_err(IsoboxError::DnsPolicy)?;
+        self.dns_policy_store.put(id, policy)?;
         Ok(())
     }
 
@@ -681,6 +756,7 @@ impl Isobox {
         self.box_meta_store.remove_box(id)?;
         self.rule_store.remove_box(id)?;
         self.network_rule_store.remove_box(id)?;
+        self.dns_policy_store.remove_box(id)?;
         self.hub
             .publish(EventKind::BoxDeleted { box_id: id.clone() });
         Ok(())
@@ -888,6 +964,8 @@ impl Isobox {
         }
         let network_rules = self.network_rule_store.get(id)?.unwrap_or_default();
         network_rules.validate().map_err(IsoboxError::NetworkRules)?;
+        let dns_policy = self.dns_policy_store.get(id)?.unwrap_or_default();
+        dns_policy.validate().map_err(IsoboxError::DnsPolicy)?;
         let layout = self.store.layout();
         let lock = acquire_exclusive(layout, id)?;
         crate::rules::materialize_for_helper(&layout.box_dir(id), &rules)
@@ -1004,6 +1082,9 @@ impl Isobox {
         }
         if !network_rules.is_empty() {
             self.helper.apply_network_rules(id, &network_rules)?;
+        }
+        if !dns_policy.is_empty() {
+            self.helper.apply_dns_policy(id, &dns_policy)?;
         }
         if let Some(message) = warning {
             self.hub.publish(EventKind::PolicyWarning {
@@ -1186,6 +1267,7 @@ pub enum IsoboxError {
     Rules(RuleError),
     RegistryRules(RegistryRuleError),
     NetworkRules(NetworkRuleError),
+    DnsPolicy(DnsPolicyError),
     Audit(AuditError),
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
@@ -1211,6 +1293,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Rules(e) => write!(f, "{e}"),
             IsoboxError::RegistryRules(e) => write!(f, "{e}"),
             IsoboxError::NetworkRules(e) => write!(f, "{e}"),
+            IsoboxError::DnsPolicy(e) => write!(f, "{e}"),
             IsoboxError::Audit(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
@@ -1286,6 +1369,12 @@ impl From<RegistryRuleError> for IsoboxError {
 impl From<NetworkRuleError> for IsoboxError {
     fn from(e: NetworkRuleError) -> Self {
         IsoboxError::NetworkRules(e)
+    }
+}
+
+impl From<DnsPolicyError> for IsoboxError {
+    fn from(e: DnsPolicyError) -> Self {
+        IsoboxError::DnsPolicy(e)
     }
 }
 

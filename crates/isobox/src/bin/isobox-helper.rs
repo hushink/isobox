@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use isobox::helper::{
-    HelperRequest, HelperResponse, NetworkRulesRequest, ProcessControlRequest,
+    DnsPolicyRequest, HelperRequest, HelperResponse, NetworkRulesRequest, ProcessControlRequest,
     ProcessListControlRequest,
 };
 use isobox::helper_ops;
@@ -22,6 +22,7 @@ enum Mode {
     ControlProcess(String),
     ControlProcesses(String),
     NetworkRules(String),
+    DnsPolicy(String),
 }
 
 fn main() -> ExitCode {
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
         Ok(Mode::ControlProcess(pipe_name)) => run_process_control(&pipe_name),
         Ok(Mode::ControlProcesses(pipe_name)) => run_process_list_control(&pipe_name),
         Ok(Mode::NetworkRules(pipe_name)) => run_network_rules(&pipe_name),
+        Ok(Mode::DnsPolicy(pipe_name)) => run_dns_policy(&pipe_name),
         Err(msg) => {
             eprintln!("isobox-helper: {msg}");
             return ExitCode::from(2);
@@ -69,8 +71,11 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
         [flag, name, extra] if flag == "--pipe" && extra == "--network-rules" => {
             Ok(Mode::NetworkRules(name.clone()))
         }
+        [flag, name, extra] if flag == "--pipe" && extra == "--dns-policy" => {
+            Ok(Mode::DnsPolicy(name.clone()))
+        }
         _ => Err(
-            "usage: isobox-helper --pipe <\\\\.\\pipe\\isobox-...> [--install-driver|--uninstall-driver|--control-process|--control-processes|--network-rules]"
+            "usage: isobox-helper --pipe <\\\\.\\pipe\\isobox-...> [--install-driver|--uninstall-driver|--control-process|--control-processes|--network-rules|--dns-policy]"
                 .to_string(),
         ),
     }
@@ -180,6 +185,38 @@ fn run_network_rules(pipe_name: &str) -> Result<(), String> {
     }
 
     let response = match helper_ops::apply_network_rules(&request.box_id, &request.rules) {
+        Ok(()) => HelperResponse::ok(&request.nonce),
+        Err(message) => HelperResponse::err(&request.nonce, message),
+    };
+    let text = response
+        .to_line()
+        .map_err(|e| format!("encode response: {e}"))?;
+    conn.write_line(&text)
+        .map_err(|e| format!("write response: {e}"))?;
+    Ok(())
+}
+
+fn run_dns_policy(pipe_name: &str) -> Result<(), String> {
+    let mut conn = connect(pipe_name, CONNECT_TIMEOUT).map_err(|e| format!("connect: {e}"))?;
+    let server_pid = conn.server_pid().map_err(|e| format!("server pid: {e}"))?;
+    helper_ops::verify_caller(server_pid)?;
+
+    let line = conn
+        .read_line(MAX_LINE)
+        .map_err(|e| format!("read request: {e}"))?;
+    let request =
+        DnsPolicyRequest::from_line(&line).map_err(|e| format!("bad DNS policy request: {e}"))?;
+    let expected_nonce = pipe_name.strip_prefix(PIPE_PREFIX).unwrap_or("");
+    if request.nonce != expected_nonce {
+        let response = HelperResponse::err(&request.nonce, "nonce does not match pipe name");
+        let text = response
+            .to_line()
+            .map_err(|e| format!("encode response: {e}"))?;
+        let _ = conn.write_line(&text);
+        return Err("nonce mismatch".to_string());
+    }
+
+    let response = match helper_ops::apply_dns_policy(&request.box_id, &request.policy) {
         Ok(()) => HelperResponse::ok(&request.nonce),
         Err(message) => HelperResponse::err(&request.nonce, message),
     };

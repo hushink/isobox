@@ -5,6 +5,7 @@ pub mod audit;
 pub mod box_lock;
 pub mod c_abi;
 pub mod connection;
+pub mod dns_policy;
 pub mod driver;
 pub mod elevated_helper;
 pub mod event;
@@ -29,6 +30,9 @@ pub mod store;
 pub use api::{Isobox, IsoboxError, SessionHandle, StartSpec};
 pub use audit::{AuditBatch, AuditError, AuditRecord, AuditResult};
 pub use connection::{ConnectionInfo, ConnectionProtocol, TcpConnectionState};
+pub use dns_policy::{
+    DnsPolicy, DnsPolicyError, DnsPolicyMode, DnsPolicyStore, FileDnsPolicyStore,
+};
 pub use event::{Event, EventHub, EventKind};
 pub use id::{BoxId, IdError};
 pub use layout::{Layout, SnapshotNameError};

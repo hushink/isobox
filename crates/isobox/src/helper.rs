@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dns_policy::DnsPolicy;
 use crate::id::BoxId;
 use crate::net_rules::NetworkRuleSet;
 use crate::platform::PlatformError;
@@ -291,6 +292,44 @@ impl ProcessControlRequest {
     }
 }
 
+/// Dedicated helper request for per-box DNS egress policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsPolicyRequest {
+    pub v: u32,
+    pub nonce: String,
+    pub box_id: BoxId,
+    pub policy: DnsPolicy,
+}
+
+impl DnsPolicyRequest {
+    pub fn new(nonce: String, box_id: BoxId, policy: DnsPolicy) -> Self {
+        DnsPolicyRequest {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce,
+            box_id,
+            policy,
+        }
+    }
+
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
+        let req: DnsPolicyRequest = serde_json::from_str(trim_line(line))?;
+        if req.v != HELPER_PROTOCOL_VERSION {
+            return Err(HelperProtocolError::UnsupportedVersion(req.v));
+        }
+        if !is_valid_nonce(&req.nonce) {
+            return Err(HelperProtocolError::InvalidNonce);
+        }
+        Ok(req)
+    }
+}
+
 /// Dedicated helper request for explicit outbound network rules, kept separate
 /// from [`HelperCommand`] so existing helper command consumers remain compatible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -529,6 +568,17 @@ pub trait HelperClient: Send + Sync {
     ) -> Result<(), HelperError> {
         Err(HelperError::Rejected(
             "network rules are not supported by this helper client".to_string(),
+        ))
+    }
+
+    /// Replace the per-box DNS egress filters (WFP) via the elevated helper.
+    fn apply_dns_policy(
+        &self,
+        _box_id: &BoxId,
+        _policy: &DnsPolicy,
+    ) -> Result<(), HelperError> {
+        Err(HelperError::Rejected(
+            "DNS policy is not supported by this helper client".to_string(),
         ))
     }
 

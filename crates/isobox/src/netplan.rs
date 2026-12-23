@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 
+use crate::dns_policy::{DnsPolicy, DnsPolicyMode};
 use crate::net_rules::{NetworkProtocol, NetworkRuleAction, NetworkRuleMode, NetworkRuleSet};
 use crate::policy::{Cidr, InboundPolicy, NetworkMode, NetworkPolicy};
 
@@ -9,6 +10,8 @@ const BLOCK_WEIGHT: u8 = 1;
 const PERMIT_WEIGHT: u8 = 10;
 const RULE_DEFAULT_BLOCK_WEIGHT: u8 = 15;
 const RULE_PERMIT_WEIGHT: u8 = 20;
+const DNS_BLOCK_WEIGHT: u8 = 25;
+const DNS_ALLOW_WEIGHT: u8 = 27;
 const RULE_BLOCK_WEIGHT: u8 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +143,60 @@ pub fn plan_network_rule_filters(
         } else {
             push(false, None);
             push(true, None);
+        }
+    }
+    out
+}
+
+/// Plans outbound WFP filters for a per-box DNS policy: plain DNS (TCP/UDP
+/// 53) and, when `block_dot` is set, DNS-over-TLS (TCP 853). The block weight
+/// sits above ordinary rule allows so DNS lockdown wins, while resolver
+/// exceptions sit below explicit rule blocks so explicit blocks still win.
+pub fn plan_dns_policy_filters(policy: &DnsPolicy) -> Vec<FilterRule> {
+    let mut out = Vec::new();
+    let block_dns = matches!(
+        policy.mode,
+        DnsPolicyMode::DenyAll | DnsPolicyMode::AllowList
+    );
+    let mut push_block = |protocol: u8, port: u16| {
+        for ipv6 in [false, true] {
+            out.push(FilterRule {
+                ipv6,
+                inbound: false,
+                permit: false,
+                weight: DNS_BLOCK_WEIGHT,
+                remote: None,
+                protocol: Some(protocol),
+                remote_port: Some(port),
+            });
+        }
+    };
+    if block_dns {
+        push_block(6, 53);
+        push_block(17, 53);
+    }
+    if policy.block_dot {
+        push_block(6, 853);
+    }
+    if policy.mode == DnsPolicyMode::AllowList {
+        for server in &policy.servers {
+            let remote = addr_from_ip(*server);
+            let ipv6 = matches!(remote, RemoteAddr::V6 { .. });
+            let mut ports: Vec<(u8, u16)> = vec![(6, 53), (17, 53)];
+            if policy.block_dot {
+                ports.push((6, 853));
+            }
+            for (protocol, port) in ports {
+                out.push(FilterRule {
+                    ipv6,
+                    inbound: false,
+                    permit: true,
+                    weight: DNS_ALLOW_WEIGHT,
+                    remote: Some(remote.clone()),
+                    protocol: Some(protocol),
+                    remote_port: Some(port),
+                });
+            }
         }
     }
     out
