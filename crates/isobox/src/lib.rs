@@ -32,6 +32,7 @@ pub mod runtime;
 pub mod signature;
 pub mod snapshot;
 pub mod snapshot_policy;
+pub mod storage;
 pub mod store;
 
 pub use api::{Isobox, IsoboxError, SessionHandle, StartSpec};
@@ -87,5 +88,8 @@ pub use snapshot::{
 pub use snapshot_policy::{
     FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
     SnapshotPolicyStore,
+};
+pub use storage::{
+    BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport,
 };
 pub use store::{BoxRecord, Store, StoreError};

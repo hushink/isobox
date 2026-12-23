@@ -46,6 +46,7 @@ use crate::snapshot_policy::{
     FileSnapshotPolicyStore, RetentionOutcome, SnapshotPolicy, SnapshotPolicyError,
     SnapshotPolicyStore,
 };
+use crate::storage::{BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport};
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
 };
@@ -773,6 +774,64 @@ impl Isobox {
             &policy,
         )?;
         Ok(Some(info))
+    }
+
+    pub fn box_storage_report(&self, id: &BoxId) -> Result<BoxStorageInfo, IsoboxError> {
+        self.store.get(id)?;
+        Ok(crate::storage::box_storage_info(self.store.layout(), id)?)
+    }
+
+    /// Storage usage across every box, plus volume free space when available.
+    pub fn storage_report(&self) -> Result<StorageReport, IsoboxError> {
+        let layout = self.store.layout();
+        let boxes = self.store.list()?;
+        let mut infos = Vec::with_capacity(boxes.len());
+        let mut total_bytes = 0u64;
+        for rec in &boxes {
+            let info = crate::storage::box_storage_info(layout, &rec.id)?;
+            total_bytes = total_bytes.saturating_add(info.total_bytes);
+            infos.push(info);
+        }
+        Ok(StorageReport {
+            root: layout.root().to_path_buf(),
+            boxes: infos,
+            total_bytes,
+            volume_free_bytes: crate::storage::volume_free_bytes(layout.root()),
+        })
+    }
+
+    /// Clear temp/virtual layers and/or prune automatic snapshots while holding
+    /// the exclusive box lock; returns the reclaimed byte count.
+    pub fn reclaim_space(
+        &self,
+        id: &BoxId,
+        options: &ReclaimOptions,
+    ) -> Result<ReclaimOutcome, IsoboxError> {
+        self.store.get(id)?;
+        let layout = self.store.layout();
+        let _lock = acquire_exclusive(layout, id)?;
+        let before = crate::storage::box_storage_info(layout, id)?.total_bytes;
+        if options.clear_temp_files {
+            snapshot::clear_profile_temp(layout, id)?;
+        }
+        if options.clear_virtual_layer {
+            snapshot::clear_virtual_layer(layout, id)?;
+        }
+        let mut deleted_snapshots = Vec::new();
+        if options.apply_snapshot_retention {
+            let policy = self.snapshot_policy_store.get(id)?.unwrap_or_default();
+            policy.validate()?;
+            let outcome =
+                apply_snapshot_retention_locked(&self.hub, layout, id, &self.snapshot_store, &policy)?;
+            deleted_snapshots = outcome.deleted;
+        }
+        let after = crate::storage::box_storage_info(layout, id)?.total_bytes;
+        Ok(ReclaimOutcome {
+            freed_bytes: before.saturating_sub(after),
+            cleared_temp_files: options.clear_temp_files,
+            cleared_virtual_layer: options.clear_virtual_layer,
+            deleted_snapshots,
+        })
     }
 
     /// Delete oldest automatic snapshots until count/byte limits hold. Manual
@@ -2050,6 +2109,7 @@ pub enum IsoboxError {
     Signature(SignatureError),
     Audit(AuditError),
     SnapshotPolicy(SnapshotPolicyError),
+    Storage(StorageError),
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
     SessionNotActive(BoxId),
@@ -2084,6 +2144,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Signature(e) => write!(f, "{e}"),
             IsoboxError::Audit(e) => write!(f, "{e}"),
             IsoboxError::SnapshotPolicy(e) => write!(f, "{e}"),
+            IsoboxError::Storage(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
                 write!(f, "box has an active session: {id}")
@@ -2152,6 +2213,12 @@ impl From<SnapshotMetaError> for IsoboxError {
 impl From<SnapshotPolicyError> for IsoboxError {
     fn from(e: SnapshotPolicyError) -> Self {
         IsoboxError::SnapshotPolicy(e)
+    }
+}
+
+impl From<StorageError> for IsoboxError {
+    fn from(e: StorageError) -> Self {
+        IsoboxError::Storage(e)
     }
 }
 
