@@ -39,6 +39,7 @@ pub mod snapshot_archive;
 pub mod snapshot_policy;
 pub mod storage;
 pub mod store;
+pub mod template;
 pub mod virtual_layer;
 
 pub use api::{Isobox, IsoboxError, SessionHandle, StartSpec};
@@ -111,6 +112,9 @@ pub use snapshot_policy::{
 pub use snapshot_archive::{SnapshotArchiveInfo, SNAPSHOT_ARCHIVE_VERSION};
 pub use storage::{
     BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport,
+};
+pub use template::{
+    BoxTemplate, FileTemplateStore, TemplateError, TemplateStore,
 };
 pub use virtual_layer::{
     VirtualLayerError, VirtualLayerPage, VirtualLayerQuery, VirtualLayerRecord,

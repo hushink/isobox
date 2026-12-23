@@ -59,6 +59,7 @@ use crate::snapshot_policy::{
     SnapshotPolicyStore,
 };
 use crate::storage::{BoxStorageInfo, ReclaimOptions, ReclaimOutcome, StorageError, StorageReport};
+use crate::template::{BoxTemplate, FileTemplateStore, TemplateError, TemplateStore};
 use crate::virtual_layer::{
     VirtualLayerError, VirtualLayerPage, VirtualLayerQuery,
 };
@@ -156,6 +157,7 @@ pub struct Isobox {
     cleanup_policy_store: Arc<dyn CleanupPolicyStore>,
     snapshot_policy_store: Arc<dyn SnapshotPolicyStore>,
     audit_log_store: Arc<dyn AuditLogStore>,
+    template_store: Arc<dyn TemplateStore>,
     driver: Arc<dyn DriverClient + Send + Sync>,
     online_guard: Arc<Mutex<()>>,
     session_control: Mutex<()>,
@@ -439,6 +441,7 @@ impl Isobox {
         snapshot_policy_store: Arc<dyn SnapshotPolicyStore>,
     ) -> Self {
         let audit_log_store = Arc::new(FileAuditLogStore::new(root.clone()));
+        let template_store = Arc::new(FileTemplateStore::new(root.clone()));
         Isobox {
             store: Store::new(root),
             hub: Arc::new(EventHub::new()),
@@ -453,6 +456,7 @@ impl Isobox {
             cleanup_policy_store,
             snapshot_policy_store,
             audit_log_store,
+            template_store,
             driver: Arc::new(crate::driver::KernelDriverClient),
             online_guard: Arc::new(Mutex::new(())),
             session_control: Mutex::new(()),
@@ -470,6 +474,12 @@ impl Isobox {
     /// Override durable audit log persistence.
     pub fn with_audit_log_store(mut self, audit_log_store: Arc<dyn AuditLogStore>) -> Self {
         self.audit_log_store = audit_log_store;
+        self
+    }
+
+    /// Override global template persistence.
+    pub fn with_template_store(mut self, template_store: Arc<dyn TemplateStore>) -> Self {
+        self.template_store = template_store;
         self
     }
 
@@ -1072,6 +1082,116 @@ impl Isobox {
             network_rules: self.network_rule_store.get(id)?.unwrap_or_default(),
         };
         Ok(crate::rule_sim::simulate_rules(&pack, request)?)
+    }
+
+    fn apply_rule_pack_stores(
+        &self,
+        id: &BoxId,
+        pack: &RulePack,
+    ) -> Result<(), IsoboxError> {
+        self.rule_store.put(id, &pack.rules)?;
+        self.rule_store.put_registry(id, &pack.registry_rules)?;
+        self.rule_store.put_process(id, &pack.process_rules)?;
+        self.rule_store.put_inbound(id, &pack.inbound_rules)?;
+        self.rule_store
+            .put_registry_values(id, &pack.registry_value_rules)?;
+        self.rule_store.put_icmp_rules(id, &pack.icmp_rules)?;
+        self.network_rule_store.put(id, &pack.network_rules)?;
+        Ok(())
+    }
+
+    pub fn list_templates(&self) -> Result<Vec<BoxTemplate>, IsoboxError> {
+        Ok(self.template_store.list()?)
+    }
+
+    pub fn get_template(&self, template_id: &str) -> Result<BoxTemplate, IsoboxError> {
+        self.template_store
+            .get(template_id)?
+            .ok_or_else(|| TemplateError::NotFound(template_id.to_string()).into())
+    }
+
+    pub fn save_template(&self, template: &BoxTemplate) -> Result<(), IsoboxError> {
+        let canonical = template.clone().validate_and_expand()?;
+        self.template_store.put(&canonical)?;
+        Ok(())
+    }
+
+    pub fn delete_template(&self, template_id: &str) -> Result<(), IsoboxError> {
+        if self.template_store.get(template_id)?.is_none() {
+            return Err(TemplateError::NotFound(template_id.to_string()).into());
+        }
+        self.template_store.remove(template_id)?;
+        Ok(())
+    }
+
+    fn apply_template_locked(
+        &self,
+        box_id: &BoxId,
+        template: &BoxTemplate,
+    ) -> Result<(), IsoboxError> {
+        let template = template.clone().validate_and_expand()?;
+        self.save_policy(box_id, &template.policy)?;
+        self.apply_rule_pack_stores(box_id, &template.rules)?;
+        let mut meta = self.box_meta_store.get(box_id)?.unwrap_or_default();
+        meta.template_id = Some(template.id.clone());
+        meta.template_version = Some(template.version.clone());
+        self.box_meta_store.put(box_id, &meta)?;
+        self.hub.publish(EventKind::BoxMetadataChanged {
+            box_id: box_id.clone(),
+        });
+        Ok(())
+    }
+
+    /// Apply a template's policy and rule pack to an existing box and record
+    /// the template id/version in box metadata.
+    pub fn apply_template_to_box(
+        &self,
+        box_id: &BoxId,
+        template_id: &str,
+    ) -> Result<(), IsoboxError> {
+        self.store.get(box_id)?;
+        let template = self.get_template(template_id)?;
+        self.apply_template_locked(box_id, &template)
+    }
+
+    /// Create a new provisioned box from a template.
+    pub fn create_box_from_template(
+        &self,
+        display_name: &str,
+        template_id: &str,
+    ) -> Result<BoxRecord, IsoboxError> {
+        let template = self.get_template(template_id)?.validate_and_expand()?;
+        let rec = self.create_box(display_name, &template.policy)?;
+        let result = (|| -> Result<(), IsoboxError> {
+            self.apply_rule_pack_stores(&rec.id, &template.rules)?;
+            let meta = BoxMetadata {
+                archived: false,
+                archived_at_ms: None,
+                template_id: Some(template.id.clone()),
+                template_version: Some(template.version.clone()),
+            };
+            self.box_meta_store.put(&rec.id, &meta)?;
+            self.hub.publish(EventKind::BoxMetadataChanged {
+                box_id: rec.id.clone(),
+            });
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = self.delete_box(&rec.id);
+            return Err(e);
+        }
+        Ok(rec)
+    }
+
+    /// Re-apply the template assigned in box metadata, updating template version.
+    pub fn reset_box_to_template(&self, box_id: &BoxId) -> Result<(), IsoboxError> {
+        self.store.get(box_id)?;
+        let meta = self.box_meta_store.get(box_id)?.unwrap_or_default();
+        let template_id = meta
+            .template_id
+            .ok_or_else(|| TemplateError::NotAssigned(box_id.clone()))?;
+        let template = self.get_template(&template_id)?;
+        self.apply_template_locked(box_id, &template)
     }
 
     pub fn subscribe(&self) -> Receiver<Event> {
@@ -2879,6 +2999,7 @@ pub enum IsoboxError {
     Rules(RuleError),
     RulePack(RulePackError),
     Simulation(SimulationError),
+    Template(TemplateError),
     RegistryRules(RegistryRuleError),
     RegistryValueRules(RegistryValueRuleError),
     ProcessRules(ProcessRuleError),
@@ -2919,6 +3040,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Rules(e) => write!(f, "{e}"),
             IsoboxError::RulePack(e) => write!(f, "{e}"),
             IsoboxError::Simulation(e) => write!(f, "{e}"),
+            IsoboxError::Template(e) => write!(f, "{e}"),
             IsoboxError::RegistryRules(e) => write!(f, "{e}"),
             IsoboxError::RegistryValueRules(e) => write!(f, "{e}"),
             IsoboxError::ProcessRules(e) => write!(f, "{e}"),
@@ -3038,6 +3160,12 @@ impl From<RulePackError> for IsoboxError {
 impl From<SimulationError> for IsoboxError {
     fn from(e: SimulationError) -> Self {
         IsoboxError::Simulation(e)
+    }
+}
+
+impl From<TemplateError> for IsoboxError {
+    fn from(e: TemplateError) -> Self {
+        IsoboxError::Template(e)
     }
 }
 

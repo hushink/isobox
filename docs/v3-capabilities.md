@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、暂停写入式在线快照基础、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-05 盒归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-26 规则包导出/导入基础与 V3-24 纯函数规则模拟器、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-30 审计日志过滤导出与按时间清理基础、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、暂停写入式在线快照基础、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-05 盒归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-26 规则包导出/导入基础、V3-24 纯函数规则模拟器与 V3-25 模板库基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-30 审计日志过滤导出与按时间清理基础、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -107,6 +107,10 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `RulePack`（`version`、`name`、`exported_at_ms` 及文件/注册表/进程/入站/注册表值级/ICMP/网络七类规则集，`deny_unknown_fields`）、`RULE_PACK_VERSION=1`、`RulePackImportMode::{Replace,Merge}`、`RulePackInfo`、`RulePackImportOutcome` 与 `RulePackError`；`RulePack::validate_and_expand()` 校验版本并规范化/验证全部规则集（规则数上限、路径/值/域名校验等）；
   - `Isobox::export_rule_pack(id, dest)` 读取存储中的全部规则并校验后写入临时文件原子重命名（目标已存在报错）；`Isobox::import_rule_pack(id, source, mode)` 限制 8 MiB、先完整校验再写回所有注入存储；`Replace` 全量替换；`Merge` 在现有规则后追加（现有规则优先），网络规则模式为任一 AllowList 即 AllowList，并在合并后重新校验上限；返回导入与合并后规则总数；
   - 尚未实现：TOML 规则包、跨版本迁移器、规则包签名/来源校验、按类别/作用域部分导入、模板引用与未保存草稿的规则包，以及导入失败时跨存储强事务回滚（当前写入前已全部校验，但多存储写入中途失败可能部分生效）。
+- **V3-25（基础，模板库与继承/覆盖）**：已实现可注入存储的 UI 无关盒模板与继承：
+  - 新增 `BoxTemplate`（`id`、`version`、`policy`、`rules: RulePack`、可选 `estimated_footprint_bytes`、不透明 `extensions` 字符串映射）、`TemplateError::{InvalidTemplate,NotFound,NotAssigned,Io,Json}`、`TemplateStore` 抽象与默认 `FileTemplateStore`（`<root>/templates/<id>.json`）；`BoxTemplate::validate_and_expand` 校验模板 ID（`[A-Za-z0-9_-]{1,64}`）、版本、可选估算字节、策略与规则包；`Isobox::with_template_store(...)` 可注入应用后端；
+  - 新增 `list_templates` / `get_template` / `save_template` / `delete_template`、`create_box_from_template(display_name, template_id)`（新建盒并应用模板策略/规则，写入 `BoxMetadata.template_id/template_version`，失败回滚删除新盒）、`apply_template_to_box(box_id, template_id)`（更新策略、全部规则集与模板元数据并发布事件）、`reset_box_to_template(box_id)`（按 `BoxMetadata.template_id` 读取当前模板重置策略与规则并刷新版本；未分配返回 `NotAssigned`）；
+  - 尚未实现：模板规则继承/盒级覆盖差异存储（当前应用模板会整体替换规则与策略）、模板版本历史/迁移、模板导入导出包、模板引用计数/删除保护、内置模板数据与 UI 文案（按要求由 UI 层负责）以及应用模板时跨存储强事务回滚。
 - **V3-24（基础，纯函数规则模拟器）**：已实现无副作用规则模拟与草稿验证：
   - 新增 `SimulationRequest`（`file`/`registry`/`registry-value`/`process`/`network`/`inbound`/`icmp` 标签枚举）、`SimulationDecision { action, category, matched_rule_index, matched_rule_id, reason }`、`SimulationAction::{Allow,Block,Isolate,Unmatched}`、`SimulationCategory`、`SimulationError` 与 `simulate_rules(&RulePack, &SimulationRequest)`；`Isobox::simulate_rules(id, request)` 读取该盒当前持久化规则并模拟，未修改任何状态；
   - 匹配语义与内核/宿主规则保持一致：文件/注册表/注册表值级规则按 `enabled`、访问掩码、进程 glob、路径 glob 与值名 `(Default)`/glob 顺序匹配并返回规则索引及文件/注册表稳定 `rule_id`；进程规则按短映像名 glob；网络规则按协议/端口/CIDR/精确域名匹配，`AllowList` 模式无命中返回默认阻断、`Extend` 返回未命中；入站规则按协议/本地端口闭区间/远端 CIDR；ICMP 规则按类型/码/远端 CIDR；草稿包会先执行与导入相同的 `validate_and_expand()` 校验；
