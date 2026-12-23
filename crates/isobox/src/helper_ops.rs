@@ -984,6 +984,18 @@ fn cleanup_box(box_id: &BoxId, box_dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Resolve a process image path with elevated access and verify its
+/// Authenticode signature.
+pub fn verify_process_signature(pid: u32) -> Result<crate::signature::ProcessSignature, String> {
+    let process = crate::platform::process::open(pid)
+        .map_err(|e| format!("open process {pid}: {e}"))?;
+    let path = crate::platform::process::image_path(process);
+    crate::platform::process::close(process);
+    let path = path.ok_or_else(|| format!("process image path unavailable for pid {pid}"))?;
+    crate::signature::verify_signature(&path)
+        .map_err(|e| format!("verify signature {}: {e}", path.display()))
+}
+
 /// Verify the pipe server (the invoking host process) runs as the same user
 /// as this helper.
 pub fn verify_caller(server_pid: u32) -> Result<(), String> {

@@ -11,6 +11,7 @@ use crate::net_rules::NetworkRuleSet;
 use crate::proxy::ProxyPolicy;
 use crate::platform::PlatformError;
 use crate::policy::{Mapping, MappingAccess, NetworkPolicy, RegistryMapping, VirtualizationPolicy};
+use crate::signature::ProcessSignature;
 
 pub const HELPER_PROTOCOL_VERSION: u32 = 1;
 pub const HELPER_FILE_NAME: &str = "isobox-helper.exe";
@@ -294,6 +295,42 @@ impl ProcessControlRequest {
     }
 }
 
+/// Dedicated helper request for elevated process signature verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyProcessRequest {
+    pub v: u32,
+    pub nonce: String,
+    pub pid: u32,
+}
+
+impl VerifyProcessRequest {
+    pub fn new(nonce: String, pid: u32) -> Self {
+        VerifyProcessRequest {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce,
+            pid,
+        }
+    }
+
+    pub fn to_line(&self) -> Result<String, serde_json::Error> {
+        let mut line = serde_json::to_string(self)?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    pub fn from_line(line: &str) -> Result<Self, HelperProtocolError> {
+        let req: VerifyProcessRequest = serde_json::from_str(trim_line(line))?;
+        if req.v != HELPER_PROTOCOL_VERSION {
+            return Err(HelperProtocolError::UnsupportedVersion(req.v));
+        }
+        if !is_valid_nonce(&req.nonce) {
+            return Err(HelperProtocolError::InvalidNonce);
+        }
+        Ok(req)
+    }
+}
+
 /// Dedicated helper request for explicit inbound network rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -501,6 +538,8 @@ pub enum HelperResponse {
         nonce: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<ProcessSignature>,
     },
     Err {
         v: u32,
@@ -515,6 +554,7 @@ impl HelperResponse {
             v: HELPER_PROTOCOL_VERSION,
             nonce: nonce.to_owned(),
             warning: None,
+            signature: None,
         }
     }
 
@@ -523,12 +563,29 @@ impl HelperResponse {
             v: HELPER_PROTOCOL_VERSION,
             nonce: nonce.to_owned(),
             warning: Some(warning.into()),
+            signature: None,
+        }
+    }
+
+    pub fn ok_with_signature(nonce: &str, signature: ProcessSignature) -> Self {
+        HelperResponse::Ok {
+            v: HELPER_PROTOCOL_VERSION,
+            nonce: nonce.to_owned(),
+            warning: None,
+            signature: Some(signature),
         }
     }
 
     pub fn warning(&self) -> Option<&str> {
         match self {
             HelperResponse::Ok { warning, .. } => warning.as_deref(),
+            HelperResponse::Err { .. } => None,
+        }
+    }
+
+    pub fn signature(&self) -> Option<&ProcessSignature> {
+        match self {
+            HelperResponse::Ok { signature, .. } => signature.as_ref(),
             HelperResponse::Err { .. } => None,
         }
     }
@@ -679,6 +736,14 @@ pub trait HelperClient: Send + Sync {
     ) -> Result<(), HelperError> {
         Err(HelperError::Rejected(
             "proxy policy is not supported by this helper client".to_string(),
+        ))
+    }
+
+    /// Resolve a process image path and verify its Authenticode signature with
+    /// the elevated helper (needed for processes the host user cannot open).
+    fn verify_process_signature(&self, _pid: u32) -> Result<ProcessSignature, HelperError> {
+        Err(HelperError::Rejected(
+            "process signature verification is not supported by this helper client".to_string(),
         ))
     }
 

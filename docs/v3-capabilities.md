@@ -115,7 +115,8 @@ v2 的关键事实需要在 v3 中先修正/扩展：
 - **V3-35（基础，Authenticode 验签）**：已实现文件/进程 Authenticode 签名校验（嵌入式 + 系统 catalog）：
   - 新增 `SignatureStatus`（`valid`/`unsigned`/`untrusted`/`invalid`）、`ProcessSignature`（`path`、`status`、`signer`、`issuer`、可选 `failure_code`/`failure_reason`）、`SignatureError` 及 serde JSON 契约；
   - `signature::verify_signature(path)` 通过 `WinVerifyTrustEx` 校验文件嵌入式签名，无嵌入式签名时通过 `CryptCATAdmin*` 计算文件哈希并回退校验系统 catalog（SHA256，再尝试 SHA1），`verify_process_signature(pid)` 解析进程映像路径后校验；使用 `WTD_CACHE_ONLY_URL_RETRIEVAL` + `WTD_REVOKE_NONE`，不联网、不检查吊销，返回签名者 subject 与 issuer 显示名；按 HRESULT 区分无签名/不可信链/过期/吊销/摘要错误；
-  - 尚未实现：时间戳验证、吊销检查、进程创建缓存、签名条件接入文件/注册表/网络规则与驱动/WFP、`verify_process_signature` 经 helper 提权查询跨账户进程以及 VM 验证；当前宿主权限不足时返回 `ProcessUnavailable`。
+  - 新增 helper 提权验签通道：`--verify-process` 模式、`VerifyProcessRequest` 与 `HelperResponse.signature`；`helper_ops::verify_process_signature(pid)` 以提权句柄解析进程映像路径并执行同一嵌入式+catalog 验签；`Isobox::verify_process_signature(pid)` 在本地 `ProcessUnavailable` 时自动回退 helper，支持跨账户进程查询；
+  - 尚未实现：时间戳验证、吊销检查、进程创建缓存、签名条件接入文件/注册表/网络规则与驱动/WFP 以及 VM 验证。
 
 ---
 

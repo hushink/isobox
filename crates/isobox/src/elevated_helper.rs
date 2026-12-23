@@ -29,12 +29,13 @@ use crate::helper::{
     DnsPolicyRequest, HELPER_PATH_ENV, HelperClient, HelperCommand, HelperError,
     HelperProtocolError, HelperRequest, HelperResponse, InboundRulesRequest, NetworkRulesRequest,
     ProcessAction, ProcessControlRequest, ProcessListControlRequest, ProxyPolicyRequest,
-    resolve_helper_path,
+    VerifyProcessRequest, resolve_helper_path,
 };
 use crate::id::BoxId;
 use crate::inbound_rules::InboundRuleSet;
 use crate::net_rules::NetworkRuleSet;
 use crate::proxy::ProxyPolicy;
+use crate::signature::ProcessSignature;
 use crate::platform::{PlatformError, crypto, pipe};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -374,6 +375,49 @@ impl HelperClient for ElevatedHelper {
         spawned.reap();
         match result? {
             HelperResponse::Ok { .. } => Ok(()),
+            HelperResponse::Err { message, .. } => Err(HelperError::Rejected(message)),
+        }
+    }
+
+    fn verify_process_signature(&self, pid: u32) -> Result<ProcessSignature, HelperError> {
+        self.check_elevation_path()?;
+        let nonce = crypto::generate_nonce()?;
+        let pipe_name = format!(r"\\.\pipe\isobox-{nonce}");
+        let spawned = match self.mode {
+            LaunchMode::Direct => Spawned::Std(spawn_direct(
+                &self.helper_path,
+                &pipe_name,
+                Some("--verify-process"),
+            )?),
+            LaunchMode::Elevate => Spawned::Elevated(spawn_elevated(
+                &self.helper_path,
+                &pipe_name,
+                Some("--verify-process"),
+            )?),
+        };
+        let mut conn = match pipe::listen_once(&pipe_name, CONNECT_TIMEOUT) {
+            Ok(conn) => conn,
+            Err(e) => {
+                spawned.reap();
+                return Err(e.into());
+            }
+        };
+        let result = (|| -> Result<HelperResponse, HelperError> {
+            let request = VerifyProcessRequest::new(nonce.clone(), pid);
+            let text = request.to_line().map_err(HelperProtocolError::from)?;
+            conn.write_line(&text)?;
+            let line = conn.read_line(MAX_LINE)?;
+            Ok(HelperResponse::from_line(&line, &nonce)?)
+        })();
+        spawned.reap();
+        match result? {
+            HelperResponse::Ok {
+                signature: Some(signature),
+                ..
+            } => Ok(signature),
+            HelperResponse::Ok { .. } => Err(HelperError::Rejected(
+                "helper returned no process signature".to_string(),
+            )),
             HelperResponse::Err { message, .. } => Err(HelperError::Rejected(message)),
         }
     }

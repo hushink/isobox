@@ -44,6 +44,7 @@ use crate::rules::{FileRuleStore, RuleError, RuleSet, RuleStore};
 use crate::runtime::{
     self, BoxState, BoxSummary, ProcessInfo, SessionInfo, SessionRegistry, SessionState,
 };
+use crate::signature::{ProcessSignature, SignatureError};
 use crate::snapshot::{
     self, ExportArea, RestoreOptions, RestoreOutcome, RestorePlan, SnapshotDiff, SnapshotError,
 };
@@ -608,6 +609,18 @@ impl Isobox {
     pub fn proxy_status(&self, id: &BoxId) -> Result<Option<ProxyInfo>, IsoboxError> {
         self.store.get(id)?;
         Ok(self.sessions.proxy_info(id))
+    }
+
+    /// Verify a process executable's Authenticode signature, falling back to
+    /// the elevated helper when the host user cannot open the process.
+    pub fn verify_process_signature(&self, pid: u32) -> Result<ProcessSignature, IsoboxError> {
+        match crate::signature::verify_process_signature(pid) {
+            Ok(signature) => Ok(signature),
+            Err(SignatureError::ProcessUnavailable(_)) => {
+                Ok(self.helper.verify_process_signature(pid)?)
+            }
+            Err(e) => Err(IsoboxError::Signature(e)),
+        }
     }
 
     pub fn box_cleanup_policy(&self, id: &BoxId) -> Result<CleanupPolicy, IsoboxError> {
@@ -1659,6 +1672,7 @@ pub enum IsoboxError {
     DnsPolicy(DnsPolicyError),
     ProxyPolicy(ProxyPolicyError),
     Proxy(ProxyError),
+    Signature(SignatureError),
     Audit(AuditError),
     Persistence(SnapshotMetaError),
     SessionActive(BoxId),
@@ -1690,6 +1704,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::DnsPolicy(e) => write!(f, "{e}"),
             IsoboxError::ProxyPolicy(e) => write!(f, "{e}"),
             IsoboxError::Proxy(e) => write!(f, "{e}"),
+            IsoboxError::Signature(e) => write!(f, "{e}"),
             IsoboxError::Audit(e) => write!(f, "{e}"),
             IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
@@ -1807,6 +1822,12 @@ impl From<ProxyPolicyError> for IsoboxError {
 impl From<ProxyError> for IsoboxError {
     fn from(e: ProxyError) -> Self {
         IsoboxError::Proxy(e)
+    }
+}
+
+impl From<SignatureError> for IsoboxError {
+    fn from(e: SignatureError) -> Self {
+        IsoboxError::Signature(e)
     }
 }
 
