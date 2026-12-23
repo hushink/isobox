@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::audit::AuditError;
 use crate::audit_log::{
-    AuditLogError, AuditLogExportInfo, AuditLogPage, AuditLogQuery, AuditLogRecord, AuditLogStore,
-    AuditSummary, AuditSyncOutcome, AuditTimelineBucket, FileAuditLogStore,
-    AUDIT_LOG_MAX_LIMIT, AUDIT_SYNC_MAX_BATCHES,
+    AuditLogError, AuditLogExportFormat, AuditLogExportInfo, AuditLogPage, AuditLogQuery,
+    AuditLogRecord, AuditLogStore, AuditSummary, AuditSyncOutcome, AuditTimelineBucket,
+    FileAuditLogStore, AUDIT_LOG_MAX_LIMIT, AUDIT_SYNC_MAX_BATCHES,
 };
 use crate::box_archive::{BoxArchiveError, BoxArchiveInfo, BoxArchiveManifest};
 use crate::capabilities::{Capabilities, ErrorDetail, LIBRARY_FEATURES};
@@ -1572,6 +1572,17 @@ impl Isobox {
         query: &AuditLogQuery,
         dest: &Path,
     ) -> Result<AuditLogExportInfo, IsoboxError> {
+        self.export_audit_log_with_format(id, query, dest, AuditLogExportFormat::Jsonl)
+    }
+
+    /// Export filtered audit log records as JSON Lines or CSV (UTF-8 header).
+    pub fn export_audit_log_with_format(
+        &self,
+        id: &BoxId,
+        query: &AuditLogQuery,
+        dest: &Path,
+        format: AuditLogExportFormat,
+    ) -> Result<AuditLogExportInfo, IsoboxError> {
         self.store.get(id)?;
         query.validate()?;
         if dest.exists() {
@@ -1590,6 +1601,13 @@ impl Isobox {
             let mut out = std::fs::File::create(&tmp).map_err(AuditLogError::Io)?;
             let mut records = 0u64;
             let mut bytes = 0u64;
+            if format == AuditLogExportFormat::Csv {
+                const HEADER: &str =
+                    "seq,timestamp_ms,pid,process,path,access,result,rule_index,rule_id,redirect\n";
+                std::io::Write::write_all(&mut out, HEADER.as_bytes())
+                    .map_err(AuditLogError::Io)?;
+                bytes = bytes.saturating_add(HEADER.len() as u64);
+            }
             let mut after_seq = query.after_seq;
             loop {
                 let page_query = AuditLogQuery {
@@ -1606,12 +1624,19 @@ impl Isobox {
                 let page = self.audit_log_store.query(id, &page_query)?;
                 let last_seq = page.records.last().map(|record| record.seq);
                 for record in &page.records {
-                    let line = serde_json::to_vec(record)
-                        .map_err(|e| AuditLogError::Json(e))?;
+                    let mut line = match format {
+                        AuditLogExportFormat::Jsonl => {
+                            let mut line = serde_json::to_vec(record)
+                                .map_err(AuditLogError::Json)?;
+                            line.push(b'\n');
+                            line
+                        }
+                        AuditLogExportFormat::Csv => csv_line(record).into_bytes(),
+                    };
                     std::io::Write::write_all(&mut out, &line).map_err(AuditLogError::Io)?;
-                    std::io::Write::write_all(&mut out, b"\n").map_err(AuditLogError::Io)?;
                     records = records.saturating_add(1);
-                    bytes = bytes.saturating_add(line.len() as u64 + 1);
+                    bytes = bytes.saturating_add(line.len() as u64);
+                    line.clear();
                 }
                 if !page.has_more {
                     break;
@@ -2777,6 +2802,47 @@ impl Isobox {
                 .map_err(IsoboxError::from),
         }
     }
+}
+
+fn csv_escape(value: &str) -> String {
+    if value
+        .chars()
+        .any(|c| matches!(c, ',' | '"' | '\n' | '\r'))
+    {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn csv_line(record: &AuditLogRecord) -> String {
+    let access = match record.access {
+        crate::rules::RuleAccess::Read => "read",
+        crate::rules::RuleAccess::Write => "write",
+        crate::rules::RuleAccess::Delete => "delete",
+        crate::rules::RuleAccess::Any => "any",
+    };
+    let result = match record.result {
+        crate::audit::AuditResult::Allowed => "allowed",
+        crate::audit::AuditResult::Blocked => "blocked",
+        crate::audit::AuditResult::Isolated => "isolated",
+    };
+    format!(
+        "{},{},{},{},{},{},{},{},{},{}\n",
+        record.seq,
+        record.timestamp_ms,
+        record.pid,
+        csv_escape(&record.process),
+        csv_escape(&record.path),
+        access,
+        result,
+        record
+            .rule_index
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+        record.rule_id.map(|v| v.to_string()).unwrap_or_default(),
+        csv_escape(record.redirect.as_deref().unwrap_or("")),
+    )
 }
 
 fn create_snapshot_recorded(

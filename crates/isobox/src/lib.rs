@@ -48,8 +48,9 @@ pub use audit::{
     AuditBatch, AuditDetailBatch, AuditDetailRecord, AuditError, AuditRecord, AuditResult,
 };
 pub use audit_log::{
-    AuditLogError, AuditLogExportInfo, AuditLogPage, AuditLogQuery, AuditLogRecord, AuditLogStore,
-    AuditSummary, AuditSyncOutcome, AuditTimelineBucket, FileAuditLogStore,
+    AuditLogError, AuditLogExportFormat, AuditLogExportInfo, AuditLogPage, AuditLogQuery,
+    AuditLogRecord, AuditLogStore, AuditSummary, AuditSyncOutcome, AuditTimelineBucket,
+    FileAuditLogStore,
 };
 pub use box_archive::{BOX_ARCHIVE_VERSION, BoxArchiveError, BoxArchiveInfo};
 pub use capabilities::{Capabilities, ErrorDetail, LIBRARY_FEATURES};
