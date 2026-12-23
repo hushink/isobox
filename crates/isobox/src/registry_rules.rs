@@ -81,9 +81,32 @@ impl From<RegistryRuleError> for MetadataStoreError {
     }
 }
 
+impl RegistryRule {
+    pub fn rule_id(&self) -> Result<u64, RegistryRuleError> {
+        let path = normalize_registry_path(&self.path)?;
+        let process = match &self.process {
+            Some(process) => Some(
+                normalize_process(process)
+                    .map_err(|e| RegistryRuleError::InvalidRule(e.to_string()))?,
+            ),
+            None => None,
+        };
+        Ok(crate::rules::stable_rule_id(
+            self.action,
+            self.access,
+            process.as_deref(),
+            &path,
+        ))
+    }
+}
+
 impl RegistryRuleSet {
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    pub fn rule_ids(&self) -> Result<Vec<u64>, RegistryRuleError> {
+        self.rules.iter().map(RegistryRule::rule_id).collect()
     }
 
     pub fn validate(&self) -> Result<(), RegistryRuleError> {

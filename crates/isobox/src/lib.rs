@@ -34,7 +34,9 @@ pub mod snapshot;
 pub mod store;
 
 pub use api::{Isobox, IsoboxError, SessionHandle, StartSpec};
-pub use audit::{AuditBatch, AuditError, AuditRecord, AuditResult};
+pub use audit::{
+    AuditBatch, AuditDetailBatch, AuditDetailRecord, AuditError, AuditRecord, AuditResult,
+};
 pub use cleanup::{CleanupPolicy, CleanupPolicyStore, FileCleanupPolicyStore};
 pub use connection::{ConnectionInfo, ConnectionProtocol, TcpConnectionState};
 pub use dns_policy::{

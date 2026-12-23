@@ -58,6 +58,7 @@ const IOCTL_QUERY_DRIVER_VERSION: u32 = 0x0022_A010;
 const IOCTL_QUERY_STATUS: u32 = 0x0022_6014;
 const IOCTL_SET_BOX_RULES: u32 = 0x0022_A018;
 const IOCTL_QUERY_AUDIT: u32 = 0x0022_601C;
+const IOCTL_QUERY_AUDIT_DETAILS: u32 = 0x0022_6034;
 const IOCTL_SET_BOX_AUDIT: u32 = 0x0022_A020;
 const IOCTL_SET_BOX_REGISTRY_RULES: u32 = 0x0022_A024;
 const IOCTL_SET_BOX_PROCESS_RULES: u32 = 0x0022_A028;
@@ -65,6 +66,12 @@ const IOCTL_SET_BOX_REGISTRY_VALUE_RULES: u32 = 0x0022_A02C;
 const IOCTL_SET_ICMP_RULES: u32 = 0x0022_A030;
 const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
 const DRIVER_CAPABILITY_AUDIT_QUERY: u32 = 2;
+const DRIVER_CAPABILITY_FILE_RULES: u32 = 4;
+const DRIVER_CAPABILITY_REGISTRY_RULES: u32 = 8;
+const DRIVER_CAPABILITY_PROCESS_RULES: u32 = 16;
+const DRIVER_CAPABILITY_REGISTRY_VALUE_RULES: u32 = 32;
+const DRIVER_CAPABILITY_ICMP_RULES: u32 = 64;
+const DRIVER_CAPABILITY_AUDIT_DETAILS: u32 = 128;
 const FLT_FILE_NAME_NORMALIZED: u32 = 0x0000_0001;
 const FLT_FILE_NAME_OPENED: u32 = 0x0000_0002;
 const FLT_FILE_NAME_QUERY_DEFAULT: u32 = 0x0000_0100;
@@ -121,6 +128,7 @@ const _: () = assert!(IOCTL_QUERY_DRIVER_VERSION == ctl_code(0x22, 0x804, 0, 2))
 const _: () = assert!(IOCTL_QUERY_STATUS == ctl_code(0x22, 0x805, 0, 1));
 const _: () = assert!(IOCTL_SET_BOX_RULES == ctl_code(0x22, 0x806, 0, 2));
 const _: () = assert!(IOCTL_QUERY_AUDIT == ctl_code(0x22, 0x807, 0, 1));
+const _: () = assert!(IOCTL_QUERY_AUDIT_DETAILS == ctl_code(0x22, 0x80D, 0, 1));
 const _: () = assert!(IOCTL_SET_BOX_AUDIT == ctl_code(0x22, 0x808, 0, 2));
 const _: () = assert!(IOCTL_SET_BOX_REGISTRY_RULES == ctl_code(0x22, 0x809, 0, 2));
 const _: () = assert!(IOCTL_SET_BOX_PROCESS_RULES == ctl_code(0x22, 0x80A, 0, 2));
@@ -276,6 +284,7 @@ static POLICY_COUNT: AtomicUsize = AtomicUsize::new(0);
 struct CompiledRule {
     enabled: bool,
     index: u32,
+    id: u64,
     action: u32,
     access: u32,
     process: Vec<u16>,
@@ -429,6 +438,7 @@ pub(crate) static REG_VALUE_RULES: ValueRuleTable = ValueRuleTable::new();
 
 const AUDIT_MAX_PROCESS_CHARS: usize = 64;
 const AUDIT_MAX_PATH_CHARS: usize = 512;
+const AUDIT_MAX_REDIRECT_CHARS: usize = 1024;
 
 #[derive(Clone)]
 struct StoredAuditRecord {
@@ -437,9 +447,11 @@ struct StoredAuditRecord {
     result: u32,
     access: u32,
     rule_index: u32,
+    rule_id: u64,
     pid: u32,
     process: Vec<u16>,
     path: Vec<u16>,
+    redirect: Vec<u16>,
 }
 
 struct AuditEntry {
@@ -539,6 +551,30 @@ pub(crate) fn record_audit(
     access: u32,
     rule_index: u32,
 ) {
+    record_audit_detail(
+        box_id,
+        pid,
+        process,
+        path,
+        &[],
+        result,
+        access,
+        rule_index,
+        0,
+    );
+}
+
+pub(crate) fn record_audit_detail(
+    box_id: &[u8; 32],
+    pid: u32,
+    process: &[u16],
+    path: &[u16],
+    redirect: &[u16],
+    result: u32,
+    access: u32,
+    rule_index: u32,
+    rule_id: u64,
+) {
     let timestamp_ticks = current_time_ticks();
     AUDITS.locked(|items| {
         let Some(entry) = items.iter_mut().find(|entry| &entry.box_id == box_id) else {
@@ -556,9 +592,11 @@ pub(crate) fn record_audit(
             result,
             access,
             rule_index,
+            rule_id,
             pid,
             process: truncate_units(process, AUDIT_MAX_PROCESS_CHARS),
             path: truncate_units(path, AUDIT_MAX_PATH_CHARS),
+            redirect: truncate_units(redirect, AUDIT_MAX_REDIRECT_CHARS),
         });
     });
 }
@@ -1128,6 +1166,7 @@ unsafe fn compile_box_rules(
         compiled.push(CompiledRule {
             enabled: rule.enabled == 1,
             index,
+            id: rules::rule_id(rule.action, rule.access, &process, &path),
             action: rule.action,
             access: rule.access,
             process,
@@ -1293,6 +1332,79 @@ unsafe fn handle_query_audit(
         })
         .collect();
     let response = audit::encode_audit_response(
+        &refs,
+        after_seq,
+        dropped,
+        max_records,
+        output_len as usize,
+    );
+    if response.is_empty() || response.len() > output_len as usize {
+        return Err(STATUS_BUFFER_TOO_SMALL);
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(response.as_ptr(), buffer, response.len());
+    }
+    Ok(response.len() as u32)
+}
+
+unsafe fn handle_query_audit_details(
+    buffer: *mut u8,
+    input_len: u32,
+    output_len: u32,
+) -> Result<u32, NTSTATUS> {
+    if buffer.is_null()
+        || input_len == 0
+        || output_len < audit::AUDIT_RESPONSE_HEADER_BYTES as u32
+    {
+        return Err(STATUS_BUFFER_TOO_SMALL);
+    }
+    let (box_id, token, after_seq, max_records) = {
+        let input = unsafe { core::slice::from_raw_parts(buffer as *const u8, input_len as usize) };
+        let Some(view) = audit::parse_audit_detail_query(input) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        if view.box_id.len() != 32 || view.token.len() != audit::AUDIT_TOKEN_BYTES {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mut box_id = [0u8; 32];
+        box_id.copy_from_slice(view.box_id);
+        let mut token = [0u8; audit::AUDIT_TOKEN_BYTES];
+        token.copy_from_slice(view.token);
+        (box_id, token, view.after_seq, view.max_records)
+    };
+    let snapshot = AUDITS.locked(|items| {
+        let entry = items.iter().find(|entry| entry.box_id == box_id)?;
+        if !audit::tokens_equal(&entry.token, &token) {
+            return None;
+        }
+        let dropped = entry.dropped;
+        let records: Vec<StoredAuditRecord> = entry
+            .records
+            .iter()
+            .filter(|record| record.seq > after_seq)
+            .cloned()
+            .collect();
+        Some((dropped, records))
+    });
+    let Some((dropped, records)) = snapshot else {
+        return Err(STATUS_ACCESS_DENIED);
+    };
+    let refs: Vec<audit::AuditDetailRecordRef<'_>> = records
+        .iter()
+        .map(|record| audit::AuditDetailRecordRef {
+            seq: record.seq,
+            timestamp_ticks: record.timestamp_ticks,
+            result: record.result,
+            access: record.access,
+            rule_index: record.rule_index,
+            rule_id: record.rule_id,
+            pid: record.pid,
+            process: &record.process,
+            path: &record.path,
+            redirect: &record.redirect,
+        })
+        .collect();
+    let response = audit::encode_audit_detail_response(
         &refs,
         after_seq,
         dropped,
@@ -3156,6 +3268,11 @@ unsafe fn handle_virtual_rename_request(
     } else {
         0
     };
+    let redirect_dos: Vec<u16> = if audit_on {
+        virt::virtual_path_to_dos(&policy.virtual_root, &target_virtual_nt).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let outside = !precreate::path_within(&policy.box_dir, &target_host_nt)
         && !precreate::path_within(&policy.profile_dir, &target_host_nt);
     let mut audited = false;
@@ -3176,28 +3293,32 @@ unsafe fn handle_virtual_rename_request(
                 }
                 match rule.action {
                     rules::RULE_ACTION_BLOCK => {
-                        record_audit(
+                        record_audit_detail(
                             &policy.box_id,
                             pid,
                             &process_name,
                             &target_dos,
+                            &[],
                             audit::AUDIT_RESULT_BLOCKED,
                             access_mask,
                             rule.index,
+                            rule.id,
                         );
                         unsafe { restore_pending_delete_source(policy, &source_resolved, pending) };
                         return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
                     }
                     rules::RULE_ACTION_ALLOW => {
                         if outside && !target_protected {
-                            record_audit(
+                            record_audit_detail(
                                 &policy.box_id,
                                 pid,
                                 &process_name,
                                 &target_dos,
+                                &[],
                                 audit::AUDIT_RESULT_ALLOWED,
                                 access_mask,
                                 rule.index,
+                                rule.id,
                             );
                             audited = true;
                         }
@@ -3205,14 +3326,16 @@ unsafe fn handle_virtual_rename_request(
                     rules::RULE_ACTION_ISOLATE => {
                         if outside && !target_protected {
                             target_route = virt::Route::VirtualWrite;
-                            record_audit(
+                            record_audit_detail(
                                 &policy.box_id,
                                 pid,
                                 &process_name,
                                 &target_dos,
+                                &redirect_dos,
                                 audit::AUDIT_RESULT_ISOLATED,
                                 access_mask,
                                 rule.index,
+                                rule.id,
                             );
                             audited = true;
                         }
@@ -3225,14 +3348,21 @@ unsafe fn handle_virtual_rename_request(
     }
     if !audited && audit_on {
         if let Some(result) = audit::file_route_audit_result(target_route) {
-            record_audit(
+            let redirect: &[u16] = if result == audit::AUDIT_RESULT_ISOLATED {
+                &redirect_dos
+            } else {
+                &[]
+            };
+            record_audit_detail(
                 &policy.box_id,
                 pid,
                 &process_name,
                 &target_dos,
+                redirect,
                 result,
                 access_mask,
                 u32::MAX,
+                0,
             );
         }
     }
@@ -3420,37 +3550,43 @@ unsafe fn handle_link_request(
                 }
                 match rule.action {
                     rules::RULE_ACTION_BLOCK => {
-                        record_audit(
+                        record_audit_detail(
                             &policy.box_id,
                             pid,
                             &process_name,
                             &target_resolved.dos_path,
+                            &[],
                             audit::AUDIT_RESULT_BLOCKED,
                             access_mask,
                             rule.index,
+                            rule.id,
                         );
                         return unsafe { complete_status(data, STATUS_ACCESS_DENIED) };
                     }
                     rules::RULE_ACTION_ALLOW => {
-                        record_audit(
+                        record_audit_detail(
                             &policy.box_id,
                             pid,
                             &process_name,
                             &target_resolved.dos_path,
+                            &[],
                             audit::AUDIT_RESULT_ALLOWED,
                             access_mask,
                             rule.index,
+                            rule.id,
                         );
                     }
                     rules::RULE_ACTION_ISOLATE => {
-                        record_audit(
+                        record_audit_detail(
                             &policy.box_id,
                             pid,
                             &process_name,
                             &target_resolved.dos_path,
+                            &[],
                             audit::AUDIT_RESULT_ISOLATED,
                             access_mask,
                             rule.index,
+                            rule.id,
                         );
                     }
                     _ => {}
@@ -3677,6 +3813,14 @@ unsafe fn virtualize_with_name(
     };
     let mut rule_route: Option<virt::Route> = None;
     let mut audited = false;
+    let redirect_dos: Vec<u16> =
+        if audit_on && matches!(access, virt::Access::Write | virt::Access::Delete) {
+            build_virt_path(policy, volume.drive, &volume.nt_name, host_path, false)
+                .and_then(|vpath| virt::virtual_path_to_dos(&policy.virtual_root, &vpath))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     if let Some(rule_set) = rule_set {
         if !rule_set.is_empty() {
             let outside = !precreate::path_within(&policy.box_dir, host_path)
@@ -3696,28 +3840,32 @@ unsafe fn virtualize_with_name(
                 }
                 match rule.action {
                     rules::RULE_ACTION_BLOCK => {
-                        record_audit(
+                        record_audit_detail(
                             &policy.box_id,
                             pid,
                             &process_name,
                             &resolved.dos_path,
+                            &[],
                             audit::AUDIT_RESULT_BLOCKED,
                             access_mask,
                             rule.index,
+                            rule.id,
                         );
                         return unsafe { deny_pre_create(data) };
                     }
                     rules::RULE_ACTION_ALLOW => {
                         if outside && !protected {
                             rule_route = Some(virt::Route::Host);
-                            record_audit(
+                            record_audit_detail(
                                 &policy.box_id,
                                 pid,
                                 &process_name,
                                 &resolved.dos_path,
+                                &[],
                                 audit::AUDIT_RESULT_ALLOWED,
                                 access_mask,
                                 rule.index,
+                                rule.id,
                             );
                             audited = true;
                         }
@@ -3729,14 +3877,16 @@ unsafe fn virtualize_with_name(
                                 virt::Access::Delete => rule_route = Some(virt::Route::VirtualDelete),
                                 _ => {}
                             }
-                            record_audit(
+                            record_audit_detail(
                                 &policy.box_id,
                                 pid,
                                 &process_name,
                                 &resolved.dos_path,
+                                &redirect_dos,
                                 audit::AUDIT_RESULT_ISOLATED,
                                 access_mask,
                                 rule.index,
+                                rule.id,
                             );
                             audited = true;
                         }
@@ -3753,14 +3903,21 @@ unsafe fn virtualize_with_name(
     };
     if !audited && audit_on {
         if let Some(result) = audit::file_route_audit_result(route) {
-            record_audit(
+            let redirect: &[u16] = if result == audit::AUDIT_RESULT_ISOLATED {
+                &redirect_dos
+            } else {
+                &[]
+            };
+            record_audit_detail(
                 &policy.box_id,
                 pid,
                 &process_name,
                 &resolved.dos_path,
+                redirect,
                 result,
                 access_mask,
                 u32::MAX,
+                0,
             );
         }
     }
@@ -4994,7 +5151,14 @@ unsafe fn handle_query_driver_status(
         core::ptr::write_unaligned(buffer.add(4) as *mut u32, icmp::ICMP_WIRE_VERSION);
         core::ptr::write_unaligned(
             buffer.add(8) as *mut u32,
-            DRIVER_CAPABILITY_STATUS_QUERY | DRIVER_CAPABILITY_AUDIT_QUERY,
+            DRIVER_CAPABILITY_STATUS_QUERY
+                | DRIVER_CAPABILITY_AUDIT_QUERY
+                | DRIVER_CAPABILITY_FILE_RULES
+                | DRIVER_CAPABILITY_REGISTRY_RULES
+                | DRIVER_CAPABILITY_PROCESS_RULES
+                | DRIVER_CAPABILITY_REGISTRY_VALUE_RULES
+                | DRIVER_CAPABILITY_ICMP_RULES
+                | DRIVER_CAPABILITY_AUDIT_DETAILS,
         );
     }
     STATUS_SUCCESS
@@ -5030,6 +5194,14 @@ unsafe extern "C" fn dispatch_device_control(
                     status
                 } else if ioctl == IOCTL_QUERY_AUDIT {
                     match handle_query_audit(buffer as *mut u8, input_len, output_len) {
+                        Ok(len) => {
+                            information = len as u64;
+                            STATUS_SUCCESS
+                        }
+                        Err(status) => status,
+                    }
+                } else if ioctl == IOCTL_QUERY_AUDIT_DETAILS {
+                    match handle_query_audit_details(buffer as *mut u8, input_len, output_len) {
                         Ok(len) => {
                             information = len as u64;
                             STATUS_SUCCESS

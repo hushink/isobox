@@ -98,6 +98,44 @@ fn fold(c: u16) -> u16 {
 
 /// Case-insensitive Windows glob matching. `*` and `?` stay within one path
 /// component; `**` may cross separators.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn fnv_u32(hash: u64, value: u32) -> u64 {
+    fnv_bytes(hash, &value.to_le_bytes())
+}
+
+fn fnv_units(hash: u64, units: &[u16]) -> u64 {
+    let mut hash = fnv_u32(hash, units.len() as u32);
+    for &unit in units {
+        hash = fnv_bytes(hash, &fold(unit).to_le_bytes());
+    }
+    hash
+}
+
+/// Stable content ID for a file/registry rule, independent of its position in
+/// the rule set and of ASCII case. Zero means "no rule ID" on the wire.
+pub fn rule_id(action: u32, access: u32, process: &[u16], path: &[u16]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    hash = fnv_u32(hash, action);
+    hash = fnv_u32(hash, access);
+    hash = fnv_units(hash, process);
+    hash = fnv_units(hash, path);
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
 pub fn glob_match(pattern: &[u16], text: &[u16]) -> bool {
     let mut dp = vec![false; text.len() + 1];
     dp[0] = true;

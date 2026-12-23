@@ -17,7 +17,7 @@ use windows::core::PCWSTR;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audit::{AuditBatch, AuditRecord, AuditResult};
+use crate::audit::{AuditBatch, AuditDetailBatch, AuditDetailRecord, AuditRecord, AuditResult};
 use crate::icmp_rules::IcmpRuleSet;
 use crate::id::BoxId;
 use crate::net_rules::NetworkRuleAction;
@@ -32,6 +32,12 @@ pub const DRIVER_DEVICE_PATH: &str = r"\\.\IsoboxControl";
 pub const DRIVER_STATUS_DEVICE_PATH: &str = r"\\.\IsoboxStatus";
 pub const DRIVER_CAPABILITY_STATUS_QUERY: u32 = 1;
 pub const DRIVER_CAPABILITY_AUDIT_QUERY: u32 = 2;
+pub const DRIVER_CAPABILITY_FILE_RULES: u32 = 4;
+pub const DRIVER_CAPABILITY_REGISTRY_RULES: u32 = 8;
+pub const DRIVER_CAPABILITY_PROCESS_RULES: u32 = 16;
+pub const DRIVER_CAPABILITY_REGISTRY_VALUE_RULES: u32 = 32;
+pub const DRIVER_CAPABILITY_ICMP_RULES: u32 = 64;
+pub const DRIVER_CAPABILITY_AUDIT_DETAILS: u32 = 128;
 
 const FILE_DEVICE_UNKNOWN: u32 = 0x22;
 const FILE_WRITE_DATA_ACCESS: u32 = 0x2;
@@ -108,6 +114,12 @@ pub const IOCTL_ISOBOX_QUERY_AUDIT: u32 = ctl_code(
     METHOD_BUFFERED,
     FILE_READ_DATA_ACCESS,
 );
+pub const IOCTL_ISOBOX_QUERY_AUDIT_DETAILS: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x80D,
+    METHOD_BUFFERED,
+    FILE_READ_DATA_ACCESS,
+);
 pub const IOCTL_ISOBOX_SET_BOX_AUDIT: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x808,
@@ -121,6 +133,7 @@ pub const DRIVER_REGISTRY_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_PROCESS_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_REGISTRY_VALUE_RULE_PROTOCOL_VERSION: u32 = 1;
 pub const DRIVER_AUDIT_PROTOCOL_VERSION: u32 = 1;
+pub const DRIVER_AUDIT_DETAIL_PROTOCOL_VERSION: u32 = 2;
 const AUDIT_MAX_RECORDS_PER_QUERY: u32 = 256;
 const MAX_ICMP_CIDRS: usize = 4096;
 
@@ -240,6 +253,18 @@ pub trait DriverClient {
             "driver audit query not supported by driver client".to_string(),
         ))
     }
+
+    fn query_audit_details(
+        &self,
+        _box_id: &BoxId,
+        _token: &[u8; 32],
+        _after_seq: u64,
+        _max_records: u32,
+    ) -> Result<AuditDetailBatch, DriverError> {
+        Err(DriverError::Unavailable(
+            "driver audit detail query not supported by driver client".to_string(),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +284,10 @@ impl DriverStatus {
     pub fn compatible(&self) -> bool {
         self.protocol == DRIVER_PROTOCOL_VERSION
             && self.icmp_protocol == DRIVER_ICMP_PROTOCOL_VERSION
+    }
+
+    pub fn supports(&self, capability: u32) -> bool {
+        self.capabilities & capability == capability
     }
 }
 
@@ -349,18 +378,49 @@ pub fn encode_audit_query(
     after_seq: u64,
     max_records: u32,
 ) -> Result<Vec<u8>, DriverError> {
+    encode_audit_query_with_version(
+        DRIVER_AUDIT_PROTOCOL_VERSION,
+        box_id,
+        token,
+        after_seq,
+        max_records,
+    )
+}
+
+fn encode_audit_query_with_version(
+    version: u32,
+    box_id: &BoxId,
+    token: &[u8; 32],
+    after_seq: u64,
+    max_records: u32,
+) -> Result<Vec<u8>, DriverError> {
     if max_records == 0 || max_records > AUDIT_MAX_RECORDS_PER_QUERY {
         return Err(DriverError::Protocol(format!(
             "audit max_records must be 1..={AUDIT_MAX_RECORDS_PER_QUERY}"
         )));
     }
     let mut buf = Vec::new();
-    write_u32(&mut buf, DRIVER_AUDIT_PROTOCOL_VERSION);
+    write_u32(&mut buf, version);
     write_utf16_string(&mut buf, box_id.as_str());
     buf.extend_from_slice(token);
     write_u64(&mut buf, after_seq);
     write_u32(&mut buf, max_records);
     Ok(buf)
+}
+
+pub fn encode_audit_detail_query(
+    box_id: &BoxId,
+    token: &[u8; 32],
+    after_seq: u64,
+    max_records: u32,
+) -> Result<Vec<u8>, DriverError> {
+    encode_audit_query_with_version(
+        DRIVER_AUDIT_DETAIL_PROTOCOL_VERSION,
+        box_id,
+        token,
+        after_seq,
+        max_records,
+    )
 }
 
 pub fn query_box_audit(
@@ -370,6 +430,20 @@ pub fn query_box_audit(
     after_seq: u64,
 ) -> Result<AuditBatch, DriverError> {
     client.query_audit(box_id, token, after_seq, crate::audit::AUDIT_QUERY_LIMIT)
+}
+
+pub fn query_box_audit_details(
+    client: &dyn DriverClient,
+    box_id: &BoxId,
+    token: &[u8; 32],
+    after_seq: u64,
+) -> Result<AuditDetailBatch, DriverError> {
+    client.query_audit_details(
+        box_id,
+        token,
+        after_seq,
+        crate::audit::AUDIT_QUERY_LIMIT,
+    )
 }
 
 pub fn decode_audit_batch(bytes: &[u8]) -> Result<AuditBatch, DriverError> {
@@ -463,6 +537,100 @@ pub fn decode_audit_batch(bytes: &[u8]) -> Result<AuditBatch, DriverError> {
 fn filetime_to_unix_ms(ticks: u64) -> u64 {
     const FILETIME_EPOCH_DIFF: u64 = 116_444_736_000_000_000;
     ticks.saturating_sub(FILETIME_EPOCH_DIFF) / 10_000
+}
+
+pub fn decode_audit_detail_batch(bytes: &[u8]) -> Result<AuditDetailBatch, DriverError> {
+    let mut pos = 0;
+    let version = read_u32(bytes, &mut pos)?;
+    if version != DRIVER_AUDIT_DETAIL_PROTOCOL_VERSION {
+        return Err(DriverError::Protocol(format!(
+            "unsupported audit detail version {version}"
+        )));
+    }
+    let reserved = read_u32(bytes, &mut pos)?;
+    if reserved != 0 {
+        return Err(DriverError::Protocol(format!(
+            "unexpected audit detail reserved field {reserved}"
+        )));
+    }
+    let dropped = read_u64(bytes, &mut pos)?;
+    let next_seq = read_u64(bytes, &mut pos)?;
+    let has_more = read_u32(bytes, &mut pos)?;
+    if has_more > 1 {
+        return Err(DriverError::Protocol(format!(
+            "invalid audit detail has_more flag {has_more}"
+        )));
+    }
+    let count = read_u32(bytes, &mut pos)?;
+    if count > AUDIT_MAX_RECORDS_PER_QUERY {
+        return Err(DriverError::Protocol(format!(
+            "audit detail record count {count} exceeds limit"
+        )));
+    }
+    let mut records = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let seq = read_u64(bytes, &mut pos)?;
+        let timestamp_ticks = read_u64(bytes, &mut pos)?;
+        let result = match read_u32(bytes, &mut pos)? {
+            0 => AuditResult::Allowed,
+            1 => AuditResult::Blocked,
+            2 => AuditResult::Isolated,
+            other => {
+                return Err(DriverError::Protocol(format!(
+                    "invalid audit detail result {other}"
+                )));
+            }
+        };
+        let access = match read_u32(bytes, &mut pos)? {
+            1 => RuleAccess::Read,
+            2 => RuleAccess::Write,
+            4 => RuleAccess::Delete,
+            7 => RuleAccess::Any,
+            other => {
+                return Err(DriverError::Protocol(format!(
+                    "invalid audit detail access mask {other}"
+                )));
+            }
+        };
+        let rule_index_raw = read_u32(bytes, &mut pos)?;
+        let rule_index = (rule_index_raw != u32::MAX).then_some(rule_index_raw);
+        let pid = read_u32(bytes, &mut pos)?;
+        let process = read_utf16_string(bytes, &mut pos)?;
+        let path = read_utf16_string(bytes, &mut pos)?;
+        let redirect_raw = read_utf16_string(bytes, &mut pos)?;
+        let redirect = (!redirect_raw.is_empty()).then_some(redirect_raw);
+        let rule_id_raw = read_u64(bytes, &mut pos)?;
+        let rule_id = (rule_id_raw != 0).then_some(rule_id_raw);
+        records.push(AuditDetailRecord {
+            seq,
+            timestamp_ms: filetime_to_unix_ms(timestamp_ticks),
+            pid,
+            process,
+            path,
+            access,
+            result,
+            rule_index,
+            rule_id,
+            redirect,
+        });
+    }
+    if pos != bytes.len() {
+        return Err(DriverError::Protocol(
+            "trailing bytes in audit detail response".to_string(),
+        ));
+    }
+    let has_more = has_more == 1;
+    if has_more && records.is_empty() {
+        return Err(DriverError::Protocol(
+            "audit detail response sets has_more without records".to_string(),
+        ));
+    }
+    Ok(AuditDetailBatch {
+        records,
+        next_seq,
+        dropped,
+        has_more,
+    })
 }
 
 pub fn apply_box_registry_rules(
@@ -1331,6 +1499,42 @@ impl DriverClient for KernelDriverClient {
             )));
         }
         decode_audit_batch(&output[..returned as usize])
+    }
+
+    fn query_audit_details(
+        &self,
+        box_id: &BoxId,
+        token: &[u8; 32],
+        after_seq: u64,
+        max_records: u32,
+    ) -> Result<AuditDetailBatch, DriverError> {
+        let handle = open_status_device()?;
+        let input = encode_audit_detail_query(box_id, token, after_seq, max_records)?;
+        let mut output = vec![0u8; 64 * 1024];
+        let mut returned = 0u32;
+        unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_ISOBOX_QUERY_AUDIT_DETAILS,
+                Some(input.as_ptr() as *const c_void),
+                input.len() as u32,
+                Some(output.as_mut_ptr() as *mut c_void),
+                output.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .map_err(|e| {
+            DriverError::Rejected(format!(
+                "DeviceIoControl(0x{IOCTL_ISOBOX_QUERY_AUDIT_DETAILS:08x}): {e}"
+            ))
+        })?;
+        if returned as usize > output.len() {
+            return Err(DriverError::Protocol(format!(
+                "audit detail reply length {returned} exceeds buffer"
+            )));
+        }
+        decode_audit_detail_batch(&output[..returned as usize])
     }
 }
 

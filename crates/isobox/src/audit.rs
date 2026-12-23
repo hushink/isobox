@@ -45,6 +45,31 @@ pub struct AuditBatch {
     pub has_more: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditDetailRecord {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub pid: u32,
+    pub process: String,
+    pub path: String,
+    pub access: RuleAccess,
+    pub result: AuditResult,
+    pub rule_index: Option<u32>,
+    /// Stable rule content hash matching `FileRule::rule_id` /
+    /// `RegistryRule::rule_id`, when a rule matched.
+    pub rule_id: Option<u64>,
+    /// Where an isolated operation was redirected inside the box.
+    pub redirect: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditDetailBatch {
+    pub records: Vec<AuditDetailRecord>,
+    pub next_seq: u64,
+    pub dropped: u64,
+    pub has_more: bool,
+}
+
 #[derive(Debug)]
 pub enum AuditError {
     NotConfigured(BoxId),

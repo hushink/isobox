@@ -866,6 +866,25 @@ impl Isobox {
         )?)
     }
 
+    /// Query extended kernel audit records including isolated redirect targets
+    /// and stable rule IDs.
+    pub fn query_audit_details(
+        &self,
+        id: &BoxId,
+        after_seq: u64,
+    ) -> Result<crate::audit::AuditDetailBatch, IsoboxError> {
+        self.store.get(id)?;
+        let box_dir = self.store.layout().box_dir(id);
+        let token = crate::audit::read_token(&box_dir)?
+            .ok_or_else(|| AuditError::NotConfigured(id.clone()))?;
+        Ok(crate::driver::query_box_audit_details(
+            &crate::driver::KernelDriverClient,
+            id,
+            &token,
+            after_seq,
+        )?)
+    }
+
     pub fn create_box(
         &self,
         display_name: &str,

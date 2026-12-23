@@ -101,9 +101,94 @@ impl From<serde_json::Error> for RuleError {
     }
 }
 
+impl FileRule {
+    /// Stable content hash shared with the kernel driver's audit `rule_id`.
+    pub fn rule_id(&self) -> Result<u64, RuleError> {
+        let path = normalize_path(&self.path)?;
+        let process = match &self.process {
+            Some(process) => Some(normalize_process(process)?),
+            None => None,
+        };
+        Ok(stable_rule_id(
+            self.action,
+            self.access,
+            process.as_deref(),
+            &path,
+        ))
+    }
+}
+
+pub(crate) fn rule_action_code(action: RuleAction) -> u32 {
+    match action {
+        RuleAction::Block => 0,
+        RuleAction::Isolate => 1,
+        RuleAction::Allow => 2,
+    }
+}
+
+pub(crate) fn rule_access_code(access: RuleAccess) -> u32 {
+    match access {
+        RuleAccess::Read => 1,
+        RuleAccess::Write => 2,
+        RuleAccess::Delete => 4,
+        RuleAccess::Any => 7,
+    }
+}
+
+fn fold_unit(unit: u16) -> u16 {
+    if (b'a' as u16..=b'z' as u16).contains(&unit) {
+        unit - (b'a' as u16) + (b'A' as u16)
+    } else {
+        unit
+    }
+}
+
+fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn fnv_u32(hash: u64, value: u32) -> u64 {
+    fnv_bytes(hash, &value.to_le_bytes())
+}
+
+fn fnv_units(hash: u64, text: &str) -> u64 {
+    let units: Vec<u16> = text.encode_utf16().map(fold_unit).collect();
+    let mut hash = fnv_u32(hash, units.len() as u32);
+    for unit in units {
+        hash = fnv_bytes(hash, &unit.to_le_bytes());
+    }
+    hash
+}
+
+pub(crate) fn stable_rule_id(
+    action: RuleAction,
+    access: RuleAccess,
+    process: Option<&str>,
+    path: &str,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv_u32(hash, rule_action_code(action));
+    hash = fnv_u32(hash, rule_access_code(access));
+    hash = fnv_units(hash, process.unwrap_or(""));
+    hash = fnv_units(hash, path);
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
 impl RuleSet {
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    pub fn rule_ids(&self) -> Result<Vec<u64>, RuleError> {
+        self.rules.iter().map(FileRule::rule_id).collect()
     }
 
     pub fn validate(&self) -> Result<(), RuleError> {

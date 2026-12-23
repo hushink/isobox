@@ -695,28 +695,32 @@ unsafe fn reg_pre_create_open(argument2: PVOID, is_create: bool) -> NTSTATUS {
                 }
                 match rule.action {
                     rules::RULE_ACTION_BLOCK => {
-                        super::record_audit(
+                        super::record_audit_detail(
                             &policy.box_id,
                             pid,
                             &process_name,
                             &host_dos,
+                            &[],
                             audit::AUDIT_RESULT_BLOCKED,
                             access_mask,
                             rule.index,
+                            rule.id,
                         );
                         return STATUS_ACCESS_DENIED;
                     }
                     rules::RULE_ACTION_ALLOW => {
                         if !rule_protected {
                             route = reg_virt::RegRoute::Host;
-                            super::record_audit(
+                            super::record_audit_detail(
                                 &policy.box_id,
                                 pid,
                                 &process_name,
                                 &host_dos,
+                                &[],
                                 audit::AUDIT_RESULT_ALLOWED,
                                 access_mask,
                                 rule.index,
+                                rule.id,
                             );
                             audited = true;
                         }
@@ -732,14 +736,16 @@ unsafe fn reg_pre_create_open(argument2: PVOID, is_create: bool) -> NTSTATUS {
                                 }
                                 _ => {}
                             }
-                            super::record_audit(
+                            super::record_audit_detail(
                                 &policy.box_id,
                                 pid,
                                 &process_name,
                                 &host_dos,
+                                &[],
                                 audit::AUDIT_RESULT_ISOLATED,
                                 access_mask,
                                 rule.index,
+                                rule.id,
                             );
                             audited = true;
                         }
@@ -752,14 +758,16 @@ unsafe fn reg_pre_create_open(argument2: PVOID, is_create: bool) -> NTSTATUS {
     }
     if !audited && audit_on {
         if let Some(result) = audit::registry_route_audit_result(route) {
-            super::record_audit(
+            super::record_audit_detail(
                 &policy.box_id,
                 pid,
                 &process_name,
                 &host_dos,
+                &[],
                 result,
                 access_mask,
                 u32::MAX,
+                0,
             );
         }
     }

@@ -6,6 +6,7 @@ use crate::{reg_virt, virt};
 use crate::wire::{read_string, read_u32, valid_box_id};
 
 pub const AUDIT_WIRE_VERSION: u32 = 1;
+pub const AUDIT_DETAIL_WIRE_VERSION: u32 = 2;
 pub const AUDIT_TOKEN_BYTES: usize = 32;
 pub const AUDIT_MAX_RECORDS_PER_QUERY: u32 = 256;
 pub const AUDIT_RING_CAPACITY: usize = 256;
@@ -38,6 +39,20 @@ pub struct AuditRecordRef<'a> {
     pub pid: u32,
     pub process: &'a [u16],
     pub path: &'a [u16],
+}
+
+pub struct AuditDetailRecordRef<'a> {
+    pub seq: u64,
+    pub timestamp_ticks: u64,
+    pub result: u32,
+    pub access: u32,
+    pub rule_index: u32,
+    /// Stable rule content hash; zero means no rule ID.
+    pub rule_id: u64,
+    pub pid: u32,
+    pub process: &'a [u16],
+    pub path: &'a [u16],
+    pub redirect: &'a [u16],
 }
 
 fn read_u64(buf: &[u8], pos: &mut usize) -> Option<u64> {
@@ -73,9 +88,9 @@ pub fn parse_audit_config(buf: &[u8]) -> Option<AuditConfigView<'_>> {
     Some(AuditConfigView { box_id, token })
 }
 
-pub fn parse_audit_query(buf: &[u8]) -> Option<AuditQueryView<'_>> {
+fn parse_audit_query_version(buf: &[u8], version: u32) -> Option<AuditQueryView<'_>> {
     let mut pos = 0;
-    if read_u32(buf, &mut pos)? != AUDIT_WIRE_VERSION {
+    if read_u32(buf, &mut pos)? != version {
         return None;
     }
     let box_id = read_string(buf, &mut pos)?;
@@ -99,6 +114,14 @@ pub fn parse_audit_query(buf: &[u8]) -> Option<AuditQueryView<'_>> {
         after_seq,
         max_records,
     })
+}
+
+pub fn parse_audit_query(buf: &[u8]) -> Option<AuditQueryView<'_>> {
+    parse_audit_query_version(buf, AUDIT_WIRE_VERSION)
+}
+
+pub fn parse_audit_detail_query(buf: &[u8]) -> Option<AuditQueryView<'_>> {
+    parse_audit_query_version(buf, AUDIT_DETAIL_WIRE_VERSION)
 }
 
 pub fn tokens_equal(a: &[u8], b: &[u8]) -> bool {
@@ -209,6 +232,67 @@ pub fn encode_audit_response(
     let has_more = (chosen as usize) < records.len();
     let mut out = Vec::with_capacity(AUDIT_RESPONSE_HEADER_BYTES + body.len());
     push_u32(&mut out, AUDIT_WIRE_VERSION);
+    push_u32(&mut out, 0);
+    push_u64(&mut out, dropped);
+    push_u64(&mut out, next_seq);
+    push_u32(&mut out, u32::from(has_more));
+    push_u32(&mut out, chosen);
+    out.extend_from_slice(&body);
+    out
+}
+
+fn detail_record_wire_len(record: &AuditDetailRecordRef<'_>) -> usize {
+    // seq, timestamp, result, access, rule_index, pid + three strings + rule_id.
+    32 + 4 + record.process.len() * 2
+        + 4
+        + record.path.len() * 2
+        + 4
+        + record.redirect.len() * 2
+        + 8
+}
+
+pub fn encode_audit_detail_response(
+    records: &[AuditDetailRecordRef<'_>],
+    after_seq: u64,
+    dropped: u64,
+    max_records: u32,
+    output_limit: usize,
+) -> Vec<u8> {
+    if output_limit < AUDIT_RESPONSE_HEADER_BYTES
+        || max_records == 0
+        || max_records > AUDIT_MAX_RECORDS_PER_QUERY
+    {
+        return Vec::new();
+    }
+    let mut body = Vec::new();
+    let mut chosen = 0u32;
+    let mut next_seq = after_seq;
+    for record in records.iter().take(max_records as usize) {
+        let Some(total) = AUDIT_RESPONSE_HEADER_BYTES
+            .checked_add(body.len())
+            .and_then(|n| n.checked_add(detail_record_wire_len(record)))
+        else {
+            break;
+        };
+        if total > output_limit {
+            break;
+        }
+        push_u64(&mut body, record.seq);
+        push_u64(&mut body, record.timestamp_ticks);
+        push_u32(&mut body, record.result);
+        push_u32(&mut body, record.access);
+        push_u32(&mut body, record.rule_index);
+        push_u32(&mut body, record.pid);
+        push_units(&mut body, record.process);
+        push_units(&mut body, record.path);
+        push_units(&mut body, record.redirect);
+        push_u64(&mut body, record.rule_id);
+        next_seq = record.seq;
+        chosen += 1;
+    }
+    let has_more = (chosen as usize) < records.len();
+    let mut out = Vec::with_capacity(AUDIT_RESPONSE_HEADER_BYTES + body.len());
+    push_u32(&mut out, AUDIT_DETAIL_WIRE_VERSION);
     push_u32(&mut out, 0);
     push_u64(&mut out, dropped);
     push_u64(&mut out, next_seq);
