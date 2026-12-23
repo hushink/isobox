@@ -404,6 +404,20 @@ impl Isobox {
         self.control_process(id, pid, ProcessAction::Terminate)
     }
 
+    /// Active TCP/UDP endpoints owned by processes in the box's session Job,
+    /// sorted deterministically. Returns `SessionNotActive` when no session runs.
+    pub fn list_connections(
+        &self,
+        id: &BoxId,
+    ) -> Result<Vec<crate::connection::ConnectionInfo>, IsoboxError> {
+        let job = self
+            .sessions
+            .job(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
+        let pids = job.process_ids()?;
+        Ok(crate::platform::net::list_connections_for_pids(&pids)?)
+    }
+
     /// Suspend one process that belongs to the box's active session.
     pub fn suspend_process(&self, id: &BoxId, pid: u32) -> Result<(), IsoboxError> {
         self.control_process(id, pid, ProcessAction::Suspend)

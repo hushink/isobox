@@ -9,8 +9,11 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 toml = { version = "1.2", features = ["preserve_order"] }
 windows = { version = "0.101", features = [
   "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_NetManagement",
   "Win32_NetworkManagement_WindowsFilteringPlatform",
+  "Win32_Networking",
+  "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
