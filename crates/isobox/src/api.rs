@@ -151,6 +151,7 @@ pub struct Isobox {
     snapshot_policy_store: Arc<dyn SnapshotPolicyStore>,
     audit_log_store: Arc<dyn AuditLogStore>,
     driver: Arc<dyn DriverClient + Send + Sync>,
+    online_guard: Arc<Mutex<()>>,
     session_control: Mutex<()>,
     next_session_id: AtomicU64,
 }
@@ -447,6 +448,7 @@ impl Isobox {
             snapshot_policy_store,
             audit_log_store,
             driver: Arc::new(crate::driver::KernelDriverClient),
+            online_guard: Arc::new(Mutex::new(())),
             session_control: Mutex::new(()),
             next_session_id: AtomicU64::new(0),
         }
@@ -977,12 +979,17 @@ impl Isobox {
             .session_control
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _ = self.suspend_session_locked(id)?;
+        Ok(())
+    }
+
+    fn suspend_session_locked(&self, id: &BoxId) -> Result<bool, IsoboxError> {
         let session = self
             .sessions
             .get(id)
             .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
         if session.state == SessionState::Frozen {
-            return Ok(());
+            return Ok(false);
         }
         let job = self
             .sessions
@@ -1000,7 +1007,7 @@ impl Isobox {
                     return Err(IsoboxError::SessionNotActive(id.clone()));
                 }
                 self.sessions.set_state(id, SessionState::Frozen);
-                return Ok(());
+                return Ok(true);
             }
             if let Err(e) = self
                 .helper
@@ -1024,6 +1031,33 @@ impl Isobox {
             id.clone(),
             "session processes did not quiesce".to_string(),
         ))
+    }
+
+    fn resume_session_for_online_snapshot(&self, id: &BoxId) -> Result<(), IsoboxError> {
+        let job = self
+            .sessions
+            .job(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
+        let pids: Vec<u32> = job
+            .process_ids()?
+            .into_iter()
+            .filter(|pid| *pid != 0)
+            .collect();
+        let resume_error = if pids.is_empty() {
+            None
+        } else {
+            self.helper
+                .control_processes(id, &pids, ProcessAction::Resume)
+                .err()
+                .map(IsoboxError::from)
+        };
+        if self.sessions.get(id).is_some() {
+            self.sessions.set_state(id, SessionState::Running);
+        }
+        match resume_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Resume all processes of a frozen session and mark it running. Idempotent.
@@ -1450,6 +1484,64 @@ impl Isobox {
         let _lock = acquire_exclusive(layout, id)?;
         self.create_snapshot_locked(layout, id, name, SnapshotKind::Manual)?;
         Ok(())
+    }
+
+    /// Create a snapshot of a running box by briefly suspending every process
+    /// in the active session, copying profile + virtual layers, then resuming.
+    /// If the session was already frozen it stays frozen.
+    pub fn create_snapshot_online(
+        &self,
+        id: &BoxId,
+        name: &str,
+    ) -> Result<SnapshotInfo, IsoboxError> {
+        self.store.get(id)?;
+        let layout = self.store.layout();
+        let dest = layout.snapshot_dir(id, name)?;
+        if dest.exists() || layout.snapshot_virtual_dir(id, name)?.exists() {
+            return Err(SnapshotError::AlreadyExists(dest).into());
+        }
+        let _session_guard = self
+            .session_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _online_guard = self
+            .online_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = self
+            .sessions
+            .get(id)
+            .ok_or_else(|| IsoboxError::SessionNotActive(id.clone()))?;
+        let changed = if session.state != SessionState::Frozen {
+            self.suspend_session_locked(id)?
+        } else {
+            false
+        };
+        let create_result =
+            self.create_snapshot_locked(layout, id, name, SnapshotKind::Manual);
+        let resume_result = if changed {
+            self.resume_session_for_online_snapshot(id)
+        } else {
+            Ok(())
+        };
+        match (create_result, resume_result) {
+            (Ok(info), Ok(())) => Ok(info),
+            (Err(e), Ok(())) => Err(e),
+            (Err(e), Err(resume_err)) => {
+                self.hub.publish(EventKind::PolicyWarning {
+                    box_id: id.clone(),
+                    message: format!("resume after online snapshot failed: {resume_err}"),
+                });
+                Err(e)
+            }
+            (Ok(_), Err(resume_err)) => {
+                self.hub.publish(EventKind::PolicyWarning {
+                    box_id: id.clone(),
+                    message: format!("resume after online snapshot failed: {resume_err}"),
+                });
+                Err(resume_err)
+            }
+        }
     }
 
     fn create_snapshot_locked(
@@ -2043,6 +2135,7 @@ impl Isobox {
         let monitor_cleanup = cleanup_policy;
         let monitor_snapshot_policy = snapshot_policy;
         let monitor_snapshot_store = Arc::clone(&self.snapshot_store);
+        let monitor_online_guard = Arc::clone(&self.online_guard);
         let monitor = std::thread::spawn(move || {
             // The box lock stays held until the whole process tree is gone.
             let lock = lock;
@@ -2104,6 +2197,7 @@ impl Isobox {
                 &monitor_cleanup,
                 &monitor_snapshot_policy,
                 &monitor_snapshot_store,
+                &monitor_online_guard,
             );
         });
 
@@ -2257,6 +2351,7 @@ fn finish_session_monitor(
         cleanup_policy,
         &SnapshotPolicy::default(),
         None,
+        None,
     );
 }
 
@@ -2271,6 +2366,7 @@ fn finish_session_monitor_with_snapshot(
     cleanup_policy: &CleanupPolicy,
     snapshot_policy: &SnapshotPolicy,
     snapshot_store: &Arc<dyn SnapshotMetaStore>,
+    online_guard: &Mutex<()>,
 ) {
     finish_session_monitor_full(
         hub,
@@ -2282,6 +2378,7 @@ fn finish_session_monitor_with_snapshot(
         cleanup_policy,
         snapshot_policy,
         Some(snapshot_store),
+        Some(online_guard),
     );
 }
 
@@ -2296,7 +2393,9 @@ fn finish_session_monitor_full(
     cleanup_policy: &CleanupPolicy,
     snapshot_policy: &SnapshotPolicy,
     snapshot_store: Option<&Arc<dyn SnapshotMetaStore>>,
+    online_guard: Option<&Mutex<()>>,
 ) {
+    let _online_guard = online_guard.map(|guard| guard.lock().unwrap_or_else(|e| e.into_inner()));
     if let Err(message) = crate::cleanup::apply_session_end_cleanup(layout, box_id, cleanup_policy) {
         hub.publish(EventKind::PolicyWarning {
             box_id: box_id.clone(),
@@ -3038,6 +3137,7 @@ mod snapshot_policy_api_tests {
             &CleanupPolicy::default(),
             &policy,
             &snapshot_store,
+            &Mutex::new(()),
         );
 
         let first = events.try_recv().unwrap();
@@ -3060,6 +3160,128 @@ mod snapshot_policy_api_tests {
         assert_eq!(infos.len(), 1);
         assert_eq!(infos[0].kind, SnapshotKind::Auto);
         drop(BoxLock::acquire(&layout, &rec.id).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod online_snapshot_tests {
+    use super::*;
+    use crate::helper::{HelperError, ProcessAction};
+    use crate::platform::job::Job;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+
+    struct RecordListHelper {
+        list_actions: Mutex<Vec<(BoxId, Vec<u32>, ProcessAction)>>,
+    }
+
+    impl HelperClient for RecordListHelper {
+        fn execute(&self, _command: HelperCommand) -> Result<(), HelperError> {
+            Ok(())
+        }
+
+        fn control_processes(
+            &self,
+            box_id: &BoxId,
+            pids: &[u32],
+            action: ProcessAction,
+        ) -> Result<(), HelperError> {
+            self.list_actions
+                .lock()
+                .unwrap()
+                .push((box_id.clone(), pids.to_vec(), action));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn online_snapshot_freezes_running_session_and_restores_state() {
+        let root =
+            std::env::temp_dir().join(format!("isobox-online-snap-{}", BoxId::generate()));
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = Arc::new(RecordListHelper {
+            list_actions: Mutex::new(Vec::new()),
+        });
+        let api = Isobox::with_helper(&root, helper.clone());
+        let rec = api.store().create("A", &Policy::default()).unwrap();
+        assert!(matches!(
+            api.create_snapshot_online(&rec.id, "none"),
+            Err(IsoboxError::SessionNotActive(_))
+        ));
+
+        let layout = api.store().layout();
+        let profile = layout.profile_dir(&rec.id);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("state.txt"), b"online").unwrap();
+
+        let job = Arc::new(Job::new().unwrap());
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        job.assign_process(child.as_raw_handle()).unwrap();
+        let pid = child.id();
+        api.sessions.register(
+            SessionInfo {
+                box_id: rec.id.clone(),
+                session_id: 1,
+                root_pid: pid,
+                started_at_ms: 1,
+                exe_path: root.clone(),
+                state: SessionState::Running,
+            },
+            job,
+        );
+        let events = api.subscribe();
+        let info = api.create_snapshot_online(&rec.id, "online").unwrap();
+        assert_eq!(info.name, "online");
+        assert_eq!(info.kind, SnapshotKind::Manual);
+        assert_eq!(api.get_session(&rec.id).unwrap().state, SessionState::Running);
+        let calls = helper.list_actions.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].2, ProcessAction::Suspend);
+        assert!(calls[0].1.contains(&pid));
+        assert_eq!(calls[1].2, ProcessAction::Resume);
+        assert!(calls[1].1.contains(&pid));
+        assert!(layout
+            .snapshot_dir(&rec.id, "online")
+            .unwrap()
+            .join("state.txt")
+            .is_file());
+        let mut saw_created = false;
+        while let Ok(event) = events.try_recv() {
+            if matches!(event.kind, EventKind::SnapshotCreated { ref name, .. } if name == "online")
+            {
+                saw_created = true;
+            }
+        }
+        assert!(saw_created);
+
+        api.freeze_box(&rec.id).unwrap();
+        assert_eq!(helper.list_actions.lock().unwrap().len(), 3);
+        let info = api
+            .create_snapshot_online(&rec.id, "online-frozen")
+            .unwrap();
+        assert_eq!(info.name, "online-frozen");
+        assert_eq!(api.get_session(&rec.id).unwrap().state, SessionState::Frozen);
+        assert_eq!(helper.list_actions.lock().unwrap().len(), 3);
+        assert!(layout
+            .snapshot_dir(&rec.id, "online-frozen")
+            .unwrap()
+            .join("state.txt")
+            .is_file());
+
+        assert!(matches!(
+            api.create_snapshot_online(&rec.id, "online"),
+            Err(IsoboxError::Snapshot(SnapshotError::AlreadyExists(_)))
+        ));
+        assert_eq!(helper.list_actions.lock().unwrap().len(), 3);
+
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

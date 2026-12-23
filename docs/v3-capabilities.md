@@ -1,6 +1,6 @@
 # v3 能力规划：面向 UI 适配的库扩展清单
 
-状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
+状态：规划中；V3-01/V3-02 盒元数据与冻结基础、V3-03 会话结束自动清理基础、V3-06/V3-07/V3-08/V3-09 运行时/进程控制/驱动状态基础、V3-11/V3-15/V3-16 快照/存储基础、自动快照边界策略与保留清理、暂停写入式在线快照基础、V3-12/V3-13 存储统计与安全回收、V3-14 文件虚拟层枚举基础、V3-21 快照归档导出/导入基础、V3-19/V3-20 文件差异/恢复预览与恢复执行基础、V3-22/V3-23 文件/注册表规则基础、注册表值级规则基础与进程规则执行基础、V3-27 规则审计基础与审计详情 v2、V3-28/V3-29 审计日志持久化查询与基础聚合、V3-31 显式网络出站/入站/ICMP 高级规则基础、V3-32 DNS 管控与本地强制代理基础、V3-33 连接列表基础与 V3-35 Authenticode 验签基础已开始实现（见“当前实现进度”）。
 
 本文把 `sandbox-studio.pen` 中的六个 UI 画板（隔离总览、沙箱与创建向导、沙箱详情、安全规则、拦截日志、快照与恢复）拆成库侧能力缺口，作为 v3 开发清单。设计稿只是需求来源，isobox 仍然是 **UI 无关的嵌入式库**：库负责隔离执行、安全决策、状态持久化、查询与事件；UI 负责布局、视觉、文案、本地化、图表绘制和交互流程。
 
@@ -58,7 +58,8 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `SnapshotPolicy`（`snapshot_on_session_start`、`snapshot_on_session_end`、`auto_snapshot_interval_secs`、`max_auto_snapshots`、`max_auto_bytes`）、`SnapshotPolicyError`、`SnapshotPolicyStore` 与默认 `FileSnapshotPolicyStore`（`<box_dir>/snapshot_policy.json`）；`Isobox::with_snapshot_policy_store` 可注入应用存储，`box_snapshot_policy` / `set_box_snapshot_policy` 读写并校验（间隔/上限必须 >= 1，拒绝未知 JSON 字段）；删除盒同步清理策略；
   - 会话启动在持锁且凭据/策略校验通过后、进程创建前，可按 `snapshot_on_session_start` 捕获 `kind=auto` 的 `auto-<unix_ms>[-n]` 快照；会话结束在清理之后、释放 BoxLock 之前按 `snapshot_on_session_end` 捕获 auto 快照，失败发布 `PolicyWarning` 而不阻止会话收尾；`run_snapshot_policy` 在无活动会话且距最新 auto 快照达到间隔时捕获 auto 快照（宿主关闭期间不运行后台线程，重启后按持久化元数据判断是否到期）；
   - `apply_snapshot_retention` 仅清理 `kind=auto` 的快照，按最旧优先删除至满足数量和总字节上限（`RetentionOutcome { deleted, freed_bytes }`），保留至少最新一个 auto 快照，人工与 `pre-restore` 快照永不被自动删除；删除会发布 `SnapshotDeleted`；
-  - 尚未实现：运行中会话内的在线一致性快照（VSS/驱动冻结落盘）、后台定时线程与宿主关闭期间自动运行、快照合并/压缩、注册表 hive 在线一致性以及真实 VM 运行验证。
+  - **在线快照（暂停写入方案）**：新增 `Isobox::create_snapshot_online(id, name)`：要求存在本实例注册的活动会话，通过 `session_control` 与内部 `online_guard` 串行化并阻止会话 monitor 在快照期间注销/释放 BoxLock；会话运行时调用 helper `control_processes` 批量挂起整棵进程树、在全部进程暂停期间复制 profile 与虚拟层、完成后恢复所有进程并恢复 `Running` 状态；若会话原本已 `Frozen` 则保持冻结且不额外挂起；恢复失败发布 `PolicyWarning` 并返回错误；快照记录为 `Manual` 并发布 `SnapshotCreated`；名称已存在时不挂起进程直接返回 `AlreadyExists`；
+  - 尚未实现：VSS 卷影副本/驱动级冻结落盘（当前依赖进程挂起，未提交的内核 I/O/文件缓存与注册表 hive 落盘不在事务内）、后台定时线程与宿主关闭期间自动运行、快照合并/压缩、在线恢复以及真实 VM 运行验证；`create_snapshot_online` 的 helper 挂起/恢复成功路径仅在合成 Job 会话下测试，需真实盒账户/VM 验证。
 - **V3-12 / V3-13（基础，存储统计与回收）**：已实现 reparse-safe 的存储用量统计与安全回收：
   - 新增 `BoxStorageInfo`（`box_id`、`profile_bytes`、`virtual_bytes`、`snapshot_bytes`、`temp_bytes`、`reclaimable_bytes`、`total_bytes`）、`StorageReport`（`root`、每盒统计、`total_bytes`、`volume_free_bytes`）、`StorageError` 与 serde JSON 契约；`Isobox::box_storage_report(id)` / `storage_report()` 遍历时不跟随 junction/symlink（reparse point 跳过），临时层统计 `<profile>/AppData/Local/Temp`，`reclaimable_bytes = temp + virtual`，卷剩余空间通过 `GetDiskFreeSpaceExW` 尽力获取；
   - 新增 `ReclaimOptions`（`clear_temp_files`、`clear_virtual_layer`、`apply_snapshot_retention`）与 `ReclaimOutcome`（`freed_bytes`、清理标志、`deleted_snapshots`）；`Isobox::reclaim_space(id, options)` 在独占 BoxLock 下执行（活动会话返回 `SessionActive`），复用 reparse 安全的 temp/virtual 清理与自动快照保留策略，按前后 `total_bytes` 差值报告释放空间并发布快照删除事件；
@@ -76,6 +77,7 @@ v2 的关键事实需要在 v3 中先修正/扩展：
   - 新增 `snapshot::diff_snapshot_to_current`、`snapshot::diff_snapshots`、`snapshot::plan_restore` 及 `Isobox::diff_snapshot_to_current`、`diff_snapshots`、`preview_restore`；
   - 文件差异按内容（流式字节比较）和大小识别新增/修改/删除，覆盖 profile 与虚拟层；恢复计划以 `current -> snapshot` 方向给出待恢复/删除文件、计数、字节与预计释放空间；
   - 当前仅覆盖文件层，注册表 hive 的结构化键值差异、差异分页/过滤与真正在线一致恢复尚未实现；恢复执行选项见下一项，实际回滚仍使用现有 `restore_snapshot`。
+- **V3-17（基础，暂停写入式在线快照）**：已实现 `Isobox::create_snapshot_online(id, name)`，通过串行化守卫临时挂起活动会话进程树并在持锁保护下复制 profile/虚拟层（详见上条），尚未实现 VSS/驱动级冻结落盘与在线恢复。
 - **V3-20（基础，恢复执行与活动会话处理）**：已实现 `RestoreOptions` / `RestoreOutcome` 与 `Isobox::restore_snapshot_with_plan`：
   - `preserve_current_snapshot` 在恢复前自动创建 `pre-restore-<unix_ms>[-n]` 快照，并在 `SnapshotInfo.kind` 标记为 `pre-restore`，发布 `SnapshotCreated`/`BoxRestored` 事件；目标快照不存在时先返回 `Snapshot(NotFound)`，不会创建无用的 pre-restore 快照；
   - `terminate_active_session` 开启时，如果本 `Isobox` 实例注册了该盒的活动会话，通过其 Job Object 终止整棵进程树、等待活动进程归零与 BoxLock 释放，再执行 profile+virtual 原子交换；未开启时返回 `SessionActive`；由外部进程/未知持有者持有的锁仍返回 `SessionActive`（不跨进程终止）；返回 `RestoreOutcome { restored_snapshot, pre_restore_snapshot, terminated_session_id }`；
