@@ -7,7 +7,21 @@ $ErrorActionPreference = 'Stop'
 $driverDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Resolve-Path (Join-Path $driverDir '..\..')
 
-$kitsRoot = 'C:\Program Files (x86)\Windows Kits\10'
+$defaultKitsRoot = 'C:\Program Files (x86)\Windows Kits\10'
+$kitsRoot = $defaultKitsRoot
+# CI (windows-drivers-rs install-wdk NuGet action) exports WDKContentRoot
+# pointing at the extracted package; a local install usually lives under
+# Program Files. Accept either layout.
+if ($env:WDKContentRoot) {
+    $candidates = @($env:WDKContentRoot, (Join-Path $env:WDKContentRoot 'c'))
+    foreach ($candidate in $candidates) {
+        if ((Test-Path (Join-Path $candidate 'Include')) -and
+            (Test-Path (Join-Path $candidate 'Lib'))) {
+            $kitsRoot = (Resolve-Path -LiteralPath $candidate).Path
+            break
+        }
+    }
+}
 $includeRoot = Join-Path $kitsRoot 'Include'
 $versions = Get-ChildItem $includeRoot -Directory |
     Where-Object { Test-Path (Join-Path $_.FullName 'km\fltKernel.h') } |
@@ -19,20 +33,39 @@ $wdkVersion = $versions[0].Name
 
 # Some WDK installs omit specstrings.h/other shared headers in the newest
 # version; borrow shared headers from the newest complete version.
-$sharedSource = Join-Path $includeRoot $wdkVersion
-if (-not (Test-Path (Join-Path $sharedSource 'shared\specstrings.h'))) {
-    $sharedVersion = Get-ChildItem $includeRoot -Directory |
-        Where-Object { Test-Path (Join-Path $_.FullName 'shared\specstrings.h') } |
-        Sort-Object Name -Descending |
-        Select-Object -First 1
-    if (-not $sharedVersion) {
-        throw 'No WDK version with shared\specstrings.h found'
+$includeRoots = @($includeRoot, (Join-Path $defaultKitsRoot 'Include'))
+$sharedSource = $null
+foreach ($root in $includeRoots) {
+    $candidate = Join-Path $root $wdkVersion
+    if (Test-Path (Join-Path $candidate 'shared\specstrings.h')) {
+        $sharedSource = $candidate
+        break
     }
-    $sharedSource = $sharedVersion.FullName
+}
+if (-not $sharedSource) {
+    foreach ($root in $includeRoots) {
+        if (-not (Test-Path $root)) { continue }
+        $sharedVersion = Get-ChildItem $root -Directory |
+            Where-Object { Test-Path (Join-Path $_.FullName 'shared\specstrings.h') } |
+            Sort-Object Name -Descending |
+            Select-Object -First 1
+        if ($sharedVersion) {
+            $sharedSource = $sharedVersion.FullName
+            break
+        }
+    }
+}
+if (-not $sharedSource) {
+    throw 'No WDK version with shared\specstrings.h found'
 }
 $libSource = Join-Path $kitsRoot "Lib\$wdkVersion\km\x64"
 if (-not (Test-Path $libSource)) {
-    throw "WDK km x64 libs not found at $libSource"
+    $fallbackLib = Join-Path $defaultKitsRoot "Lib\$wdkVersion\km\x64"
+    if (Test-Path $fallbackLib) {
+        $libSource = $fallbackLib
+    } else {
+        throw "WDK km x64 libs not found at $libSource"
+    }
 }
 
 $compatRoot = Join-Path $repoRoot 'target\wdk-compat'
