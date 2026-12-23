@@ -61,6 +61,10 @@ impl Layout {
         self.box_dir(id).join("profile")
     }
 
+    pub fn virtual_dir(&self, id: &BoxId) -> PathBuf {
+        self.box_dir(id).join("virtual")
+    }
+
     pub fn snapshots_dir(&self, id: &BoxId) -> PathBuf {
         self.box_dir(id).join("snapshots")
     }
@@ -68,6 +72,18 @@ impl Layout {
     pub fn snapshot_dir(&self, id: &BoxId, name: &str) -> Result<PathBuf, SnapshotNameError> {
         validate_snapshot_name(name)?;
         Ok(self.snapshots_dir(id).join(name))
+    }
+
+    /// Companion directory storing the file-virtualization layer for a
+    /// snapshot. The suffix is not a valid snapshot name, so snapshot listing
+    /// ignores it.
+    pub fn snapshot_virtual_dir(
+        &self,
+        id: &BoxId,
+        name: &str,
+    ) -> Result<PathBuf, SnapshotNameError> {
+        validate_snapshot_name(name)?;
+        Ok(self.snapshots_dir(id).join(format!("{name}.virtual")))
     }
 }
 

@@ -12,6 +12,7 @@ pub mod id;
 pub mod layout;
 pub mod mapping;
 pub mod netplan;
+pub mod persistence;
 pub mod platform;
 pub mod policy;
 pub mod registry;
@@ -24,6 +25,9 @@ pub use event::{Event, EventHub, EventKind};
 pub use id::{BoxId, IdError};
 pub use layout::{Layout, SnapshotNameError};
 pub use mapping::{MappingError, effective_mappings, validate_host_path, validate_mappings};
+pub use persistence::{
+    FileSnapshotMetaStore, SnapshotInfo, SnapshotKind, SnapshotMetaError, SnapshotMetaStore,
+};
 pub use policy::{
     Cidr, CidrParseError, InboundPolicy, Mapping, MappingAccess, NetworkMode, NetworkPolicy,
     Policy, PolicyError, RegistryMapping, ResourceLimits, UiRestrictions, VirtualizationPolicy,
@@ -34,4 +38,5 @@ pub use registry::{
     validate_registry_mappings,
 };
 pub use runtime::{ProcessInfo, SessionInfo, SessionState};
+pub use snapshot::ExportArea;
 pub use store::{BoxRecord, Store, StoreError};

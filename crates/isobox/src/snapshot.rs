@@ -8,7 +8,9 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
+use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SE_FILE_OBJECT, SetNamedSecurityInfoW,
@@ -20,6 +22,7 @@ use windows::core::PCWSTR;
 use crate::id::BoxId;
 use crate::layout::{Layout, SnapshotNameError};
 use crate::mapping::validate_host_path;
+use crate::persistence::{SnapshotInfo, SnapshotKind};
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -29,20 +32,85 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 pub fn create(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotError> {
     ensure_box(layout, id)?;
     let dest = layout.snapshot_dir(id, name)?;
-    if dest.exists() {
+    let virtual_dest = layout.snapshot_virtual_dir(id, name)?;
+    if dest.exists() || virtual_dest.exists() {
         return Err(SnapshotError::AlreadyExists(dest));
     }
-    let source = layout.profile_dir(id);
-    if !source.exists() {
-        // Box has never run: its profile directory is created on first logon.
-        return Ok(fs::create_dir_all(&dest)?);
-    }
-    let root = canonical_or_self(&source);
-    let result = copy_dir_all(&source, &dest, &root);
+    fs::create_dir_all(&dest).map_err(|e| io_at(&dest, e))?;
+    let result = (|| -> Result<(), SnapshotError> {
+        let source = layout.profile_dir(id);
+        if source.exists() {
+            let root = canonical_or_self(&source);
+            copy_dir_all(&source, &dest, &root)?;
+        }
+        let virtual_source = layout.virtual_dir(id);
+        if virtual_source.exists() {
+            let meta =
+                fs::symlink_metadata(&virtual_source).map_err(|e| io_at(&virtual_source, e))?;
+            if is_reparse(&meta) || !meta.is_dir() {
+                return Err(SnapshotError::ReparsePointNotAllowed(virtual_source));
+            }
+            let root = canonical_or_self(&virtual_source);
+            copy_dir_all(&virtual_source, &virtual_dest, &root)?;
+        }
+        Ok(())
+    })();
     if result.is_err() {
         let _ = remove_entry(&dest);
+        let _ = remove_entry(&virtual_dest);
     }
     result
+}
+
+/// Compute snapshot metadata by walking the stored profile and virtual layers.
+pub fn inspect(layout: &Layout, id: &BoxId, name: &str) -> Result<SnapshotInfo, SnapshotError> {
+    ensure_box(layout, id)?;
+    let snap = layout.snapshot_dir(id, name)?;
+    if !snap.is_dir() {
+        return Err(SnapshotError::NotFound(snap));
+    }
+    let mut size_bytes = 0u64;
+    let mut file_count = 0u64;
+    collect_stats(&snap, &mut size_bytes, &mut file_count)?;
+    let virtual_snap = layout.snapshot_virtual_dir(id, name)?;
+    if virtual_snap.is_dir() {
+        collect_stats(&virtual_snap, &mut size_bytes, &mut file_count)?;
+    }
+    let created_at_ms = fs::metadata(&snap)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_else(crate::runtime::now_ms);
+    Ok(SnapshotInfo {
+        name: name.to_owned(),
+        created_at_ms,
+        kind: SnapshotKind::Manual,
+        size_bytes,
+        file_count,
+    })
+}
+
+fn collect_stats(
+    dir: &Path,
+    size_bytes: &mut u64,
+    file_count: &mut u64,
+) -> Result<(), SnapshotError> {
+    for entry in fs::read_dir(dir).map_err(|e| io_at(dir, e))? {
+        let entry = entry.map_err(|e| io_at(dir, e))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| io_at(&path, e))?;
+        if is_reparse(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_stats(&path, size_bytes, file_count)?;
+        } else if meta.is_file() {
+            *file_count = file_count.saturating_add(1);
+            *size_bytes = size_bytes.saturating_add(meta.len());
+        }
+    }
+    Ok(())
 }
 
 pub fn list(layout: &Layout, id: &BoxId) -> Result<Vec<String>, SnapshotError> {
@@ -75,19 +143,23 @@ pub fn delete(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotErr
     if !dir.is_dir() {
         return Err(SnapshotError::NotFound(dir));
     }
-    remove_entry(&dir)
+    remove_entry(&dir)?;
+    let virtual_dir = layout.snapshot_virtual_dir(id, name)?;
+    remove_entry(&virtual_dir)
 }
 
-/// Discard current box data and restore the named snapshot. The snapshot is
-/// staged into a sibling directory and swapped in so a failed restore leaves
-/// the existing profile untouched.
+/// Discard current box data and restore the named snapshot. The profile and
+/// file-virtualization layer are staged into sibling directories and swapped
+/// in so a failed restore leaves the existing box data untouched.
 pub fn restore(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotError> {
     ensure_box(layout, id)?;
     let snap = layout.snapshot_dir(id, name)?;
     if !snap.is_dir() {
         return Err(SnapshotError::NotFound(snap));
     }
+    let snap_virtual = layout.snapshot_virtual_dir(id, name)?;
     let profile = layout.profile_dir(id);
+    let virtual_dir = layout.virtual_dir(id);
     let box_dir = layout.box_dir(id);
     // Clean up staging directories left by a crash of an earlier restore.
     if let Ok(entries) = fs::read_dir(&box_dir) {
@@ -98,33 +170,120 @@ pub fn restore(layout: &Layout, id: &BoxId, name: &str) -> Result<(), SnapshotEr
         }
     }
     let nonce = BoxId::generate();
-    let stage = box_dir.join(format!(".restore-stage-{}", nonce.as_str()));
-    let backup = box_dir.join(format!(".restore-backup-{}", nonce.as_str()));
+    let stage_profile = box_dir.join(format!(".restore-stage-profile-{}", nonce.as_str()));
+    let backup_profile = box_dir.join(format!(".restore-backup-profile-{}", nonce.as_str()));
+    let stage_virtual = box_dir.join(format!(".restore-stage-virtual-{}", nonce.as_str()));
+    let backup_virtual = box_dir.join(format!(".restore-backup-virtual-{}", nonce.as_str()));
     let root = canonical_or_self(&snap);
-    if let Err(e) = copy_dir_all(&snap, &stage, &root) {
-        let _ = remove_entry(&stage);
+    if let Err(e) = copy_dir_all(&snap, &stage_profile, &root) {
+        let _ = remove_entry(&stage_profile);
         return Err(e);
     }
+    let has_snapshot_virtual = match fs::symlink_metadata(&snap_virtual) {
+        Ok(meta) => {
+            if is_reparse(&meta) || !meta.is_dir() {
+                let _ = remove_entry(&stage_profile);
+                return Err(SnapshotError::ReparsePointNotAllowed(snap_virtual));
+            }
+            let virtual_root = canonical_or_self(&snap_virtual);
+            if let Err(e) = copy_dir_all(&snap_virtual, &stage_virtual, &virtual_root) {
+                let _ = remove_entry(&stage_profile);
+                let _ = remove_entry(&stage_virtual);
+                return Err(e);
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = remove_entry(&stage_profile);
+            return Err(io_at(&snap_virtual, e));
+        }
+    };
     let had_profile = profile.is_dir();
-    if had_profile {
-        if let Err(e) = copy_dacl(&profile, &stage) {
-            let _ = remove_entry(&stage);
-            return Err(io_at(&profile, e));
-        }
-        if let Err(e) = fs::rename(&profile, &backup) {
-            let _ = remove_entry(&stage);
-            return Err(io_at(&profile, e));
-        }
-    }
-    if let Err(e) = fs::rename(&stage, &profile) {
-        let _ = remove_entry(&stage);
-        if had_profile {
-            let _ = fs::rename(&backup, &profile);
-        }
+    if had_profile && let Err(e) = copy_dacl(&profile, &stage_profile) {
+        let _ = remove_entry(&stage_profile);
+        let _ = remove_entry(&stage_virtual);
         return Err(io_at(&profile, e));
     }
+    let had_virtual = match fs::symlink_metadata(&virtual_dir) {
+        Ok(meta) => {
+            if is_reparse(&meta) {
+                let _ = remove_entry(&stage_profile);
+                let _ = remove_entry(&stage_virtual);
+                return Err(SnapshotError::ReparsePointNotAllowed(virtual_dir));
+            }
+            if !meta.is_dir() {
+                let _ = remove_entry(&stage_profile);
+                let _ = remove_entry(&stage_virtual);
+                return Err(io_at(
+                    &virtual_dir,
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "virtual store is not a directory",
+                    ),
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = remove_entry(&stage_profile);
+            let _ = remove_entry(&stage_virtual);
+            return Err(io_at(&virtual_dir, e));
+        }
+    };
+    if had_virtual
+        && has_snapshot_virtual
+        && let Err(e) = copy_dacl(&virtual_dir, &stage_virtual)
+    {
+        let _ = remove_entry(&stage_profile);
+        let _ = remove_entry(&stage_virtual);
+        return Err(io_at(&virtual_dir, e));
+    }
+    if had_profile && let Err(e) = fs::rename(&profile, &backup_profile) {
+        let _ = remove_entry(&stage_profile);
+        let _ = remove_entry(&stage_virtual);
+        return Err(io_at(&profile, e));
+    }
+    if had_virtual && let Err(e) = fs::rename(&virtual_dir, &backup_virtual) {
+        if had_profile {
+            let _ = fs::rename(&backup_profile, &profile);
+        }
+        let _ = remove_entry(&stage_profile);
+        let _ = remove_entry(&stage_virtual);
+        return Err(io_at(&virtual_dir, e));
+    }
+    if let Err(e) = fs::rename(&stage_profile, &profile) {
+        if had_profile {
+            let _ = fs::rename(&backup_profile, &profile);
+        }
+        if had_virtual {
+            let _ = fs::rename(&backup_virtual, &virtual_dir);
+        }
+        let _ = remove_entry(&stage_profile);
+        let _ = remove_entry(&stage_virtual);
+        return Err(io_at(&profile, e));
+    }
+    if has_snapshot_virtual && let Err(e) = fs::rename(&stage_virtual, &virtual_dir) {
+        let _ = fs::rename(&profile, &stage_profile);
+        if had_profile {
+            let _ = fs::rename(&backup_profile, &profile);
+        }
+        if had_virtual {
+            let _ = fs::rename(&backup_virtual, &virtual_dir);
+        }
+        let _ = remove_entry(&stage_profile);
+        let _ = remove_entry(&stage_virtual);
+        return Err(io_at(&virtual_dir, e));
+    }
     if had_profile {
-        let _ = remove_entry(&backup);
+        let _ = remove_entry(&backup_profile);
+    }
+    if had_virtual {
+        let _ = remove_entry(&backup_virtual);
+    }
+    if !has_snapshot_virtual {
+        let _ = remove_entry(&stage_virtual);
     }
     Ok(())
 }
@@ -177,7 +336,8 @@ fn to_wide(path: &Path) -> Vec<u16> {
 /// Discard current box data, returning the box to its initial empty state.
 pub fn reset(layout: &Layout, id: &BoxId) -> Result<(), SnapshotError> {
     ensure_box(layout, id)?;
-    clear_dir(&layout.profile_dir(id))
+    clear_dir(&layout.profile_dir(id))?;
+    remove_entry(&layout.virtual_dir(id))
 }
 
 /// A reset or empty-snapshot restore leaves the profile directory without
@@ -199,15 +359,34 @@ pub(crate) fn ensure_profile_seeded(profile_dir: &Path) -> Result<bool, Snapshot
     Ok(true)
 }
 
-/// Copy a file or directory (relative to the box data directory) to an
-/// explicit host path. Read-write mappings are not involved. Export is
-/// allowed during an active session: every component is opened without
-/// following reparse points and the opened handle's final path is verified to
-/// stay inside the box profile, so a concurrent junction swap by the sandbox
-/// cannot read files outside the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum ExportArea {
+    Profile,
+    Virtual,
+}
+
+/// Copy a file or directory from the box profile to an explicit host path.
 pub fn export(
     layout: &Layout,
     id: &BoxId,
+    rel_path: &Path,
+    host_dest: &Path,
+) -> Result<(), SnapshotError> {
+    export_area(layout, id, ExportArea::Profile, rel_path, host_dest)
+}
+
+/// Copy a file or directory (relative to the selected box layer) to an
+/// explicit host path. Read-write mappings are not involved. Export is
+/// allowed during an active session: every component is opened without
+/// following reparse points and the opened handle's final path is verified to
+/// stay inside the selected layer root, so a concurrent junction swap by the
+/// sandbox cannot read files outside the layer.
+pub fn export_area(
+    layout: &Layout,
+    id: &BoxId,
+    area: ExportArea,
     rel_path: &Path,
     host_dest: &Path,
 ) -> Result<(), SnapshotError> {
@@ -215,24 +394,27 @@ pub fn export(
     validate_rel_path(rel_path)?;
     validate_host_path(host_dest)
         .map_err(|_| SnapshotError::InvalidExportPath(host_dest.to_path_buf()))?;
-    let profile = layout.profile_dir(id);
-    ensure_no_reparse_components(&profile, rel_path)?;
-    let source = profile.join(rel_path);
+    let layer_root = match area {
+        ExportArea::Profile => layout.profile_dir(id),
+        ExportArea::Virtual => layout.virtual_dir(id),
+    };
+    ensure_no_reparse_components(&layer_root, rel_path)?;
+    let source = layer_root.join(rel_path);
     if host_dest.exists() {
         return Err(SnapshotError::AlreadyExists(host_dest.to_path_buf()));
     }
-    let root = match open_no_follow(&profile) {
+    let root = match open_no_follow(&layer_root) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(SnapshotError::NotFound(profile));
+            return Err(SnapshotError::NotFound(layer_root));
         }
-        Err(e) => return Err(io_at(&profile, e)),
+        Err(e) => return Err(io_at(&layer_root, e)),
     };
-    let root_meta = root.metadata().map_err(|e| io_at(&profile, e))?;
+    let root_meta = root.metadata().map_err(|e| io_at(&layer_root, e))?;
     if is_reparse(&root_meta) || !root_meta.is_dir() {
-        return Err(SnapshotError::ReparsePointNotAllowed(profile));
+        return Err(SnapshotError::ReparsePointNotAllowed(layer_root));
     }
-    let root_final = final_path(&root).map_err(|e| io_at(&profile, e))?;
+    let root_final = final_path(&root).map_err(|e| io_at(&layer_root, e))?;
     let opened = open_verified(&root_final, &source)?;
     if let Some(parent) = host_dest.parent()
         && !parent.as_os_str().is_empty()

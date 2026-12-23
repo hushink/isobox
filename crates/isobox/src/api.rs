@@ -13,6 +13,9 @@ use crate::helper::{HelperClient, HelperCommand, HelperError};
 use crate::id::BoxId;
 use crate::layout::Layout;
 use crate::mapping::{effective_mappings, same_host_path};
+use crate::persistence::{
+    FileSnapshotMetaStore, SnapshotInfo, SnapshotMetaError, SnapshotMetaStore,
+};
 use crate::platform::env::{
     encode_env_block, host_env, merge_env, sandbox_identity_env, sandbox_profile_env,
 };
@@ -22,7 +25,7 @@ use crate::platform::{PlatformError, crypto, process};
 use crate::policy::Policy;
 use crate::registry::same_registry_key;
 use crate::runtime::{self, ProcessInfo, SessionInfo, SessionRegistry, SessionState};
-use crate::snapshot::{self, SnapshotError};
+use crate::snapshot::{self, ExportArea, SnapshotError};
 use crate::store::{BoxRecord, Store, StoreError};
 
 /// What to launch inside a box.
@@ -101,6 +104,7 @@ pub struct Isobox {
     hub: Arc<EventHub>,
     helper: Arc<dyn HelperClient>,
     sessions: Arc<SessionRegistry>,
+    snapshot_store: Arc<dyn SnapshotMetaStore>,
     next_session_id: AtomicU64,
 }
 
@@ -125,11 +129,25 @@ impl Isobox {
     }
 
     pub fn with_helper(root: impl Into<PathBuf>, helper: Arc<dyn HelperClient>) -> Self {
+        let root = root.into();
+        let snapshot_store = Arc::new(FileSnapshotMetaStore::new(root.clone()));
+        Self::with_snapshot_store(root, helper, snapshot_store)
+    }
+
+    /// Construct with an application-provided snapshot metadata store. The
+    /// store can be backed by any durable application persistence layer while
+    /// snapshot content blobs remain in the box directory.
+    pub fn with_snapshot_store(
+        root: impl Into<PathBuf>,
+        helper: Arc<dyn HelperClient>,
+        snapshot_store: Arc<dyn SnapshotMetaStore>,
+    ) -> Self {
         Isobox {
             store: Store::new(root),
             hub: Arc::new(EventHub::new()),
             helper,
             sessions: Arc::new(SessionRegistry::new()),
+            snapshot_store,
             next_session_id: AtomicU64::new(0),
         }
     }
@@ -281,6 +299,7 @@ impl Isobox {
         if layout.meta_path(id).is_file() {
             self.store.remove(id)?;
         }
+        self.snapshot_store.remove_box(id)?;
         self.hub
             .publish(EventKind::BoxDeleted { box_id: id.clone() });
         Ok(())
@@ -323,6 +342,17 @@ impl Isobox {
         let layout = self.store.layout();
         let _lock = acquire_exclusive(layout, id)?;
         snapshot::create(layout, id, name)?;
+        let info = match snapshot::inspect(layout, id, name) {
+            Ok(info) => info,
+            Err(e) => {
+                let _ = snapshot::delete(layout, id, name);
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = self.snapshot_store.put(id, &info) {
+            let _ = snapshot::delete(layout, id, name);
+            return Err(IsoboxError::Persistence(e));
+        }
         self.hub.publish(EventKind::SnapshotCreated {
             box_id: id.clone(),
             name: name.to_owned(),
@@ -334,10 +364,24 @@ impl Isobox {
         Ok(snapshot::list(self.store.layout(), id)?)
     }
 
+    /// Durable snapshot metadata (timestamps, kind and size) from the injected
+    /// snapshot metadata store.
+    pub fn list_snapshot_info(&self, id: &BoxId) -> Result<Vec<SnapshotInfo>, IsoboxError> {
+        self.store.get(id)?;
+        let mut items = self.snapshot_store.list(id)?;
+        items.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(items)
+    }
+
     pub fn delete_snapshot(&self, id: &BoxId, name: &str) -> Result<(), IsoboxError> {
         let layout = self.store.layout();
         let _lock = acquire_exclusive(layout, id)?;
         snapshot::delete(layout, id, name)?;
+        self.snapshot_store.remove(id, name)?;
         self.hub.publish(EventKind::SnapshotDeleted {
             box_id: id.clone(),
             name: name.to_owned(),
@@ -368,8 +412,22 @@ impl Isobox {
     }
 
     pub fn export(&self, id: &BoxId, rel_path: &Path, host_dest: &Path) -> Result<(), IsoboxError> {
+        self.export_area(id, ExportArea::Profile, rel_path, host_dest)
+    }
+
+    /// Export a path from either the profile layer or the file-virtualization
+    /// layer.
+    pub fn export_area(
+        &self,
+        id: &BoxId,
+        area: ExportArea,
+        rel_path: &Path,
+        host_dest: &Path,
+    ) -> Result<(), IsoboxError> {
         let layout = self.store.layout();
-        Ok(snapshot::export(layout, id, rel_path, host_dest)?)
+        Ok(snapshot::export_area(
+            layout, id, area, rel_path, host_dest,
+        )?)
     }
 
     /// Start a session: freeze the box policy, grant its mappings, apply its
@@ -674,6 +732,7 @@ pub enum IsoboxError {
     Helper(HelperError),
     Platform(PlatformError),
     Mapping(crate::mapping::MappingError),
+    Persistence(SnapshotMetaError),
     SessionActive(BoxId),
     SessionNotActive(BoxId),
     MissingCredential(BoxId),
@@ -690,6 +749,7 @@ impl fmt::Display for IsoboxError {
             IsoboxError::Helper(e) => write!(f, "{e}"),
             IsoboxError::Platform(e) => write!(f, "{e}"),
             IsoboxError::Mapping(e) => write!(f, "{e}"),
+            IsoboxError::Persistence(e) => write!(f, "{e}"),
             IsoboxError::SessionActive(id) => {
                 write!(f, "box has an active session: {id}")
             }
@@ -724,6 +784,12 @@ impl From<SnapshotError> for IsoboxError {
 impl From<BoxLockError> for IsoboxError {
     fn from(e: BoxLockError) -> Self {
         IsoboxError::Lock(e)
+    }
+}
+
+impl From<SnapshotMetaError> for IsoboxError {
+    fn from(e: SnapshotMetaError) -> Self {
+        IsoboxError::Persistence(e)
     }
 }
 
